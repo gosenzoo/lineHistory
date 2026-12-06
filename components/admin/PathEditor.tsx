@@ -67,9 +67,13 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
   }
 
   function saveGeo(partial: Partial<Omit<LineGeometry, 'lineId'>>) {
+    const geo: LineGeometry = { ...currentGeo, lineId, segments: currentGeo?.segments ?? [], ...partial }
+    // 一部廃止で分かれた残り側の路線にも、同じパス設定を写す
+    const childIds = data.lines.filter(l => l.parentLineId === lineId).map(l => l.id)
     const newGeos: LineGeometry[] = [
-      ...data.geometries.filter(g => g.lineId !== lineId),
-      { ...currentGeo, lineId, segments: currentGeo?.segments ?? [], ...partial },
+      ...data.geometries.filter(g => g.lineId !== lineId && !childIds.includes(g.lineId)),
+      geo,
+      ...childIds.map(id => ({ ...geo, lineId: id })),
     ]
     onUpdate({ ...data, geometries: newGeos })
   }
@@ -236,7 +240,7 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
             className="flex-1 bg-slate-700 text-white text-sm rounded px-3 py-1.5 border border-slate-600 focus:border-blue-400 outline-none"
           >
             <option value="">路線を選択...</option>
-            {data.lines.map(l => (
+            {data.lines.filter(l => !l.parentLineId).map(l => (
               <option key={l.id} value={l.id}>{l.name}</option>
             ))}
           </select>
@@ -251,7 +255,7 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
                 placeholder={[...selectedLine.name][0] ?? ''}
                 onChange={e => onUpdate({
                   ...data,
-                  lines: data.lines.map(l => (l.id === selectedLine.id ? { ...l, badge: e.target.value || undefined } : l)),
+                  lines: data.lines.map(l => (l.id === selectedLine.id || l.parentLineId === selectedLine.id ? { ...l, badge: e.target.value || undefined } : l)),
                 })}
                 className="w-14 bg-slate-700 text-white text-sm rounded px-2 py-1 border border-slate-600 focus:border-blue-400 outline-none"
               />

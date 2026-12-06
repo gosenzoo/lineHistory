@@ -1,0 +1,88 @@
+import type { RailwayData, RailwayEvent } from './types'
+
+// 以前の既定データに含まれていたサンプル路線(東線・新東線・北線)。保存データに残っていれば取り除く
+const SAMPLE_LINE_IDS = new Set(['tousen', 'shin-tousen', 'hokusen'])
+
+// イベントが関わる路線(対象・新設のどちらも)
+export function eventLineIds(e: RailwayEvent): string[] {
+  switch (e.type) {
+    case 'line_open': case 'line_extend': case 'line_close': case 'station_open':
+      return [e.lineId]
+    case 'section_close':
+      return e.tailLineId ? [e.lineId, e.tailLineId] : [e.lineId]
+    case 'section_replace':
+      return [e.oldLineId, ...e.newLines.map(n => n.lineId)]
+    case 'station_close':
+      return e.lineIds ?? []
+  }
+}
+
+// イベントが関わる駅
+export function eventStationIds(e: RailwayEvent): string[] {
+  switch (e.type) {
+    case 'line_open': case 'line_extend':
+      return e.stationIds
+    case 'station_open':
+      return e.afterStationId ? [e.stationId, e.afterStationId] : [e.stationId]
+    case 'station_close':
+      return [e.stationId]
+    case 'section_close':
+      return [e.fromStationId, e.toStationId]
+    case 'section_replace':
+      return e.newLines.flatMap(n => n.stationIds)
+    case 'line_close':
+      return []
+  }
+}
+
+// どのイベントからも使われていない路線・駅・パス設定を取り除く
+// (イベントを消したあとに、見えない駅や空の路線が残らないようにする)
+export function pruneOrphans(data: RailwayData): RailwayData {
+  const usedLines = new Set(data.events.flatMap(eventLineIds))
+  const usedStations = new Set(data.events.flatMap(eventStationIds))
+  const lines = data.lines.filter(l => usedLines.has(l.id))
+  const stations = data.stations.filter(s => usedStations.has(s.id))
+  const geometries = data.geometries.filter(g => usedLines.has(g.lineId))
+  if (lines.length === data.lines.length && stations.length === data.stations.length
+    && geometries.length === data.geometries.length) return data
+  return { ...data, lines, stations, geometries }
+}
+
+// 路線に対する操作かどうか(その路線が無くなれば意味を失うイベント)
+function targetsLine(e: RailwayEvent, lineIds: Set<string>): boolean {
+  switch (e.type) {
+    case 'line_open': case 'line_extend': case 'line_close': case 'station_open': case 'section_close':
+      return lineIds.has(e.lineId)
+    case 'section_replace':
+      return lineIds.has(e.oldLineId)
+    case 'station_close':
+      return !!e.lineIds && e.lineIds.length > 0 && e.lineIds.every(id => lineIds.has(id))
+  }
+}
+
+// イベントを削除するとき、一緒に削除されるイベントの一覧(自身を含む)。
+// 路線開業を消す場合は、その路線に対する延伸・駅開業・廃止なども消す
+export function eventsRemovedWith(data: RailwayData, eventId: string): RailwayEvent[] {
+  const target = data.events.find(e => e.id === eventId)
+  if (!target) return []
+  if (target.type !== 'line_open') return [target]
+  const lineIds = new Set([target.lineId])
+  // 一部廃止で分かれてできた残り側の路線も、元の路線と運命を共にする
+  for (const e of data.events) {
+    if (e.type === 'section_close' && e.tailLineId && lineIds.has(e.lineId)) lineIds.add(e.tailLineId)
+  }
+  return data.events.filter(e => e.id === eventId || targetsLine(e, lineIds))
+}
+
+// イベントを削除し、使われなくなった駅・路線も取り除く
+export function deleteEvent(data: RailwayData, eventId: string): RailwayData {
+  const removed = new Set(eventsRemovedWith(data, eventId).map(e => e.id))
+  return pruneOrphans({ ...data, events: data.events.filter(e => !removed.has(e.id)) })
+}
+
+// 読み込んだデータの後始末: サンプル路線とそのイベントを除き、使われていない駅・路線を取り除く
+export function cleanupLoadedData(data: RailwayData): RailwayData {
+  const hasSample = data.lines.some(l => SAMPLE_LINE_IDS.has(l.id))
+  const events = hasSample ? data.events.filter(e => !targetsLine(e, SAMPLE_LINE_IDS)) : data.events
+  return pruneOrphans({ ...data, events })
+}

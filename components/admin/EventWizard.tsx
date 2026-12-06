@@ -12,12 +12,6 @@ function genId() {
   return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
 }
 
-function prevDay(dateStr: string): string {
-  const [y, m, d] = dateStr.split('-').map(Number)
-  const dt = new Date(y, m - 1, d - 1)
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`
-}
-
 const EVENT_TYPES: RailwayEvent['type'][] = [
   'line_open', 'line_extend', 'station_open',
   'line_close', 'station_close', 'section_replace',
@@ -29,6 +23,7 @@ const EVENT_TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   line_extend:     '路線延伸',
   line_close:      '廃線',
   station_close:   '廃駅',
+  section_close:   '区間廃止',
   section_replace: '区間改編',
 }
 
@@ -63,6 +58,9 @@ interface WizardState {
 
   clLineId: string
   clAnimDirection: 'start' | 'end'
+  clPartial: boolean                // true = 一部区間だけ廃止
+  clFromId: string | null           // 廃止区間の両端の駅(選んだ順)
+  clToId: string | null
 
   scStationId: string
   scAllLines: boolean
@@ -91,6 +89,9 @@ function initState(): WizardState {
     soStationId: '',
     clLineId: '',
     clAnimDirection: 'end',
+    clPartial: false,
+    clFromId: null,
+    clToId: null,
     scStationId: '',
     scAllLines: true,
     scLineIds: [],
@@ -199,7 +200,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
   const [w, setW] = useState<WizardState>(initState)
   const patch = (p: Partial<WizardState>) => setW(prev => ({ ...prev, ...p }))
 
-  const previewDate = w.date ? prevDay(w.date) : '1899-12-31'
+  // 地図に出すのは、入力した日付の時点の路線(当日のイベントも反映。新しいイベントは同じ日の既存イベントの後に入る)
+  const previewDate = w.date || '1899-12-31'
   const allStations = [...data.stations, ...w.pendingStations]
   const mapState = computeMapState(allStations, data.lines, data.events, previewDate)
   const activeStationsOnLine = (lineId: string) =>
@@ -250,6 +252,13 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
       case 'station_close':
         patch({ scStationId: id })
         break
+      case 'line_close': {
+        // 一部区間の廃止: 区間の両端の駅を順にクリック
+        if (!w.clPartial || !w.clLineId || !activeStationsOnLine(w.clLineId).includes(id)) break
+        if (!w.clFromId || w.clToId) patch({ clFromId: id, clToId: null })
+        else if (id !== w.clFromId) patch({ clToId: id })
+        break
+      }
       case 'section_replace': {
         // 改編する路線の駅をクリック → 割り当て先の区間を順に切り替える
         if (!w.srOldLineId || !activeStationsOnLine(w.srOldLineId).includes(id)) break
@@ -265,7 +274,10 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
   function handleSegmentClick(seg: SegmentRef) {
     switch (w.type) {
       case 'line_close':
-        patch({ clLineId: seg.lineId })
+        // 路線を選ぶ。一部区間の廃止では、クリックした駅間をそのまま廃止区間にする(駅クリックで広げられる)
+        patch(w.clPartial
+          ? { clLineId: seg.lineId, clFromId: seg.fromStationId, clToId: seg.toStationId }
+          : { clLineId: seg.lineId, clFromId: null, clToId: null })
         break
       case 'section_replace':
         selectOldLine(seg.lineId)
@@ -290,6 +302,21 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     }
   }
 
+  // 一部区間の廃止: 選んだ2駅を路線上の並び順にそろえた区間
+  const clSection = (() => {
+    if (w.type !== 'line_close' || !w.clPartial || !w.clFromId || !w.clToId) return null
+    const ids = activeStationsOnLine(w.clLineId)
+    const a = ids.indexOf(w.clFromId), b = ids.indexOf(w.clToId)
+    if (a === -1 || b === -1 || a === b) return null
+    const i = Math.min(a, b), j = Math.max(a, b)
+    return {
+      fromId: ids[i], toId: ids[j],
+      whole: i === 0 && j === ids.length - 1,     // 全線にあたる
+      headKeeps: i + 1 >= 2,                      // 手前側が路線として残る
+      tailKeeps: ids.length - j >= 2,             // 先側が路線として残る
+    }
+  })()
+
   // ── Validate & Save ──
 
   function validate(): string | null {
@@ -310,6 +337,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         break
       case 'line_close':
         if (!w.clLineId) return '廃線にする路線を選択してください'
+        if (w.clPartial && !clSection) return '廃止する区間の両端の駅を地図で選択してください'
         break
       case 'station_close':
         if (!w.scStationId) return '廃駅にする駅を選択してください'
@@ -351,7 +379,14 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         case 'line_open':   return `${w.lineNewName} 開業`
         case 'line_extend': return `${data.lines.find(l => l.id === w.lineExistingId)?.name} 延伸`
         case 'station_open': return `${allStations.find(s => s.id === w.soStationId)?.name} 開業`
-        case 'line_close':   return `${data.lines.find(l => l.id === w.clLineId)?.name} 廃線`
+        case 'line_close': {
+          const name = data.lines.find(l => l.id === w.clLineId)?.name
+          if (clSection && !clSection.whole) {
+            const nm = (id: string) => allStations.find(s => s.id === id)?.name ?? ''
+            return `${name} ${nm(clSection.fromId)}〜${nm(clSection.toId)} 廃止`
+          }
+          return `${name} 廃線`
+        }
         case 'station_close': return `${allStations.find(s => s.id === w.scStationId)?.name} 廃駅`
         case 'section_replace': return `${data.lines.find(l => l.id === w.srOldLineId)?.name} 区間改編`
         default: return '(イベント)'
@@ -383,8 +418,27 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         event = { id: genId(), date, orderIndex, type: 'station_open', stationId: w.soStationId, lineId: w.soLineId, afterStationId: w.soAfterStationId, label }
         break
       case 'line_close':
-        event = { id: genId(), date, orderIndex, type: 'line_close', lineId: w.clLineId, label }
-        updateGeo(w.clLineId, { closeAnimDirection: w.clAnimDirection })
+        if (clSection && !clSection.whole) {
+          // 一部区間の廃止。両側が路線として残るなら、後ろ側は同じ名前・色の別路線として扱う
+          let tailLineId: string | undefined
+          if (clSection.headKeeps && clSection.tailKeeps) {
+            const src = data.lines.find(l => l.id === w.clLineId)
+            if (src) {
+              tailLineId = genId()
+              newLines = [...newLines, { ...src, id: tailLineId, parentLineId: src.parentLineId ?? src.id }]
+              const srcGeo = newGeometries.find(g => g.lineId === w.clLineId)
+              if (srcGeo) newGeometries = [...newGeometries, { ...srcGeo, lineId: tailLineId }]
+            }
+          }
+          event = {
+            id: genId(), date, orderIndex, type: 'section_close', lineId: w.clLineId,
+            fromStationId: clSection.fromId, toStationId: clSection.toId,
+            tailLineId, eraseFrom: w.clAnimDirection, label,
+          }
+        } else {
+          event = { id: genId(), date, orderIndex, type: 'line_close', lineId: w.clLineId, label }
+          updateGeo(w.clLineId, { closeAnimDirection: w.clAnimDirection })
+        }
         break
       case 'station_close':
         event = { id: genId(), date, orderIndex, type: 'station_close', stationId: w.scStationId, lineIds: w.scAllLines ? undefined : w.scLineIds, label }
@@ -455,6 +509,11 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         return { mode: 'single-select', selectedIds: w.scStationId ? [w.scStationId] : [],
           hint: '廃駅にする駅をクリックして選択' }
       case 'line_close':
+        if (w.clPartial) {
+          return { mode: 'multi-select', selectedIds: [w.clFromId, w.clToId].filter((id): id is string => !!id),
+            highlightLineId: w.clLineId || undefined, segmentMode: 'select',
+            hint: '廃止する区間をクリック / 区間の両端の駅を順にクリックして範囲を指定' }
+        }
         return { mode: 'readonly', selectedIds: [], highlightLineId: w.clLineId || undefined, segmentMode: 'select',
           hint: '廃線にする路線をクリックして選択' }
       case 'section_replace':
@@ -643,15 +702,50 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         {/* ──── line_close ──── */}
         {w.type === 'line_close' && (
           <>
-            <Field label="廃線にする路線（右の地図で路線をクリック）">
-              <LineSelector lines={activeLines} value={w.clLineId} onChange={v => patch({ clLineId: v })} />
+            <Field label="廃止する範囲">
+              <div className="flex gap-2">
+                {([false, true] as const).map(partial => (
+                  <button key={String(partial)}
+                    onClick={() => patch({ clPartial: partial, clFromId: null, clToId: null, clAnimDirection: 'end' })}
+                    className={`flex-1 text-sm py-1.5 rounded ${w.clPartial === partial ? 'bg-blue-600' : 'bg-slate-700'}`}>
+                    {partial ? '一部区間のみ' : '全線'}
+                  </button>
+                ))}
+              </div>
             </Field>
-            {w.clLineId && (() => {
+            <Field label="廃止する路線（右の地図で路線をクリック）">
+              <LineSelector lines={activeLines} value={w.clLineId}
+                onChange={v => patch({ clLineId: v, clFromId: null, clToId: null })} />
+            </Field>
+            {w.clPartial && w.clLineId && (
+              <Field label="廃止する区間（右の地図で区間か、両端の駅をクリック）">
+                {clSection ? (
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm text-white bg-red-900/70 px-2 py-0.5 rounded">
+                      {allStations.find(s => s.id === clSection.fromId)?.name} 〜 {allStations.find(s => s.id === clSection.toId)?.name}
+                    </span>
+                    <button onClick={() => patch({ clFromId: null, clToId: null })}
+                      className="text-xs text-slate-400 hover:text-white">選び直す</button>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    {w.clFromId ? 'もう一方の端の駅をクリックしてください' : '未選択'}
+                  </p>
+                )}
+                {clSection?.whole && (
+                  <p className="text-xs text-amber-400 mt-1">路線の端から端までなので、全線の廃線として保存されます</p>
+                )}
+              </Field>
+            )}
+            {w.clLineId && (!w.clPartial || clSection) && (() => {
+              // 消去アニメーションを始める側: 全線なら路線の両端、一部区間ならその区間の両端
               const ids   = activeStationsOnLine(w.clLineId)
-              const sName = allStations.find(s => s.id === ids[0])?.name ?? '始点'
-              const eName = allStations.find(s => s.id === ids[ids.length - 1])?.name ?? '終点'
+              const sId   = clSection ? clSection.fromId : ids[0]
+              const eId   = clSection ? clSection.toId : ids[ids.length - 1]
+              const sName = allStations.find(s => s.id === sId)?.name ?? '始点'
+              const eName = allStations.find(s => s.id === eId)?.name ?? '終点'
               return (
-                <Field label="消去開始端">
+                <Field label="消去アニメーションを始める側">
                   <div className="flex gap-2">
                     {(['start', 'end'] as const).map(v => (
                       <button key={v} onClick={() => patch({ clAnimDirection: v })}

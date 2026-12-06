@@ -12,6 +12,7 @@ const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   line_extend:     '路線延伸',
   line_close:      '廃線',
   station_close:   '廃駅',
+  section_close:   '区間廃止',
   section_replace: '区間改編',
 }
 
@@ -21,13 +22,8 @@ const TYPE_BADGE: Record<RailwayEvent['type'], string> = {
   line_extend:     'bg-blue-800 text-blue-200',
   line_close:      'bg-red-900 text-red-200',
   station_close:   'bg-orange-900 text-orange-200',
+  section_close:   'bg-red-900 text-red-200',
   section_replace: 'bg-purple-800 text-purple-200',
-}
-
-function prevDay(dateStr: string): string {
-  const [y, m, d] = dateStr.split('-').map(Number)
-  const dt = new Date(y, m - 1, d - 1)
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`
 }
 
 // ── tiny UI parts ─────────────────────────────────────────────────────────────
@@ -74,6 +70,13 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
   const [orderIndex, setOrderIndex] = useState(event.orderIndex)
   const [label, setLabel]         = useState(event.label)
 
+  // このイベントが起きる直前の路線図(同じ日に先に起きたイベントは反映する)
+  const stateBefore = () => computeMapState(data.stations, data.lines, data.events, event.date, event.orderIndex - 1)
+
+  // section_close: 消去アニメーションを始める側
+  const [eraseFrom, setEraseFrom] = useState<'start' | 'end'>(event.type === 'section_close' ? event.eraseFrom ?? 'end' : 'end')
+  const stName = (id: string) => data.stations.find(s => s.id === id)?.name ?? ''
+
   // line_open: animation direction (stored in LineGeometry)
   const lineGeo   = event.type === 'line_open' ? data.geometries.find(g => g.lineId === event.lineId) : null
   const [animDir, setAnimDir] = useState<'start' | 'end'>(lineGeo?.animDirection ?? 'start')
@@ -96,7 +99,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
   // station names for extend anim UI (use event's own date as preview basis)
   const extLineStationIds = event.type === 'line_extend'
     ? (() => {
-        const ms = computeMapState(data.stations, data.lines, data.events, prevDay(event.date))
+        const ms = stateBefore()
         return ms.activeLines.find(al => al.line.id === event.lineId)?.stationIds ?? []
       })()
     : []
@@ -112,7 +115,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
   // station names for close anim UI
   const clLineStationIds = event.type === 'line_close'
     ? (() => {
-        const ms = computeMapState(data.stations, data.lines, data.events, prevDay(event.date))
+        const ms = stateBefore()
         return ms.activeLines.find(al => al.line.id === event.lineId)?.stationIds ?? []
       })()
     : []
@@ -126,7 +129,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
 
   const stationsBeforeEvent = (() => {
     if (event.type !== 'station_open') return []
-    const ms = computeMapState(data.stations, data.lines, data.events, prevDay(event.date))
+    const ms = stateBefore()
     const stationIds = ms.activeLines.find(al => al.line.id === event.lineId)?.stationIds ?? []
     return stationIds.map(id => data.stations.find(s => s.id === id)).filter(Boolean) as typeof data.stations
   })()
@@ -147,6 +150,9 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
         break
       case 'line_extend':
         updatedEvent = { ...event, date, orderIndex, label, direction: extDir }
+        break
+      case 'section_close':
+        updatedEvent = { ...event, date, orderIndex, label, eraseFrom }
         break
       default:
         updatedEvent = { ...event, date, orderIndex, label }
@@ -173,7 +179,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
     onSave({ ...data, events: newEvents, geometries: newGeometries })
   }
 
-  const lineName    = event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_close'
+  const lineName    = event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_close' || event.type === 'section_close'
     ? data.lines.find(l => l.id === event.lineId)?.name
     : null
   const stationName = event.type === 'station_open' || event.type === 'station_close'
@@ -181,16 +187,18 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
     : null
 
   // 右側のキャンバス: このイベントの時点の路線図(廃止系は廃止直前の状態)を描き、対象を強調する
-  const isRemoval = event.type === 'line_close' || event.type === 'station_close' || event.type === 'section_replace'
+  const isRemoval = event.type === 'line_close' || event.type === 'station_close' || event.type === 'section_replace' || event.type === 'section_close'
   const mapState = isRemoval
-    ? computeMapState(data.stations, data.lines, data.events, prevDay(event.date))
+    ? stateBefore()
     : computeMapState(data.stations, data.lines, data.events, event.date, event.orderIndex)
   const highlightLineId =
-    event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_close' || event.type === 'station_open'
+    event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_close' || event.type === 'station_open' || event.type === 'section_close'
       ? event.lineId
       : event.type === 'section_replace' ? event.oldLineId : undefined
   const highlightStationIds =
-    event.type === 'station_open' || event.type === 'station_close' ? [event.stationId] : []
+    event.type === 'station_open' || event.type === 'station_close' ? [event.stationId]
+      : event.type === 'section_close' ? [event.fromStationId, event.toStationId]
+      : []
 
   return (
     <div className="flex flex-col gap-5 text-slate-200">
@@ -292,6 +300,18 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
             options={[
               { value: 'start', label: clStartStName },
               { value: 'end',   label: clEndStName },
+            ]} />
+        </div>
+      )}
+
+      {/* section_close: 廃止区間と、消去アニメーションを始める側 */}
+      {event.type === 'section_close' && (
+        <div>
+          <Label>廃止区間: {stName(event.fromStationId)} 〜 {stName(event.toStationId)} ／ 消去アニメーションを始める側</Label>
+          <ToggleGroup value={eraseFrom} onChange={setEraseFrom}
+            options={[
+              { value: 'start', label: stName(event.fromStationId) || '始点側' },
+              { value: 'end',   label: stName(event.toStationId) || '終点側' },
             ]} />
         </div>
       )}

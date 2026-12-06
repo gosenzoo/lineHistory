@@ -73,6 +73,27 @@ export function computeMapState(
         break
       }
 
+      case 'section_close': {
+        const list = activeLinesMap.get(event.lineId)
+        if (!list) break
+        let i = list.indexOf(event.fromStationId)
+        let j = list.indexOf(event.toStationId)
+        if (i === -1 || j === -1 || i === j) break
+        if (i > j) [i, j] = [j, i]
+        // 廃止区間の手前(head)と先(tail)。駅が1つしか残らない側は路線として残らない
+        const head = list.slice(0, i + 1)
+        const tail = list.slice(j)
+        if (head.length >= 2) {
+          activeLinesMap.set(event.lineId, head)
+          if (tail.length >= 2 && event.tailLineId) activeLinesMap.set(event.tailLineId, tail)
+        } else if (tail.length >= 2) {
+          activeLinesMap.set(event.lineId, tail)
+        } else {
+          activeLinesMap.delete(event.lineId)
+        }
+        break
+      }
+
       case 'section_replace': {
         activeLinesMap.delete(event.oldLineId)
         for (const { lineId, stationIds } of event.newLines) {
@@ -117,6 +138,7 @@ export function computeFullMapState(lines: Line[], events: RailwayEvent[]): MapS
   const activeLines: ActiveLine[] = []
   const activeStationIds = new Set<string>()
   for (const line of lines) {
+    if (line.parentLineId) continue   // 一部廃止で分かれた残り側は、元の路線に含まれている
     const stationIds = longest.get(line.id)
     if (!stationIds) continue
     activeLines.push({ line, stationIds })

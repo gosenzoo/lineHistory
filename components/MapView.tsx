@@ -144,10 +144,18 @@ interface Props {
   onAnimationsDone?: () => void
   // 右上に路線網全体のミニマップを出す(線は本体の描画に合わせて伸び縮みする)
   showMinimap?: boolean
+  // 今回の変化に含まれる「一部区間の廃止」。無くなった区間だけを消去アニメーションで消す
+  sectionCloses?: SectionCloseHint[]
+}
+
+export interface SectionCloseHint {
+  lineId: string
+  tailLineId?: string            // 廃止区間の先に残る側の路線(新しく現れるが、開業アニメーションはしない)
+  eraseFrom: 'start' | 'end'     // 消去の開始側(start = 路線の始点に近い側)
 }
 
 export default function MapView({
-  stations, mapState, geometries, backgrounds, canvas, styleScale, animated = false, onAnimationsDone, showMinimap = false,
+  stations, mapState, geometries, backgrounds, canvas, styleScale, animated = false, onAnimationsDone, showMinimap = false, sectionCloses,
 }: Props) {
   const st = getMapStyle(styleScale)
   const stationMap = new Map(stations.map(s => [s.id, s]))
@@ -485,10 +493,15 @@ export default function MapView({
       return m
     }
 
+    // 一部区間の廃止に関わる路線は、開業・延伸・廃線の判定から外して専用に扱う
+    const partialCloses   = sectionCloses ?? []
+    const partialLineIds  = new Set(partialCloses.map(s => s.lineId))
+    const partialTailIds  = new Set(partialCloses.map(s => s.tailLineId).filter((id): id is string => !!id))
+
     // ── New lines (open) ──────────────────────────────────────────────────────
     for (const al of mapState.activeLines) {
       const lineId = al.line.id
-      if (prevLinesRef.current.has(lineId)) continue
+      if (prevLinesRef.current.has(lineId) || partialTailIds.has(lineId)) continue
       const pathEl = pathRefs.current.get(lineId)
       if (!pathEl) continue
 
@@ -536,7 +549,8 @@ export default function MapView({
     for (const al of mapState.activeLines) {
       const lineId = al.line.id
       const prevIds = prevLinesRef.current.get(lineId)?.stationIds
-      if (!prevIds || prevIds.length === al.stationIds.length) continue  // new line / not extended
+      // new line / 駅が増えていない(変化なし・駅の廃止など) / 一部区間の廃止 は延伸ではない
+      if (!prevIds || al.stationIds.length <= prevIds.length || partialLineIds.has(lineId)) continue
 
       const pathEl = pathRefs.current.get(lineId)
       if (!pathEl) continue
@@ -595,8 +609,44 @@ export default function MapView({
 
     // ── Closed lines: 直前の状態から、消えていく線(ゴースト)を作る ─────────────
     const newClosingLines: ClosingLine[] = []
+
+    // ── 一部区間の廃止: 直前にあって今は無い「駅と駅のつながり」だけを消す ───────
+    if (partialCloses.length > 0) {
+      const linkKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`)
+      const currentLinks = new Set<string>()
+      for (const al of mapState.activeLines) {
+        for (let k = 0; k < al.stationIds.length - 1; k++) currentLinks.add(linkKey(al.stationIds[k], al.stationIds[k + 1]))
+      }
+      for (const sc of partialCloses) {
+        const prev = prevLinesRef.current.get(sc.lineId)
+        if (!prev) continue
+        const P = prev.stationIds
+        const geo = geometries.find(g => g.lineId === sc.lineId)
+        const gone = (k: number) => !currentLinks.has(linkKey(P[k], P[k + 1]))
+        let k = 0
+        while (k < P.length - 1) {
+          if (!gone(k)) { k++; continue }
+          let e = k
+          while (e < P.length - 1 && gone(e)) e++
+          const sectionIds = P.slice(k, e + 1)   // 消える区間の駅(両端を含む)
+          const pts = buildLinePoints(sectionIds, stationMap, geo)
+          if (pts.length >= 2) {
+            // 消去は d の末尾から進む。始点側から消すなら向きを逆にする
+            newClosingLines.push({
+              animId: `close-${sc.lineId}-${k}-${Math.round(now)}`,
+              lineId: sc.lineId, color: prev.color,
+              pathD: linePath(sc.eraseFrom === 'start' ? [...pts].reverse() : pts, st.scale),
+              casedDs: lineRuns(pts, st.scale).filter(r => r.style === 'cased').map(r => r.d),
+              stationIds: sectionIds.filter(sid => !currentStationIds.has(sid)),
+            })
+          }
+          k = e
+        }
+      }
+    }
+
     for (const [lineId, prev] of prevLinesRef.current) {
-      if (currentLines.has(lineId)) continue
+      if (currentLines.has(lineId) || partialLineIds.has(lineId)) continue
       const geo = geometries.find(g => g.lineId === lineId)
       const pts = buildLinePoints(prev.stationIds, stationMap, geo)
       if (pts.length < 2) continue

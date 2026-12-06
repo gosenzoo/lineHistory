@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import Link from 'next/link'
 import type { RailwayData, RailwayEvent, BackgroundImage } from '@/lib/types'
 import { loadData, saveData, resetData } from '@/lib/store'
+import { deleteEvent, eventsRemovedWith } from '@/lib/cleanup'
 import { computeFullMapState } from '@/lib/engine'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import EventWizard from './EventWizard'
@@ -18,6 +19,7 @@ const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
   line_extend:     { label: '路線延伸',  cls: 'bg-blue-800 text-blue-200' },
   line_close:      { label: '廃線',      cls: 'bg-red-900 text-red-200' },
   station_close:   { label: '廃駅',      cls: 'bg-orange-900 text-orange-200' },
+  section_close:   { label: '区間廃止',  cls: 'bg-red-900 text-red-200' },
   section_replace: { label: '区間改編',  cls: 'bg-purple-800 text-purple-200' },
 }
 
@@ -475,8 +477,12 @@ export default function AdminApp() {
                           </button>
                           <button
                             onClick={() => {
-                              if (!confirm(`「${ev.label}」を削除しますか？`)) return
-                              const newData = { ...data, events: data.events.filter(e => e.id !== ev.id) }
+                              // 路線開業を消すと、その路線への延伸・廃止なども一緒に消える
+                              const others = eventsRemovedWith(data, ev.id).length - 1
+                              const note = others > 0 ? `\nこの路線に対する他のイベント ${others} 件も一緒に削除されます。` : ''
+                              if (!confirm(`「${ev.label}」を削除しますか？${note}`)) return
+                              // 使われなくなった駅・路線も取り除く
+                              const newData = deleteEvent(data, ev.id)
                               if (editingEvent?.id === ev.id) closeEventForm()
                               handleDataUpdate(newData)
                             }}
@@ -499,7 +505,7 @@ export default function AdminApp() {
               {data.lines.length === 0 ? (
                 <p className="text-slate-500 text-sm p-4">路線がありません</p>
               ) : (
-                data.lines.map(line => {
+                data.lines.filter(l => !l.parentLineId).map(line => {
                   const wpCount = data.geometries.find(g => g.lineId === line.id)
                     ?.segments.reduce((n, s) => n + s.waypoints.length, 0) ?? 0
                   return (

@@ -11,6 +11,9 @@ export interface Line {
   name: string
   color: string
   badge?: string     // 凡例やタイトルに出す路線記号(例: 1, S1, JY)。未指定なら路線名の先頭1文字
+  // 一部区間の廃止で2つに分かれたとき、後ろ側の区間を表す路線が持つ「元の路線」のID。
+  // 元の路線と同じ名前・色・パス設定で、編集画面の一覧や全路線表示には出さない
+  parentLineId?: string
 }
 
 export interface ActiveLine {
@@ -69,12 +72,23 @@ export interface SectionReplaceEvent extends BaseEvent {
   newLines: { lineId: string; stationIds: string[] }[]
 }
 
+// 路線の一部区間(fromStationId〜toStationId)だけを廃止する
+export interface SectionCloseEvent extends BaseEvent {
+  type: 'section_close'
+  lineId: string
+  fromStationId: string
+  toStationId: string
+  tailLineId?: string               // 廃止区間の両側が残る場合、後ろ側(toStationId 以降)が名乗る路線ID
+  eraseFrom?: 'start' | 'end'       // 消去アニメーションの開始側(start = fromStationId 側)
+}
+
 export type RailwayEvent =
   | LineOpenEvent
   | StationOpenEvent
   | LineExtendEvent
   | LineCloseEvent
   | StationCloseEvent
+  | SectionCloseEvent
   | SectionReplaceEvent
 
 // 線種: normal = 通常の塗りつぶし線 / cased = 両端に枠がある線(中が白抜き)

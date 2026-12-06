@@ -6,7 +6,7 @@ import { stations as defaultStations, lines as defaultLines, events as defaultEv
 import { loadData } from '@/lib/store'
 import { computeMapState } from '@/lib/engine'
 import type { RailwayData, RailwayEvent, Line } from '@/lib/types'
-import MapView from './MapView'
+import MapView, { type SectionCloseHint } from './MapView'
 import Timeline from './Timeline'
 import EventLog from './EventLog'
 import params from '@/paramSettings'
@@ -42,7 +42,7 @@ function buildPlaySteps(events: RailwayEvent[], minYear: number, maxYear: number
       seen.add(key)
       const hasLineAnim = yearEvts.some(
         ev => ev.date === e.date && ev.orderIndex === e.orderIndex
-          && (ev.type === 'line_open' || ev.type === 'line_extend' || ev.type === 'line_close')
+          && (ev.type === 'line_open' || ev.type === 'line_extend' || ev.type === 'line_close' || ev.type === 'section_close')
       )
       steps.push({ date: e.date, orderIndex: e.orderIndex, hasLineAnim })
     }
@@ -75,7 +75,7 @@ function LineBadge({ line, size = 28 }: { line: Line; size?: number }) {
 // イベントが対象とする路線
 function eventLineId(e: RailwayEvent): string | undefined {
   switch (e.type) {
-    case 'line_open': case 'line_extend': case 'line_close': case 'station_open': return e.lineId
+    case 'line_open': case 'line_extend': case 'line_close': case 'station_open': case 'section_close': return e.lineId
     case 'section_replace': return e.oldLineId
     default: return undefined
   }
@@ -181,17 +181,35 @@ export default function RailwayApp() {
     return []
   })()
 
+  // 今のステップで起きる「一部区間の廃止」(消去アニメーションの向きを地図に伝える)
+  const sectionCloses: SectionCloseHint[] = currentStep && currentStep.orderIndex !== undefined
+    ? data.events.flatMap(e =>
+        e.type === 'section_close' && e.date === currentStep.date && e.orderIndex === currentStep.orderIndex
+          ? [{ lineId: e.lineId, tailLineId: e.tailLineId, eraseFrom: e.eraseFrom ?? 'end' }]
+          : [])
+    : []
+
   // 凡例: 現在ある路線を、最初に登場した順に並べる
   const legendLines = (() => {
     const firstSeen = new Map<string, number>()
     const sorted = [...data.events].sort((a, b) => a.date.localeCompare(b.date) || a.orderIndex - b.orderIndex)
     sorted.forEach((e, i) => {
-      const ids = e.type === 'section_replace' ? e.newLines.map(n => n.lineId) : [eventLineId(e)]
+      const ids = e.type === 'section_replace' ? e.newLines.map(n => n.lineId)
+        : e.type === 'section_close' ? [e.lineId, e.tailLineId]
+        : [eventLineId(e)]
       for (const id of ids) if (id && !firstSeen.has(id)) firstSeen.set(id, i)
     })
+    // 一部廃止で2つに分かれた路線は同じ名前・色・記号なので、凡例では1つにまとめる
+    const seen = new Set<string>()
     return mapState.activeLines
       .map(al => al.line)
       .sort((a, b) => (firstSeen.get(a.id) ?? 0) - (firstSeen.get(b.id) ?? 0))
+      .filter(l => {
+        const key = `${l.name}|${l.color}|${l.badge ?? ''}`
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
   })()
 
   if (year === 0) return null
@@ -220,6 +238,7 @@ export default function RailwayApp() {
             animated={isPlaying}
             onAnimationsDone={handleAnimationsDone}
             showMinimap
+            sectionCloses={sectionCloses}
           />
 
           {/* タイトルバー(左上): 直近のイベント */}
