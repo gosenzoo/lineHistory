@@ -95,3 +95,33 @@ export function cleanupLoadedData(data: RailwayData): RailwayData {
   const events = hasSample ? data.events.filter(e => !targetsLine(e, SAMPLE_LINE_IDS)) : data.events
   return pruneOrphans({ ...data, events })
 }
+
+// 路線 lineId が通る駅 oldId を newId に付け替える(駅を別の駅として分離したとき、その路線の後のイベントも追従させる)。
+// skipEventId のイベントは呼び出し側で書き換え済みなので対象外
+export function replaceStationOnLine(
+  events: RailwayEvent[], lineId: string, oldId: string, newId: string, skipEventId: string,
+): RailwayEvent[] {
+  const swap = (id: string) => (id === oldId ? newId : id)
+  return events.map(e => {
+    if (e.id === skipEventId) return e
+    switch (e.type) {
+      case 'line_open': case 'line_extend':
+        return e.lineId === lineId ? { ...e, stationIds: e.stationIds.map(swap) } : e
+      case 'station_open':
+        return e.lineId === lineId
+          ? { ...e, stationId: swap(e.stationId), afterStationId: e.afterStationId === null ? null : swap(e.afterStationId) }
+          : e
+      case 'section_close':
+        return e.lineId === lineId ? { ...e, fromStationId: swap(e.fromStationId), toStationId: swap(e.toStationId) } : e
+      case 'section_replace':
+        return e.oldLineId === lineId
+          ? { ...e, newLines: e.newLines.map(n => ({ ...n, stationIds: n.stationIds.map(swap) })) }
+          : e
+      case 'station_close':
+        // この路線だけを対象にした廃駅のみ付け替える(全路線対象の廃駅は、元の駅を指したまま)
+        return e.stationId === oldId && e.lineIds?.length === 1 && e.lineIds[0] === lineId ? { ...e, stationId: newId } : e
+      default:
+        return e
+    }
+  })
+}

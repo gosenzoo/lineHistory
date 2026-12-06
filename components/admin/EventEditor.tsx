@@ -6,7 +6,7 @@ import type { RailwayData, RailwayEvent, Station, LineSegmentGeometry } from '@/
 import { computeMapState, stationsAt } from '@/lib/engine'
 import MapEditor, { type SegmentRef } from './MapEditor'
 import { splitSegment, mergeSegments } from '@/lib/geometryEdit'
-import { pruneOrphans } from '@/lib/cleanup'
+import { pruneOrphans, replaceStationOnLine } from '@/lib/cleanup'
 
 const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   line_open:       '路線開業',
@@ -88,7 +88,9 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
   // line_open / line_extend: 駅の追加・削除・移動(保存するまでの編集内容)
   const [stIds, setStIds] = useState<string[]>(event.type === 'line_open' || event.type === 'line_extend' ? event.stationIds : [])
   const [addedStations, setAddedStations] = useState<Station[]>([])                       // この編集で新しく置いた駅
-  const [moved, setMoved] = useState<Record<string, { x: number; y: number }>>({})        // 動かした駅の新しい位置
+  const [patches, setPatches] = useState<Record<string, Partial<Station>>>({})           // 駅への変更(位置・同じ駅の設定など)
+  const [replacements, setReplacements] = useState<{ oldId: string; newId: string }[]>([]) // 分離で付け替えた駅(元 → 新)
+  const [linkingId, setLinkingId] = useState<string | null>(null)                         // 「別座標の乗換駅にする」相手を選んでいる駅
   const [selSt, setSelSt] = useState<string | null>(null)                                 // 選択中の駅
   const [segs, setSegs] = useState<LineSegmentGeometry[]>(() =>                           // 路線の形(駅間ごとの中間点)
     event.type === 'line_open' || event.type === 'line_extend'
@@ -188,12 +190,14 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
         updatedEvent = { ...event, date, orderIndex, label }
     }
 
-    const newEvents = data.events
+    let newEvents = data.events
       .map(e => e.id === event.id ? updatedEvent : e)
       .sort((a, b) => {
         const d = a.date.localeCompare(b.date)
         return d !== 0 ? d : a.orderIndex - b.orderIndex
       })
+    // 分離で駅を付け替えた場合、この路線の後のイベント(延伸・区間廃止など)も新しい駅を指すようにする
+    for (const r of replacements) newEvents = replaceStationOnLine(newEvents, editLineId, r.oldId, r.newId, event.id)
 
     // 駅を出し入れした場合は、路線の形(中間点)の振り分け直しも反映する
     let newGeometries = pvGeometries
@@ -222,7 +226,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
   const editsStations = event.type === 'line_open' || event.type === 'line_extend'
   const editLineId = editsStations ? event.lineId : ''
 
-  const applyMove = <T extends { id: string; x: number; y: number }>(s: T): T => (moved[s.id] ? { ...s, ...moved[s.id] } : s)
+  const applyMove = <T extends Station>(s: T): T => (patches[s.id] ? { ...s, ...patches[s.id] } : s)
+  const patchStation = (id: string, p: Partial<Station>) => setPatches(prev => ({ ...prev, [id]: { ...prev[id], ...p } }))
   const pvStations: Station[] = [...data.stations, ...addedStations].map(applyMove)
   // 編集中の内容を反映したイベント・パス設定(地図の表示と保存に使う)
   const pvEvents: RailwayEvent[] = data.events.map(e => {
@@ -268,7 +273,69 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
     setSelSt(s.id)
   }
 
+  // ── 駅の分離・別座標の乗換駅 ──
+  // この路線以外の路線も、同じ駅(同じ座標)を使っているか
+  const isSharedId = (id: string) => data.events.some(e =>
+    e.id !== event.id
+    && (e.type === 'line_open' || e.type === 'line_extend' || e.type === 'station_open')
+    && e.lineId !== editLineId
+    && (e.type === 'station_open' ? e.stationId === id : e.stationIds.includes(id)))
+  // 別座標の駅と「同じ駅」として結ばれているか
+  const inLinkGroup = (id: string) =>
+    !!pvStations.find(s => s.id === id)?.linkedTo || pvStations.some(s => s.linkedTo === id)
+
+  // 他路線と共有している駅を、この路線専用の駅(同じ名前・同じ位置の複製)に付け替える。
+  // 他路線側の駅はそのまま残るので、以後この駅を動かしても他路線は動かない。戻り値は付け替え後の駅 id
+  function detachShared(id: string): string {
+    const s = pvStations.find(x => x.id === id)
+    if (!s || !isSharedId(id)) return id
+    const clone: Station = { ...s, id: genId(), linkedTo: undefined }
+    setAddedStations(prev => [...prev, clone])
+    setStIds(prev => prev.map(x => (x === id ? clone.id : x)))
+    setSegs(prev => prev.map(seg => ({
+      ...seg,
+      fromStationId: seg.fromStationId === id ? clone.id : seg.fromStationId,
+      toStationId:   seg.toStationId === id ? clone.id : seg.toStationId,
+    })))
+    setReplacements(prev => [...prev, { oldId: id, newId: clone.id }])
+    setSelSt(clone.id)
+    return clone.id
+  }
+
+  // 分離: 乗換駅の関係を解いて、この路線だけの独立した駅にする
+  function separateStation(id: string) {
+    if (isSharedId(id)) { detachShared(id); return }
+    // 別座標の乗換駅: 「同じ駅」の結びつきから外す(残りの駅どうしの結びつきは保つ)
+    const s = pvStations.find(x => x.id === id)
+    if (!s) return
+    const members = pvStations.filter(x => x.linkedTo === id)
+    const next: Record<string, Partial<Station>> = { [id]: { linkedTo: undefined } }
+    members.forEach((m, i) => {
+      next[m.id] = { linkedTo: s.linkedTo ?? (i === 0 ? undefined : members[0].id) }
+    })
+    setPatches(prev => {
+      const out = { ...prev }
+      for (const [k, v] of Object.entries(next)) out[k] = { ...out[k], ...v }
+      return out
+    })
+  }
+
+  // 別座標の乗換駅にする: 駅 id を、相手の駅 targetId と「同じ駅」として扱う(駅名は相手に合わせる)
+  function linkStation(id: string, targetId: string) {
+    const target = pvStations.find(x => x.id === targetId)
+    if (!target || targetId === id) return
+    const own = detachShared(id)   // 他路線と共有している駅なら、先にこの路線専用の駅にする
+    setPatches(prev => ({ ...prev, [own]: { ...prev[own], linkedTo: targetId, name: target.name, reading: target.reading } }))
+    setSelSt(own)
+  }
+
   function handleStationClick(id: string) {
+    if (linkingId) {
+      // 「別座標の乗換駅にする」の相手を選んだ
+      if (id !== linkingId) linkStation(linkingId, id)
+      setLinkingId(null)
+      return
+    }
     if (stIds.includes(id)) { setSelSt(prev => (prev === id ? null : id)); return }
     if (editLineStationIds.includes(id)) return   // 延伸前からこの路線にある駅
     // ほかの既存の駅: 終点から伸びる次の駅として加える
@@ -311,8 +378,10 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
             segmentFilter={seg => seg.lineId === editLineId && (stIds.includes(seg.fromStationId) || stIds.includes(seg.toStationId))}
             allowLink
             movableIds={stIds}
-            onStationMove={(id, x, y) => setMoved(prev => ({ ...prev, [id]: { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 } }))}
-            hint="路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 駅をドラッグ: 移動"
+            onStationMove={(id, x, y) => patchStation(id, { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 })}
+            hint={linkingId
+              ? '同じ駅として扱う相手の駅をクリックしてください'
+              : '路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 駅をドラッグ: 移動'}
             canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
           />
         ) : (
@@ -377,23 +446,60 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
             {stIds.map((id, i) => {
               const s = pvStations.find(x => x.id === id)
               const isNew = addedStations.some(x => x.id === id)
+              const shared = isSharedId(id)     // 他路線と同じ駅(同じ座標)を共有している
+              const linked = inLinkGroup(id)    // 別座標の駅と「同じ駅」として結ばれている
+              const isSel = selSt === id
               return (
                 <li
                   key={id}
                   onClick={() => setSelSt(prev => (prev === id ? null : id))}
-                  className={`flex items-center gap-2 rounded px-2 py-1 cursor-pointer
-                    ${selSt === id ? 'bg-blue-900/60 ring-1 ring-blue-500' : 'bg-slate-700'}`}
+                  className={`rounded px-2 py-1 cursor-pointer
+                    ${isSel ? 'bg-blue-900/60 ring-1 ring-blue-500' : 'bg-slate-700'}`}
                 >
-                  <span className="text-slate-400 text-xs w-4">{i + 1}</span>
-                  <span className="flex-1 text-white text-sm truncate">{s?.name ?? id}</span>
-                  {isNew && <span className="text-xs text-yellow-400 shrink-0">新規</span>}
-                  <button
-                    onClick={e => { e.stopPropagation(); removeStation(id) }}
-                    aria-label={`${s?.name ?? '駅'}を削除`}
-                    className="text-red-400 hover:text-red-300 text-xs px-1"
-                  >
-                    ✕
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <span className="text-slate-400 text-xs w-4">{i + 1}</span>
+                    <span className="flex-1 text-white text-sm truncate">{s?.name ?? id}</span>
+                    {shared && <span className="text-xs text-amber-300 shrink-0">他路線と共有</span>}
+                    {linked && <span className="text-xs text-purple-300 shrink-0">別座標の乗換駅</span>}
+                    {isNew && !shared && <span className="text-xs text-yellow-400 shrink-0">新規</span>}
+                    <button
+                      onClick={e => { e.stopPropagation(); removeStation(id) }}
+                      aria-label={`${s?.name ?? '駅'}を削除`}
+                      className="text-red-400 hover:text-red-300 text-xs px-1"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  {/* 選択中の駅: 乗換駅の分離・設定 */}
+                  {isSel && (
+                    <div className="flex flex-wrap items-center gap-2 mt-1.5 pl-6" onClick={e => e.stopPropagation()}>
+                      {(shared || linked) && (
+                        <button
+                          onClick={() => { setLinkingId(null); separateStation(id) }}
+                          title={shared
+                            ? 'この路線専用の駅にします。他路線側の駅は動きません'
+                            : '「同じ駅」の扱いを解除して、独立した駅にします'}
+                          className="text-xs px-2 py-0.5 rounded bg-amber-700 hover:bg-amber-600 text-white"
+                        >
+                          分離
+                        </button>
+                      )}
+                      {!linked && (linkingId === id ? (
+                        <>
+                          <span className="text-xs text-purple-200">相手の駅を地図でクリック</span>
+                          <button onClick={() => setLinkingId(null)} className="text-xs text-slate-300 hover:text-white">キャンセル</button>
+                        </>
+                      ) : (
+                        <button
+                          onClick={() => setLinkingId(id)}
+                          title="別の座標にある駅と同じ駅として扱い、両方をつないだ乗換駅アイコンで描きます"
+                          className="text-xs px-2 py-0.5 rounded bg-purple-700 hover:bg-purple-600 text-white"
+                        >
+                          別座標の乗換駅にする
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </li>
               )
             })}
@@ -401,7 +507,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
           <p className="text-xs text-slate-500 mt-2 leading-relaxed">
             右の地図で、この路線の上をクリックするとその位置(両端の駅の間)に駅を追加し、
             それ以外の場所をクリックすると終点の先に駅を追加します。駅はドラッグで移動、一覧の ✕ で削除できます。
-            変更は「保存」で反映されます。
+            駅を選ぶと、乗換駅の「分離」(他路線の駅を動かさずに、この路線の駅だけ動かせるようにする)や
+            「別座標の乗換駅にする」が使えます。変更は「保存」で反映されます。
           </p>
         </div>
       )}

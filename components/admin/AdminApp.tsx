@@ -331,7 +331,7 @@ export default function AdminApp() {
                             <div className="flex items-center gap-2 mt-2" onClick={e => e.stopPropagation()}>
                               <span className="text-xs text-slate-500 shrink-0">不透明度</span>
                               <input
-                                type="range" min="0.05" max="1" step="0.01"
+                                type="range" min="0" max="1" step="0.01"
                                 value={bg.opacity}
                                 onChange={e => updateBg(bg.id, { opacity: parseFloat(e.target.value) })}
                                 className="flex-1 min-w-0 accent-blue-400"
