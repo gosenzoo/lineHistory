@@ -5,8 +5,9 @@ import type { MapState, Station, LineGeometry, BackgroundImage, CanvasExpansion 
 import { buildLinePoints, linePath, lineRuns } from '@/lib/geometry'
 import { type AnimParams, DEFAULT_PARAMS } from '@/lib/params'
 import BackgroundImages from './BackgroundImages'
-import { StationDot, StationLabel } from './StationMarks'
-import { getMapStyle, stationRoles, CASED_INNER } from '@/lib/mapStyle'
+import { StationDot, StationLabel, TransferMarks } from './StationMarks'
+import { getMapStyle, CASED_INNER } from '@/lib/mapStyle'
+import { stationUnits } from '@/lib/stationGroups'
 
 // ── animation constants ───────────────────────────────────────────────────────
 
@@ -132,14 +133,16 @@ interface LineAnim {
   runs: Map<number, RunMetric>
 }
 
-// 駅名変更: カメラがその駅へ移動し、新しい駅名を1文字ずつ出す
+// 駅名変更: カメラがその駅へ移動し、今の駅名を最後の文字から消してから、新しい駅名を1文字目から出す
 interface LabelAnim {
   pos: Pos
   started: boolean
   createdAt: number
   arrivedAt?: number
-  startTime: number
-  durationMs: number
+  startTime: number          // 今の段階(phase)を始めた時刻
+  phase: 'out' | 'in'        // out = 古い駅名を消している / in = 新しい駅名を出している
+  outMs: number
+  inMs: number
 }
 
 // ghost path rendered while a line is closing
@@ -197,13 +200,16 @@ export default function MapView({
   // 直前の状態(路線ごとの色と駅の並び)。廃線時はここから消える線を作る
   const prevLinesRef  = useRef<Map<string, { color: string; stationIds: string[] }>>(new Map())
   const prevStationIdsRef = useRef<Set<string>>(new Set())
-  const prevNamesRef      = useRef<Map<string, string>>(new Map())     // 直前の駅名(駅名変更の検出用)
+  const prevNamesRef      = useRef<Map<string, { name: string; reading?: string }>>(new Map())   // 直前の駅名(駅名変更の検出用)
+  const prevUnitSigRef    = useRef<Map<string, string>>(new Map())     // 直前の乗換駅のまとまり(unit key → 構成)
   const labelAnimRef      = useRef<Map<string, LabelAnim>>(new Map())  // stationId → 駅名変更アニメーション
   const rafRef        = useRef<number | null>(null)
   const lastFrameRef  = useRef(0)
   const onDoneRef     = useRef(onAnimationsDone)
 
   const [closingLines, setClosingLines] = useState<ClosingLine[]>([])
+  // 駅名変更のアニメーション中、古い駅名を表示しておく駅(stationId → 古い駅名)
+  const [oldNames, setOldNames] = useState<Record<string, { name: string; reading?: string }>>({})
 
   const cameraGroupRef = useRef<SVGGElement>(null)
   const camRef         = useRef({ x: 0, y: 0, z: 1 })   // カメラの中心(SVG座標)と拡大率
@@ -262,7 +268,9 @@ export default function MapView({
   // 乗換駅の印だけを出し入れする: 外枠を真上から時計回りに描き、同時に中の色をフェードインさせる。
   // 下には通常駅の丸があるので、t = 0 なら通常駅に見える
   function setTransferT(sid: string, t: number) {
-    const mark = stationRefs.current.get(sid)?.querySelector<SVGGElement>('[data-transfer]')
+    // 乗換駅の印は駅のまとまりごとに1つ。data-members に含まれる駅 id から探す
+    const mark = cameraGroupRef.current?.querySelector<SVGGElement>(
+      `[data-transfer][data-members~="${sid.replace(/["\\]/g, '\\$&')}"]`)
     if (!mark) return
     const fill = mark.querySelector<SVGElement>('[data-transfer-fill]')
     const ring = mark.querySelector<SVGElement>('[data-transfer-ring]')
@@ -427,7 +435,12 @@ export default function MapView({
 
         // ── Phase A: start station appears (open/extend) ──────────────────────
         if (anim.phaseAMs > 0) {
-          setStationT(anim.startStationId, Math.min(1, elapsed / anim.phaseAMs), anim.stationPositions.get(anim.startStationId))
+          const tA = Math.min(1, elapsed / anim.phaseAMs)
+          if (anim.affectedStationIds.has(anim.startStationId)) {
+            setStationT(anim.startStationId, tA, anim.stationPositions.get(anim.startStationId))
+          }
+          // 始点駅が乗換駅になる場合も、ここで乗換駅の出現アニメーションをする
+          if (anim.upgradeStationIds.has(anim.startStationId)) setTransferT(anim.startStationId, tA)
         }
 
         // ── Line animation ─────────────────────────────────────────────────────
@@ -466,6 +479,7 @@ export default function MapView({
 
         // ── 通常駅 → 乗換駅: 線の先端が届く瞬間に変わり終わる(駅の出現と同じタイミング) ──
         for (const sid of anim.upgradeStationIds) {
+          if (sid === anim.startStationId && anim.phaseAMs > 0) continue   // 始点駅は Phase A で済ませる
           const at = anim.stationArriveAt.get(sid)
           if (at === undefined) continue
           setTransferT(sid, 1 - (at - lineElapsedRaw) / Math.max(1, P.stationArriveMs))
@@ -500,10 +514,23 @@ export default function MapView({
           anyWaiting = true
           continue
         }
-        const t = (now - la.startTime) / la.durationMs
-        setLabelT(sid, t)
-        if (t >= 1) labelAnimRef.current.delete(sid)
-        else anyActive = true
+        if (la.phase === 'out') {
+          // 古い駅名を、最後の文字から順に消す(出現の逆)
+          const p = la.outMs > 0 ? (now - la.startTime) / la.outMs : 1
+          setLabelT(sid, Math.max(0, 1 - p))
+          if (p >= 1) {
+            la.phase = 'in'
+            la.startTime = now
+            // 新しい駅名に差し替える(差し替え直後は useLayoutEffect で隠す)
+            setOldNames(prev => { const next = { ...prev }; delete next[sid]; return next })
+          }
+          anyActive = true
+        } else {
+          const t = la.inMs > 0 ? (now - la.startTime) / la.inMs : 1
+          setLabelT(sid, t)
+          if (t >= 1) labelAnimRef.current.delete(sid)
+          else anyActive = true
+        }
       }
 
       // ── Camera: 拡大したまま、描画の先端(または次の開始地点)を追う ──────────
@@ -560,20 +587,24 @@ export default function MapView({
     return out
   }
 
-  // 始点駅が新しく出現する場合: 出現にかける時間と、そのあと線が動き出すまでの一拍
-  const leadFor = (startIsNew: boolean) =>
-    startIsNew ? { phaseAMs: P.stationAppearMs, beatMs: P.lineStartDelayMs } : { phaseAMs: 0, beatMs: 0 }
+  // 始点駅が新しく出現する(または乗換駅に変わる)場合: それにかける時間と、そのあと線が動き出すまでの一拍
+  const leadFor = (startAnimates: boolean) =>
+    startAnimates ? { phaseAMs: P.stationAppearMs, beatMs: P.lineStartDelayMs } : { phaseAMs: 0, beatMs: 0 }
 
   // ── useLayoutEffect: detect open / extend / close ─────────────────────────
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
     const currentLines = new Map(mapState.activeLines.map(al => [al.line.id, { color: al.line.color, stationIds: [...al.stationIds] }]))
     const currentStationIds = mapState.activeStationIds
-    const currentNames = new Map(stations.filter(s => currentStationIds.has(s.id)).map(s => [s.id, s.name]))
+    const currentNames = new Map(stations.filter(s => currentStationIds.has(s.id)).map(s => [s.id, { name: s.name, reading: s.reading }]))
+    // 乗換駅のまとまりと、その構成(どの駅で成り立っているか)
+    const su = stationUnits(stations, mapState.activeLines)
+    const unitSig = new Map(su.units.map(u => [u.key, u.isTransfer ? u.memberIds.join('|') : '']))
     const remember = () => {
       prevLinesRef.current      = currentLines
       prevStationIdsRef.current = new Set(currentStationIds)
       prevNamesRef.current      = currentNames
+      prevUnitSigRef.current    = unitSig
     }
 
     if (!animated) {
@@ -593,6 +624,7 @@ export default function MapView({
       }
       for (const sid of labelAnimRef.current.keys()) setLabelT(sid, 1)
       labelAnimRef.current = new Map()
+      setOldNames({})
       lineAnimRef.current = new Map()
       setClosingLines([])
       remember()
@@ -603,16 +635,12 @@ export default function MapView({
     const newStationIds = new Set([...currentStationIds].filter(id => !prevStationIdsRef.current.has(id)))
     const now = performance.now()
 
-    // 直前は1路線だけが通っていて、今回2路線以上になる駅(通常駅 → 乗換駅)
-    const lineCount = (lines: Iterable<{ stationIds: string[] }>) => {
-      const m = new Map<string, number>()
-      for (const l of lines) for (const sid of new Set(l.stationIds)) m.set(sid, (m.get(sid) ?? 0) + 1)
-      return m
-    }
-    const prevCount = lineCount(prevLinesRef.current.values())
-    const nowCount  = lineCount(currentLines.values())
+    // 今回、乗換駅になる(または乗換駅のまとまりに新しい座標が加わる)駅。乗換駅の印を出現アニメーションで描く
     const upgradesOn = (ids: Iterable<string>) =>
-      new Set([...ids].filter(sid => prevCount.get(sid) === 1 && (nowCount.get(sid) ?? 0) >= 2))
+      new Set([...ids].filter(sid => {
+        const u = su.unitOf(sid)
+        return !!u && u.isTransfer && prevUnitSigRef.current.get(u.key) !== unitSig.get(u.key)
+      }))
 
     const hideStations = (ids: Iterable<string>, positions: Map<string, Pos>) => {
       for (const sid of ids) setStationT(sid, 0, positions.get(sid))
@@ -668,7 +696,7 @@ export default function MapView({
         kind: 'open', lineId, started: false, createdAt: now, startTime: 0, upgradeStationIds,
         totalLength, durationMs, forwardPathD, reversed,
         existingLen: 0, extAnimFrom: 'junction', startStationId,
-        ...leadFor(lineNewStations.has(startStationId)),
+        ...leadFor(lineNewStations.has(startStationId) || upgradeStationIds.has(startStationId)),
         stationArriveAt: arrivalTimes(stationDistances, totalLength, durationMs),
         stationPositions, affectedStationIds: lineNewStations,
         stationDistances, stationAppearTimes: new Map(),
@@ -734,7 +762,7 @@ export default function MapView({
         kind: 'extend', lineId, started: false, createdAt: now, startTime: 0, upgradeStationIds,
         totalLength, durationMs, forwardPathD, reversed,
         existingLen, extAnimFrom: animFrom, startStationId,
-        ...leadFor(lineNewSts.has(startStationId)),
+        ...leadFor(lineNewSts.has(startStationId) || upgradeStationIds.has(startStationId)),
         stationArriveAt: arrivalTimes(stationDistances, totalLength - existingLen, durationMs),
         stationPositions, affectedStationIds: lineNewSts,
         stationDistances, stationAppearTimes: new Map(),
@@ -804,16 +832,20 @@ export default function MapView({
     if (newClosingLines.length > 0) setClosingLines(prev => [...prev, ...newClosingLines])
 
     // ── 駅名変更: 前からある駅の名前が変わった ──────────────────────────────
-    for (const [sid, name] of currentNames) {
+    const renamed: Record<string, { name: string; reading?: string }> = {}
+    for (const [sid, cur] of currentNames) {
       const before = prevNamesRef.current.get(sid)
       const s = stationMap.get(sid)
-      if (before === undefined || before === name || !s) continue
+      // 駅名を出している駅だけが対象(座標違いの乗換駅では、まとまりの中の1駅だけが駅名を持つ)
+      if (before === undefined || before.name === cur.name || !s || !su.showsLabel(sid)) continue
       labelAnimRef.current.set(sid, {
-        pos: { x: s.x, y: s.y }, started: false, createdAt: now, startTime: 0,
-        durationMs: Math.max(500, 130 * [...name].length),
+        pos: { x: s.x, y: s.y }, started: false, createdAt: now, startTime: 0, phase: 'out',
+        outMs: Math.max(400, 110 * [...before.name].length),
+        inMs:  Math.max(500, 130 * [...cur.name].length),
       })
-      setLabelT(sid, 0)
+      renamed[sid] = before   // まず古い駅名を表示しておき、消すアニメーションをする
     }
+    if (Object.keys(renamed).length > 0) setOldNames(prev => ({ ...prev, ...renamed }))
 
     remember()
     syncMinimap()
@@ -868,6 +900,14 @@ export default function MapView({
     if (closingLines.length > 0) runRaf()
   }, [closingLines, animated])
 
+  // 駅名変更: 古い駅名から新しい駅名に差し替えた直後は、画面に出る前に隠しておく(そのあと1文字ずつ出す)
+  useLayoutEffect(() => {
+    for (const [sid, la] of labelAnimRef.current) {
+      if (la.phase === 'in') setLabelT(sid, Math.min(1, la.inMs > 0 ? (performance.now() - la.startTime) / la.inMs : 1))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [oldNames])
+
   useEffect(() => stopRaf, [])
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -878,9 +918,9 @@ export default function MapView({
   const vbH = 550 + (canvas?.top ?? 0) + (canvas?.bottom ?? 0)
   vbRef.current = { vbX, vbY, vbW, vbH }
 
-  const roles = stationRoles(mapState.activeLines)
+  const su = stationUnits(stations, mapState.activeLines)   // 乗換駅のまとまり(座標違いの乗換駅を含む)
   const stationColor = (sid: string) =>
-    roles.color(sid)
+    su.color(sid)
     ?? closingLines.find(cl => cl.stationIds.includes(sid))?.color
     ?? '#334155'
   // 廃線アニメーション中は、消えていく駅も描く
@@ -944,25 +984,27 @@ export default function MapView({
 
         {/* Stations */}
         {visibleStations.map(station => {
-          const transfer = roles.isTransfer(station.id)
+          const transfer = su.isTransfer(station.id)
+          // 駅名変更のアニメーション中は、古い駅名を出しておく
+          const shown = oldNames[station.id] ?? station
           return (
             <g key={station.id}
               ref={el => { if (el) stationRefs.current.set(station.id, el); else stationRefs.current.delete(station.id) }}>
+              {/* 通常駅の丸。乗換駅ではこの上に乗換の印が重なる(印だけを出し入れできるよう、丸は常に描いておく) */}
               <g data-dot>
-                {/* 通常駅の丸。乗換駅ではその上に乗換の印を重ねる(印だけを出し入れできるようにするため) */}
-                <StationDot x={station.x} y={station.y} transfer={false} color={stationColor(station.id)} style={st} />
-                {transfer && (
-                  <g data-transfer>
-                    <StationDot x={station.x} y={station.y} transfer color={stationColor(station.id)} colors={roles.colors(station.id)} style={st} />
-                  </g>
-                )}
+                <StationDot x={station.x} y={station.y} color={stationColor(station.id)} style={st} />
               </g>
-              <g data-label>
-                <StationLabel x={station.x} y={station.y} name={station.name} reading={station.reading} transfer={transfer} style={st} shift={station.labelOffset} />
-              </g>
+              {su.showsLabel(station.id) && (
+                <g data-label>
+                  <StationLabel x={station.x} y={station.y} name={shown.name} reading={shown.reading} transfer={transfer} style={st} shift={station.labelOffset} />
+                </g>
+              )}
             </g>
           )
         })}
+
+        {/* 乗換駅の印(駅のまとまりごとに1つ。座標が複数あれば、それらをつないだ形) */}
+        <TransferMarks units={su.units} stationMap={stationMap} style={st} />
       </g>
     </svg>
 

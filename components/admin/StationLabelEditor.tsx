@@ -5,8 +5,9 @@ import type { RailwayData } from '@/lib/types'
 import { computeFullMapState, stationsAt } from '@/lib/engine'
 import { buildLinePoints, lineRuns } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
-import { getMapStyle, stationRoles } from '@/lib/mapStyle'
-import { StationDot, StationLabel, LineStroke, labelBox } from '@/components/StationMarks'
+import { getMapStyle } from '@/lib/mapStyle'
+import { stationUnits } from '@/lib/stationGroups'
+import { StationDot, StationLabel, LineStroke, TransferMarks, labelBox } from '@/components/StationMarks'
 import BackgroundImages from '@/components/BackgroundImages'
 
 const VB_W = 800
@@ -43,7 +44,7 @@ export default function StationLabelEditor({ data, selectedId, onSelect, onUpdat
   const stations = stationsAt(data.stations, data.events)
   const stationMap = new Map(stations.map(s => [s.id, s]))
   const st = getMapStyle(data.styleScale)
-  const roles = stationRoles(mapState.activeLines)
+  const su = stationUnits(stations, mapState.activeLines)   // 乗換駅のまとまり
   const activeStations = stations.filter(s => mapState.activeStationIds.has(s.id))
 
   const vbX = -(data.canvas?.left ?? 0)
@@ -135,15 +136,15 @@ export default function StationLabelEditor({ data, selectedId, onSelect, onUpdat
                 color={line.color} style={st} />
             )
           })}
-          {activeStations.map(s => (
-            <StationDot key={s.id} x={s.x} y={s.y} transfer={roles.isTransfer(s.id)}
-              color={roles.color(s.id) ?? '#334155'} colors={roles.colors(s.id)} style={st} />
+          {activeStations.filter(s => !su.isTransfer(s.id)).map(s => (
+            <StationDot key={s.id} x={s.x} y={s.y} color={su.color(s.id) ?? '#334155'} style={st} />
           ))}
+          <TransferMarks units={su.units} stationMap={stationMap} style={st} />
         </g>
 
         {/* 駅名(ドラッグで移動) */}
-        {activeStations.map(s => {
-          const transfer = roles.isTransfer(s.id)
+        {activeStations.filter(s => su.showsLabel(s.id)).map(s => {
+          const transfer = su.isTransfer(s.id)
           const box = labelBox({ x: s.x, y: s.y, name: s.name, reading: s.reading, transfer, style: st, shift: s.labelOffset })
           const isSel = s.id === selectedId
           return (

@@ -4,8 +4,9 @@ import { useState, useRef } from 'react'
 import type { Station, MapState, LineGeometry, CanvasExpansion, BackgroundImage } from '@/lib/types'
 import { buildLinePoints, lineRuns, linePath } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
-import { getMapStyle, stationRoles } from '@/lib/mapStyle'
-import { StationDot, StationLabel, LineStroke } from '@/components/StationMarks'
+import { getMapStyle } from '@/lib/mapStyle'
+import { stationUnits } from '@/lib/stationGroups'
+import { StationDot, StationLabel, LineStroke, TransferMarks } from '@/components/StationMarks'
 import BackgroundImages from '@/components/BackgroundImages'
 
 export interface PendingStation {
@@ -13,6 +14,7 @@ export interface PendingStation {
   name: string
   reading?: string
   labelOffset?: { dx: number; dy: number }
+  linkedTo?: string   // 同じ駅として扱う既存の駅(座標違いの乗換駅)
   x: number
   y: number
 }
@@ -35,7 +37,15 @@ interface Props {
   selectedIds: string[]
   onStationClick?: (id: string) => void
   // seg: 路線の途中(区間)をクリックして配置した場合、その区間
-  onPlace?: (name: string, x: number, y: number, reading?: string, seg?: SegmentRef) => void
+  // linkTo: 駅名を入れる代わりに既存の駅をクリックした場合、その駅(同じ駅として扱う)
+  onPlace?: (name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) => void
+  // 新駅の配置中に既存の駅をクリックして「同じ駅」にできるようにする
+  allowLink?: boolean
+  // クリックできる区間を絞る(省略時はすべての路線の全区間)
+  segmentFilter?: (seg: SegmentRef) => boolean
+  // ドラッグで動かせる駅と、動かしたときの通知
+  movableIds?: string[]
+  onStationMove?: (id: string, x: number, y: number) => void
   // 区間をクリックしたときの動作: 'place' = その位置に新駅を配置 / 'select' = onSegmentClick を呼ぶ
   segmentMode?: 'place' | 'select'
   onSegmentClick?: (seg: SegmentRef) => void
@@ -61,6 +71,10 @@ export default function MapEditor({
   onPlace,
   segmentMode,
   onSegmentClick,
+  allowLink = false,
+  segmentFilter,
+  movableIds,
+  onStationMove,
   highlightStationIds = [],
   highlightLineId,
   canvas,
@@ -70,7 +84,6 @@ export default function MapEditor({
 }: Props) {
   // 駅・路線の見た目は描画画面と同じ
   const st = getMapStyle(styleScale)
-  const roles = stationRoles(mapState.activeLines)
   const svgRef = useRef<SVGSVGElement>(null)
   const [placingAt, setPlacingAt] = useState<{ x: number; y: number; name: string; reading: string; seg?: SegmentRef } | null>(null)
 
@@ -94,19 +107,55 @@ export default function MapEditor({
   const vbW = VB_W + (canvas?.left ?? 0) + (canvas?.right ?? 0)
   const vbH = VB_H + (canvas?.top ?? 0) + (canvas?.bottom ?? 0)
   // 2本指での移動・拡大縮小(表示位置は編集画面の他の地図と共有)
-  const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, { wheelPan: 'always', storeKey: 'admin' })
+  const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, {
+    wheelPan: 'always', storeKey: 'admin',
+    onGestureStart: () => setDragId(null),   // 2本指操作が始まったら、駅のドラッグは取り消す
+  })
+
+  // ── 駅のドラッグ移動 ──
+  const [dragId, setDragId] = useState<string | null>(null)
+  const dragStartRef = useRef({ x: 0, y: 0 })   // ドラッグ開始時のポインタ位置(画面px)
+  const dragMovedRef = useRef(false)
+  const dragEndAtRef = useRef(-1000)            // 最後にドラッグを終えた時刻(event.timeStamp)
+  // ドラッグの終わりに出るクリックは無視する
+  const justDragged = (e: { timeStamp: number }) => e.timeStamp - dragEndAtRef.current < 300
+
+  function handleStationPointerDown(e: React.PointerEvent, id: string) {
+    if (!onStationMove || !movableIds?.includes(id) || panZoom.wasGesturing()) return
+    e.stopPropagation()
+    dragMovedRef.current = false
+    dragStartRef.current = { x: e.clientX, y: e.clientY }
+    setDragId(id)
+  }
+
+  function handleSVGPointerMove(e: React.PointerEvent) {
+    if (!dragId || !onStationMove) return
+    if (!dragMovedRef.current) {
+      // 少し動くまではドラッグ扱いにしない(クリックでの選択と区別する)
+      if (Math.hypot(e.clientX - dragStartRef.current.x, e.clientY - dragStartRef.current.y) < 5) return
+      dragMovedRef.current = true
+    }
+    const p = toSVGCoords(e)
+    onStationMove(dragId, p.x, p.y)
+  }
+
+  function handleSVGPointerUp(e: React.PointerEvent) {
+    if (!dragId) return
+    if (dragMovedRef.current) dragEndAtRef.current = e.timeStamp
+    setDragId(null)
+  }
   const s = st.scale   // 操作用の印(選択マーカー・点線など)もスケールに合わせる
 
   function handleSVGClick(e: React.MouseEvent<SVGSVGElement>) {
     if (mode === 'readonly' || !onPlace) return
-    if (panZoom.wasGesturing()) return
+    if (panZoom.wasGesturing() || justDragged(e)) return
     const coords = toSVGCoords(e)
     setPlacingAt({ ...coords, name: '', reading: '' })
   }
 
   function handleSegmentClick(e: React.MouseEvent, seg: SegmentRef) {
     e.stopPropagation()
-    if (panZoom.wasGesturing()) return
+    if (panZoom.wasGesturing() || justDragged(e)) return
     if (segmentMode === 'place' && onPlace) setPlacingAt({ ...toSVGCoords(e), name: '', reading: '', seg })
     else if (segmentMode === 'select') onSegmentClick?.(seg)
   }
@@ -114,7 +163,14 @@ export default function MapEditor({
   function handleStationClick(e: React.MouseEvent, id: string) {
     e.stopPropagation()
     if (mode === 'readonly') return
-    if (panZoom.wasGesturing()) return
+    if (panZoom.wasGesturing() || justDragged(e)) return
+    // 新駅の配置中に既存の駅をクリック → 置こうとしている駅を、その駅と同じ駅として扱う
+    const target = stations.find(st => st.id === id)
+    if (placingAt && allowLink && onPlace && target) {
+      onPlace(target.name, placingAt.x, placingAt.y, target.reading, placingAt.seg, id)
+      setPlacingAt(null)
+      return
+    }
     onStationClick?.(id)
   }
 
@@ -132,6 +188,8 @@ export default function MapEditor({
     ...stations.filter(s => mapState.activeStationIds.has(s.id) || highlightStationIds.includes(s.id)),
     ...pendingStations,
   ]
+  // 乗換駅のまとまり(座標違いの乗換駅を含む)
+  const su = stationUnits([...stations, ...pendingStations], mapState.activeLines)
 
   return (
     <div className="h-full relative">
@@ -141,6 +199,10 @@ export default function MapEditor({
           className="w-full h-full"
           style={{ background: '#0f172a', cursor: mode !== 'readonly' && onPlace ? 'crosshair' : 'default', display: 'block', userSelect: 'none', touchAction: 'none' }}
           onClick={handleSVGClick}
+          onPointerMove={handleSVGPointerMove}
+          onPointerUp={handleSVGPointerUp}
+          onPointerCancel={handleSVGPointerUp}
+          onPointerLeave={handleSVGPointerUp}
         >
           {/* キャンバス描画範囲 */}
           <rect x={vbX} y={vbY} width={vbW} height={vbH} fill="#ffffff" />
@@ -161,6 +223,7 @@ export default function MapEditor({
             const geo = geometries.find(g => g.lineId === line.id)
             return stationIds.slice(0, -1).map((fromStationId, i) => {
               const toStationId = stationIds[i + 1]
+              if (segmentFilter && !segmentFilter({ lineId: line.id, fromStationId, toStationId })) return null
               return (
                 <path key={`${line.id}-${i}`}
                   d={linePath(buildLinePoints([fromStationId, toStationId], stationMap, geo), st.scale)}
@@ -190,6 +253,9 @@ export default function MapEditor({
             />
           )}
 
+          {/* 乗換駅のアイコン */}
+          <TransferMarks units={su.units} stationMap={stationMap} style={st} />
+
           {/* Stations */}
           {allDisplayStations.map(station => {
             const isPending = pendingStations.some(p => p.id === station.id)
@@ -198,7 +264,7 @@ export default function MapEditor({
             const isHighlighted = highlightStationIds.includes(station.id)
 
             const special = isPending || isSelected || isHighlighted
-            const transfer = roles.isTransfer(station.id)
+            const transfer = su.isTransfer(station.id)
             const labelOffset = special ? 10 * s : undefined
             const fill = isPending ? '#FBBF24' : isSelected ? '#3B82F6' : isHighlighted ? '#A78BFA' : 'white'
 
@@ -206,20 +272,25 @@ export default function MapEditor({
               <g
                 key={station.id}
                 onClick={e => handleStationClick(e, station.id)}
-                style={{ cursor: mode !== 'readonly' ? 'pointer' : 'default' }}
+                onPointerDown={e => handleStationPointerDown(e, station.id)}
+                style={{ cursor: movableIds?.includes(station.id) && onStationMove
+                  ? (dragId === station.id ? 'grabbing' : 'grab')
+                  : mode !== 'readonly' ? 'pointer' : 'default' }}
               >
                 <circle cx={station.x} cy={station.y} r={Math.max(12 / panZoom.pxPerUnit, st.transferR, 10 * s)} fill="transparent" />
                 {special
                   ? <circle cx={station.x} cy={station.y} r={7 * s} fill={fill} stroke="#334155" strokeWidth={1.5 * s} />
-                  : <StationDot x={station.x} y={station.y} transfer={transfer} color={roles.color(station.id) ?? '#334155'} colors={roles.colors(station.id)} style={st} />}
+                  : !transfer && <StationDot x={station.x} y={station.y} color={su.color(station.id) ?? '#334155'} style={st} />}
                 {isSelected && (
                   <text x={station.x} y={station.y + 3.2 * s} textAnchor="middle" fontSize={9 * s} fill="white" fontWeight="bold" style={{ pointerEvents: 'none' }}>
                     {selIdx + 1}
                   </text>
                 )}
-                <StationLabel x={station.x} y={station.y} name={station.name} reading={station.reading}
-                  shift={station.labelOffset}
-                  transfer={transfer} style={st} offset={labelOffset} color={isPending ? '#B45309' : undefined} />
+                {(special || su.showsLabel(station.id)) && (
+                  <StationLabel x={station.x} y={station.y} name={station.name} reading={station.reading}
+                    shift={special ? undefined : station.labelOffset}
+                    transfer={transfer} style={st} offset={labelOffset} color={isPending ? '#B45309' : undefined} />
+                )}
               </g>
             )
           })}
@@ -247,6 +318,11 @@ export default function MapEditor({
 
       {placingAt && (
         <div className="absolute bottom-4 left-1/2 -translate-x-1/2 w-[min(28rem,90%)] flex gap-2 items-center bg-slate-800 rounded-lg px-3 py-2 border border-yellow-500/50 shadow-lg">
+          {allowLink && (
+            <span className="absolute -top-6 left-0 text-xs text-slate-300 bg-slate-800/90 px-2 py-0.5 rounded whitespace-nowrap">
+              他路線の駅をクリックすると、その駅と同じ駅(乗換駅)として扱います
+            </span>
+          )}
           <span className="text-yellow-400 text-sm shrink-0">新駅名:</span>
           <input
             autoFocus

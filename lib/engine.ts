@@ -1,4 +1,5 @@
 import type { Station, Line, RailwayEvent, MapState, ActiveLine } from './types'
+import { makeGroupKey } from './stationGroups'
 
 function sortEvents(events: RailwayEvent[]): RailwayEvent[] {
   return [...events].sort((a, b) => {
@@ -132,12 +133,14 @@ export function stationsAt(
     return false
   }))
   if (renames.length === 0) return stations
+  // 同じ駅として扱う駅(座標違いの乗換駅)は、まとめて改名する
+  const keyOf = makeGroupKey(stations)
   const latest = new Map<string, { name: string; reading?: string }>()
   for (const e of renames) {
-    if (e.type === 'station_rename') latest.set(e.stationId, { name: e.newName, reading: e.newReading })
+    if (e.type === 'station_rename') latest.set(keyOf(e.stationId), { name: e.newName, reading: e.newReading })
   }
   return stations.map(s => {
-    const r = latest.get(s.id)
+    const r = latest.get(keyOf(s.id))
     return r ? { ...s, name: r.name, reading: r.reading } : s
   })
 }

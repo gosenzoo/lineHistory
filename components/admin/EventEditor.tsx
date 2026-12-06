@@ -2,9 +2,11 @@
 
 import { useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { RailwayData, RailwayEvent } from '@/lib/types'
+import type { RailwayData, RailwayEvent, Station, LineSegmentGeometry } from '@/lib/types'
 import { computeMapState, stationsAt } from '@/lib/engine'
-import MapEditor from './MapEditor'
+import MapEditor, { type SegmentRef } from './MapEditor'
+import { splitSegment, mergeSegments } from '@/lib/geometryEdit'
+import { pruneOrphans } from '@/lib/cleanup'
 
 const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   line_open:       '路線開業',
@@ -26,6 +28,10 @@ const TYPE_BADGE: Record<RailwayEvent['type'], string> = {
   section_close:   'bg-red-900 text-red-200',
   station_rename:  'bg-sky-900 text-sky-200',
   section_replace: 'bg-purple-800 text-purple-200',
+}
+
+function genId() {
+  return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
 }
 
 // ── tiny UI parts ─────────────────────────────────────────────────────────────
@@ -78,6 +84,16 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
   // section_close: 消去アニメーションを始める側
   const [eraseFrom, setEraseFrom] = useState<'start' | 'end'>(event.type === 'section_close' ? event.eraseFrom ?? 'end' : 'end')
   const stName = (id: string) => data.stations.find(s => s.id === id)?.name ?? ''
+
+  // line_open / line_extend: 駅の追加・削除・移動(保存するまでの編集内容)
+  const [stIds, setStIds] = useState<string[]>(event.type === 'line_open' || event.type === 'line_extend' ? event.stationIds : [])
+  const [addedStations, setAddedStations] = useState<Station[]>([])                       // この編集で新しく置いた駅
+  const [moved, setMoved] = useState<Record<string, { x: number; y: number }>>({})        // 動かした駅の新しい位置
+  const [selSt, setSelSt] = useState<string | null>(null)                                 // 選択中の駅
+  const [segs, setSegs] = useState<LineSegmentGeometry[]>(() =>                           // 路線の形(駅間ごとの中間点)
+    event.type === 'line_open' || event.type === 'line_extend'
+      ? data.geometries.find(g => g.lineId === event.lineId)?.segments ?? []
+      : [])
 
   // station_rename: 変更後の駅名・読み
   const [newName, setNewName]       = useState(event.type === 'station_rename' ? event.newName : '')
@@ -151,13 +167,15 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
     let updatedEvent: RailwayEvent
     switch (event.type) {
       case 'line_open':
-        updatedEvent = { ...event, date, orderIndex, label }
+        if (stIds.length < 2) { alert('路線の駅は2つ以上必要です'); return }
+        updatedEvent = { ...event, date, orderIndex, label, stationIds: stIds }
         break
       case 'station_open':
         updatedEvent = { ...event, date, orderIndex, label, afterStationId }
         break
       case 'line_extend':
-        updatedEvent = { ...event, date, orderIndex, label, direction: extDir }
+        if (stIds.length < 1) { alert('延伸する駅は1つ以上必要です'); return }
+        updatedEvent = { ...event, date, orderIndex, label, direction: extDir, stationIds: stIds }
         break
       case 'section_close':
         updatedEvent = { ...event, date, orderIndex, label, eraseFrom }
@@ -177,7 +195,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
         return d !== 0 ? d : a.orderIndex - b.orderIndex
       })
 
-    let newGeometries = data.geometries
+    // 駅を出し入れした場合は、路線の形(中間点)の振り分け直しも反映する
+    let newGeometries = pvGeometries
     const updateGeo = (lineId: string, patch: Partial<import('@/lib/types').LineGeometry>) => {
       const exists = newGeometries.some(g => g.lineId === lineId)
       newGeometries = exists
@@ -188,7 +207,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
     if (event.type === 'line_extend') updateGeo(event.lineId, { extAnimFrom })
     if (event.type === 'line_close')  updateGeo(event.lineId, { closeAnimDirection: closeAnimDir })
 
-    onSave({ ...data, events: newEvents, geometries: newGeometries })
+    // 追加した駅・動かした駅を反映し、どこからも使われなくなった駅は取り除く
+    onSave(pruneOrphans({ ...data, stations: pvStations, events: newEvents, geometries: newGeometries }))
   }
 
   const lineName    = event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_close' || event.type === 'section_close'
@@ -198,11 +218,73 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
     ? stationsBefore.find(s => s.id === event.stationId)?.name
     : null
 
+  // ── 路線開業・延伸: 駅の追加・削除・移動(保存するまでは、この画面の中だけの変更) ──────────
+  const editsStations = event.type === 'line_open' || event.type === 'line_extend'
+  const editLineId = editsStations ? event.lineId : ''
+
+  const applyMove = <T extends { id: string; x: number; y: number }>(s: T): T => (moved[s.id] ? { ...s, ...moved[s.id] } : s)
+  const pvStations: Station[] = [...data.stations, ...addedStations].map(applyMove)
+  // 編集中の内容を反映したイベント・パス設定(地図の表示と保存に使う)
+  const pvEvents: RailwayEvent[] = data.events.map(e => {
+    if (e.id !== event.id) return e
+    if (event.type === 'line_open') return { ...event, stationIds: stIds }
+    if (event.type === 'line_extend') return { ...event, stationIds: stIds, direction: extDir }
+    return e
+  })
+  const pvGeometries = editsStations
+    ? [
+        ...data.geometries.filter(g => g.lineId !== editLineId),
+        { ...(data.geometries.find(g => g.lineId === editLineId) ?? { lineId: editLineId }), lineId: editLineId, segments: segs },
+      ]
+    : data.geometries
+
   // 右側のキャンバス: このイベントの時点の路線図(廃止系は廃止直前の状態)を描き、対象を強調する
   const isRemoval = event.type === 'line_close' || event.type === 'station_close' || event.type === 'section_replace' || event.type === 'section_close'
   const mapState = isRemoval
     ? stateBefore()
-    : computeMapState(data.stations, data.lines, data.events, event.date, event.orderIndex)
+    : computeMapState(pvStations, data.lines, pvEvents, event.date, event.orderIndex)
+  // 編集中の路線の、このイベント時点での駅の並び
+  const editLineStationIds = mapState.activeLines.find(al => al.line.id === editLineId)?.stationIds ?? []
+  const posOf = (id: string) => pvStations.find(s => s.id === id)
+
+  // 路線の外側の端に駅を足す(始点側への延伸なら先頭、それ以外は末尾)
+  const appendOutward = (ids: string[], id: string) =>
+    event.type === 'line_extend' && extDir === 'start' ? [id, ...ids] : [...ids, id]
+
+  function handlePlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) {
+    const s: Station = { id: genId(), name, x, y, reading, linkedTo: linkTo }
+    setAddedStations(prev => [...prev, s])
+    if (seg && seg.lineId === editLineId) {
+      // 路線上をクリック: その駅間の、両端の駅の間に入れる
+      const iFrom = stIds.indexOf(seg.fromStationId)
+      const iTo   = stIds.indexOf(seg.toStationId)
+      const at = iTo !== -1 ? iTo : iFrom + 1
+      setStIds([...stIds.slice(0, at), s.id, ...stIds.slice(at)])
+      setSegs(prev => splitSegment(prev, seg.fromStationId, seg.toStationId, s.id, { x, y }, posOf))
+    } else {
+      // 路線上以外をクリック: 終点から伸びる次の駅
+      setStIds(appendOutward(stIds, s.id))
+    }
+    setSelSt(s.id)
+  }
+
+  function handleStationClick(id: string) {
+    if (stIds.includes(id)) { setSelSt(prev => (prev === id ? null : id)); return }
+    if (editLineStationIds.includes(id)) return   // 延伸前からこの路線にある駅
+    // ほかの既存の駅: 終点から伸びる次の駅として加える
+    setStIds(appendOutward(stIds, id))
+    setSelSt(id)
+  }
+
+  function removeStation(id: string) {
+    const min = event.type === 'line_open' ? 2 : 1
+    if (stIds.length <= min) { alert(event.type === 'line_open' ? '路線の駅は2つ以上必要です' : '延伸する駅は1つ以上必要です'); return }
+    setSegs(prev => mergeSegments(prev, editLineStationIds, id))
+    setStIds(stIds.filter(x => x !== id))
+    setAddedStations(prev => prev.filter(s => s.id !== id))
+    if (selSt === id) setSelSt(null)
+  }
+
   const highlightLineId =
     event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_close' || event.type === 'station_open' || event.type === 'section_close'
       ? event.lineId
@@ -215,14 +297,34 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
   return (
     <div className="flex flex-col gap-5 text-slate-200">
       {mapHost && createPortal(
-        <MapEditor
-          stations={event.type === 'station_rename' ? stationsBefore : stationsAt(data.stations, data.events, event.date, event.orderIndex)} pendingStations={[]}
-          mapState={mapState} geometries={data.geometries}
-          mode="readonly" selectedIds={[]}
-          highlightLineId={highlightLineId}
-          highlightStationIds={highlightStationIds}
-          canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
-        />,
+        editsStations ? (
+          // 路線開業・延伸: 地図上で駅を追加・移動できる
+          <MapEditor
+            stations={stationsAt(data.stations.map(applyMove), pvEvents, event.date, event.orderIndex)}
+            pendingStations={addedStations.map(applyMove)}
+            mapState={mapState} geometries={pvGeometries}
+            mode="single-select" selectedIds={selSt ? [selSt] : []}
+            highlightLineId={highlightLineId}
+            onStationClick={handleStationClick}
+            onPlace={handlePlace}
+            segmentMode="place"
+            segmentFilter={seg => seg.lineId === editLineId && (stIds.includes(seg.fromStationId) || stIds.includes(seg.toStationId))}
+            allowLink
+            movableIds={stIds}
+            onStationMove={(id, x, y) => setMoved(prev => ({ ...prev, [id]: { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 } }))}
+            hint="路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 駅をドラッグ: 移動"
+            canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
+          />
+        ) : (
+          <MapEditor
+            stations={event.type === 'station_rename' ? stationsBefore : stationsAt(data.stations, data.events, event.date, event.orderIndex)} pendingStations={[]}
+            mapState={mapState} geometries={data.geometries}
+            mode="readonly" selectedIds={[]}
+            highlightLineId={highlightLineId}
+            highlightStationIds={highlightStationIds}
+            canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
+          />
+        ),
         mapHost
       )}
 
@@ -267,6 +369,43 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
         </div>
       </div>
 
+      {/* line_open / line_extend: このイベントの駅(追加・削除・移動) */}
+      {editsStations && (
+        <div>
+          <Label>{event.type === 'line_open' ? '路線の駅' : '延伸する駅'}（{stIds.length}駅）</Label>
+          <ol className="space-y-1">
+            {stIds.map((id, i) => {
+              const s = pvStations.find(x => x.id === id)
+              const isNew = addedStations.some(x => x.id === id)
+              return (
+                <li
+                  key={id}
+                  onClick={() => setSelSt(prev => (prev === id ? null : id))}
+                  className={`flex items-center gap-2 rounded px-2 py-1 cursor-pointer
+                    ${selSt === id ? 'bg-blue-900/60 ring-1 ring-blue-500' : 'bg-slate-700'}`}
+                >
+                  <span className="text-slate-400 text-xs w-4">{i + 1}</span>
+                  <span className="flex-1 text-white text-sm truncate">{s?.name ?? id}</span>
+                  {isNew && <span className="text-xs text-yellow-400 shrink-0">新規</span>}
+                  <button
+                    onClick={e => { e.stopPropagation(); removeStation(id) }}
+                    aria-label={`${s?.name ?? '駅'}を削除`}
+                    className="text-red-400 hover:text-red-300 text-xs px-1"
+                  >
+                    ✕
+                  </button>
+                </li>
+              )
+            })}
+          </ol>
+          <p className="text-xs text-slate-500 mt-2 leading-relaxed">
+            右の地図で、この路線の上をクリックするとその位置(両端の駅の間)に駅を追加し、
+            それ以外の場所をクリックすると終点の先に駅を追加します。駅はドラッグで移動、一覧の ✕ で削除できます。
+            変更は「保存」で反映されます。
+          </p>
+        </div>
+      )}
+
       {/* line_open: animation direction */}
       {event.type === 'line_open' && (
         <div>
@@ -275,8 +414,9 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
             value={animDir}
             onChange={setAnimDir}
             options={[
-              { value: 'start', label: startStName },
-              { value: 'end',   label: endStName },
+              // 編集中の駅の並び(追加・削除を反映)の両端
+              { value: 'start', label: pvStations.find(x => x.id === stIds[0])?.name ?? startStName },
+              { value: 'end',   label: pvStations.find(x => x.id === stIds[stIds.length - 1])?.name ?? endStName },
             ]}
           />
         </div>

@@ -3,39 +3,54 @@ import {
   type MapStyle, STATION_FILL, TRANSFER_STROKE, LABEL_COLOR, READING_COLOR, CASED_INNER, MAP_FONT,
 } from '@/lib/mapStyle'
 import type { LineRun } from '@/lib/geometry'
+import { type StationUnit, transferShape, roundedRectPath } from '@/lib/stationGroups'
 
-// 駅アイコン。
-// - 通常駅: 線の内側に収まる白丸 + 路線色の縁
-// - 乗換駅: 黒い外枠の丸。中は通る路線の色が横に並び、境目はグラデーションでなじませる
-//   (data-transfer-fill / data-transfer-ring は、再生画面が出現アニメーションで個別に動かすための目印)
-export function StationDot({ x, y, transfer, color, colors, style }: {
-  x: number; y: number; transfer: boolean; color: string; style: MapStyle
-  colors?: string[]   // 乗換駅: 通る路線の色(並び順)
+// 通常駅のアイコン: 線の内側に収まる白丸 + 路線色の縁
+export function StationDot({ x, y, color, style }: { x: number; y: number; color: string; style: MapStyle }) {
+  return <circle cx={x} cy={y} r={style.stationR} fill={STATION_FILL} stroke={color} strokeWidth={style.stationStroke} />
+}
+
+// 乗換駅のアイコン: 黒い外枠の角丸四角形。中は通る路線の色を等間隔に置き、その間をなめらかなグラデーションでつなぐ。
+// 路線ごとに座標が違う場合は、それらの座標をつないだ細長い形になる。
+// (data-transfer / data-transfer-fill / data-transfer-ring は、再生画面が出現アニメーションで動かすための目印)
+export function TransferMark({ unit, stationMap, style }: {
+  unit: StationUnit
+  stationMap: Map<string, { id: string; x: number; y: number }>
+  style: MapStyle
 }) {
   const gradId = `tg${useId().replace(/[^a-zA-Z0-9]/g, '')}`
-  if (!transfer) {
-    return <circle cx={x} cy={y} r={style.stationR} fill={STATION_FILL} stroke={color} strokeWidth={style.stationStroke} />
-  }
-  const cs = colors && colors.length > 0 ? colors : [color]
+  const shape = transferShape(unit, stationMap, style.transferR)
+  if (!shape) return null
+  const d = roundedRectPath(shape.halfLen, shape.halfWid, style.transferR * 0.5)
+  const cs = unit.colors
   const n = cs.length
-  const blend = Math.min(0.1, 0.25 / n)   // 境目でなじませる幅(半分)
   return (
-    <g>
+    <g data-transfer data-members={unit.memberIds.join(' ')}
+      transform={`translate(${shape.cx} ${shape.cy}) rotate(${shape.angle.toFixed(2)})`}>
       {n > 1 && (
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="0">
-            {cs.flatMap((c, i) => [
-              <stop key={`a${i}`} offset={Math.max(0, i / n + (i > 0 ? blend : 0))} stopColor={c} />,
-              <stop key={`b${i}`} offset={Math.min(1, (i + 1) / n - (i < n - 1 ? blend : 0))} stopColor={c} />,
-            ])}
+            {cs.map((c, i) => <stop key={i} offset={i / (n - 1)} stopColor={c} />)}
           </linearGradient>
         </defs>
       )}
-      <circle data-transfer-fill cx={x} cy={y} r={style.transferR} fill={n > 1 ? `url(#${gradId})` : cs[0]} />
-      {/* 外枠。真上から時計回りに描けるよう -90°回し、pathLength=1 で一周を 1 として扱う */}
-      <circle data-transfer-ring cx={x} cy={y} r={style.transferR} fill="none"
-        stroke={TRANSFER_STROKE} strokeWidth={style.transferStroke}
-        pathLength={1} transform={`rotate(-90 ${x} ${y})`} />
+      <path data-transfer-fill d={d} fill={n > 1 ? `url(#${gradId})` : cs[0] ?? STATION_FILL} />
+      {/* 外枠。上辺の中央から時計回りに描けるよう、pathLength=1 で一周を 1 として扱う */}
+      <path data-transfer-ring d={d} fill="none" stroke={TRANSFER_STROKE} strokeWidth={style.transferStroke}
+        strokeLinejoin="round" pathLength={1} />
+    </g>
+  )
+}
+
+// 乗換駅のアイコンをまとめて描く
+export function TransferMarks({ units, stationMap, style }: {
+  units: StationUnit[]
+  stationMap: Map<string, { id: string; x: number; y: number }>
+  style: MapStyle
+}) {
+  return (
+    <g style={{ pointerEvents: 'none' }}>
+      {units.filter(u => u.isTransfer).map(u => <TransferMark key={u.key} unit={u} stationMap={stationMap} style={style} />)}
     </g>
   )
 }

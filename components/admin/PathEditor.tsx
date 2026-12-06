@@ -5,8 +5,9 @@ import type { RailwayData, LineSegmentGeometry, LineGeometry, LineStyleKind } fr
 import { computeFullMapState, stationsAt } from '@/lib/engine'
 import { buildLinePoints, lineRuns } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
-import { getMapStyle, stationRoles } from '@/lib/mapStyle'
-import { StationDot, StationLabel, LineStroke } from '@/components/StationMarks'
+import { getMapStyle } from '@/lib/mapStyle'
+import { stationUnits } from '@/lib/stationGroups'
+import { StationDot, StationLabel, LineStroke, TransferMarks } from '@/components/StationMarks'
 import BackgroundImages from '@/components/BackgroundImages'
 
 const VB_W = 800
@@ -50,7 +51,7 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
 
   // 駅・路線の見た目は描画画面と同じ
   const st = getMapStyle(data.styleScale)
-  const roles = stationRoles(mapState.activeLines)
+  const su = stationUnits(stations, mapState.activeLines)   // 乗換駅のまとまり
   const activeStations = stations.filter(s => mapState.activeStationIds.has(s.id))
 
   const selectedActiveLine = mapState.activeLines.find(al => al.line.id === lineId)
@@ -325,12 +326,15 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
           })()}
 
           {/* All active stations */}
+          <TransferMarks units={su.units} stationMap={stationMap} style={st} />
           {activeStations.map(s => {
-            const transfer = roles.isTransfer(s.id)
+            const transfer = su.isTransfer(s.id)
             return (
               <g key={s.id} style={{ pointerEvents: 'none' }}>
-                <StationDot x={s.x} y={s.y} transfer={transfer} color={roles.color(s.id) ?? '#334155'} colors={roles.colors(s.id)} style={st} />
-                <StationLabel x={s.x} y={s.y} name={s.name} reading={s.reading} transfer={transfer} style={st} shift={s.labelOffset} />
+                {!transfer && <StationDot x={s.x} y={s.y} color={su.color(s.id) ?? '#334155'} style={st} />}
+                {su.showsLabel(s.id) && (
+                  <StationLabel x={s.x} y={s.y} name={s.name} reading={s.reading} transfer={transfer} style={st} shift={s.labelOffset} />
+                )}
               </g>
             )
           })}

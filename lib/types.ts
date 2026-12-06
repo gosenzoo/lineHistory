@@ -4,6 +4,9 @@ export interface Station {
   reading?: string   // 駅名の下に小さく出す読み(ローマ字・かな等、任意)
   // 駅名ラベルを既定の位置(駅の真上)からずらす量。路線スケール 1 のときの値
   labelOffset?: { dx: number; dy: number }
+  // 別の座標にある駅と「同じ駅」として扱う場合の、相手の駅 ID。
+  // 路線ごとに乗り入れる座標が違う乗換駅になり、両方の座標をつないだ大きな乗換駅アイコンで描く
+  linkedTo?: string
   x: number
   y: number
 }

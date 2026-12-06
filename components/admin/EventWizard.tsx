@@ -304,8 +304,9 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     }
   }
 
-  function handlePlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef) {
-    const s: PendingStation = { id: genId(), name, x, y, reading }
+  function handlePlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) {
+    // linkTo: 既存の駅と同じ駅として扱う(座標違いの乗換駅)
+    const s: PendingStation = { id: genId(), name, x, y, reading, linkedTo: linkTo }
     switch (w.type) {
       case 'line_open':
       case 'line_extend':
@@ -571,6 +572,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           onStationClick={handleStationClick}
           onPlace={map.canPlace ? handlePlace : undefined}
           segmentMode={map.segmentMode}
+          allowLink={w.type === 'line_open' || w.type === 'line_extend'}
           onSegmentClick={handleSegmentClick}
           hint={map.hint}
           canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
