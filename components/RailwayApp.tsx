@@ -5,11 +5,13 @@ import Link from 'next/link'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import { loadData } from '@/lib/store'
 import { computeMapState } from '@/lib/engine'
-import type { RailwayData, RailwayEvent } from '@/lib/types'
+import type { RailwayData, RailwayEvent, Line } from '@/lib/types'
 import MapView from './MapView'
 import Timeline from './Timeline'
 import EventLog from './EventLog'
 import params from '@/paramSettings'
+import { buildLinePoints, linePath } from '@/lib/geometry'
+import { getMapStyle, lineBadge, MAP_FONT } from '@/lib/mapStyle'
 
 // ── Play steps ────────────────────────────────────────────────────────────────
 // A "step" is one event group (same date + orderIndex) or a year-end marker.
@@ -53,6 +55,38 @@ function buildPlaySteps(events: RailwayEvent[], minYear: number, maxYear: number
   return steps
 }
 
+// ── 画面に重ねる表示部品 ─────────────────────────────────────────────────────
+
+// 路線記号のバッジ(角丸の四角に路線色)
+function LineBadge({ line, size = 28 }: { line: Line; size?: number }) {
+  const text = lineBadge(line)
+  return (
+    <span
+      className="inline-flex items-center justify-center rounded-md text-white font-bold leading-none shrink-0 shadow-sm"
+      style={{
+        background: line.color, minWidth: size, height: size, padding: `0 ${size * 0.18}px`,
+        fontSize: size * (text.length >= 3 ? 0.46 : 0.62), fontFamily: MAP_FONT,
+      }}
+    >
+      {text}
+    </span>
+  )
+}
+
+// イベントが対象とする路線
+function eventLineId(e: RailwayEvent): string | undefined {
+  switch (e.type) {
+    case 'line_open': case 'line_extend': case 'line_close': case 'station_open': return e.lineId
+    case 'section_replace': return e.oldLineId
+    default: return undefined
+  }
+}
+
+function formatDate(date: string): string {
+  const [y, m, d] = date.split('-').map(Number)
+  return `${y}年${m}月${d}日`
+}
+
 // ── Component ─────────────────────────────────────────────────────────────────
 
 export default function RailwayApp() {
@@ -61,6 +95,8 @@ export default function RailwayApp() {
   })
   const [stepIdx, setStepIdx] = useState(-1)   // -1 = not yet initialized
   const [isPlaying, setIsPlaying] = useState(false)
+  // 路線アニメーションが終わったステップ(-1 = まだ)。描画の長さが路線ごとに違うので、完了を待って次へ進む
+  const [animDoneStep, setAnimDoneStep] = useState(-1)
 
   useEffect(() => {
     const stored = loadData()
@@ -89,9 +125,8 @@ export default function RailwayApp() {
   const year = currentStep ? parseInt(currentStep.date.slice(0, 4)) : 0
 
   // ── Play loop ─────────────────────────────────────────────────────────────
-  // Waits for the current step's animation to finish, then advances.
-  // - Event group step with line animation: long delay
-  // - Year-end step or non-line event: short delay
+  // - 路線アニメーションのあるステップ: 描画の完了(MapView からの通知)を待ち、少し間を置いて次へ
+  // - 年末ステップ・路線の動きがないイベント: 短い時間で次へ
   useEffect(() => {
     if (!isPlaying || stepIdx < 0) return
     if (stepIdx >= playSteps.length - 1) {
@@ -100,13 +135,14 @@ export default function RailwayApp() {
     }
 
     const step = playSteps[stepIdx]
-    const delay = step.hasLineAnim
-      ? params.stationAppearMs + params.animDurationMs + params.pauseAfterAnimMs
-      : params.yearDurationMs
+    if (step.hasLineAnim && animDoneStep !== stepIdx) return   // 描画完了待ち
+    const delay = step.hasLineAnim ? params.pauseAfterAnimMs : params.yearDurationMs
 
     const timer = setTimeout(() => setStepIdx(i => i + 1), delay)
     return () => clearTimeout(timer)
-  }, [isPlaying, stepIdx, playSteps])
+  }, [isPlaying, stepIdx, playSteps, animDoneStep])
+
+  const handleAnimationsDone = useCallback(() => setAnimDoneStep(stepIdx), [stepIdx])
 
   // ── Derived state ─────────────────────────────────────────────────────────
 
@@ -134,6 +170,41 @@ export default function RailwayApp() {
     setIsPlaying(prev => !prev)
   }, [isPlaying, stepIdx, playSteps])
 
+  // ── 画面に重ねる表示の内容 ─────────────────────────────────────────────────
+
+  // タイトルバー: 現在のステップまでで最後に起きたイベント
+  const titleEvents = (() => {
+    for (let i = stepIdx; i >= 0; i--) {
+      const s = playSteps[i]
+      if (!s || s.orderIndex === undefined) continue
+      return data.events.filter(e => e.date === s.date && e.orderIndex === s.orderIndex)
+    }
+    return []
+  })()
+
+  // 凡例: 現在ある路線を、最初に登場した順に並べる
+  const legendLines = (() => {
+    const firstSeen = new Map<string, number>()
+    const sorted = [...data.events].sort((a, b) => a.date.localeCompare(b.date) || a.orderIndex - b.orderIndex)
+    sorted.forEach((e, i) => {
+      const ids = e.type === 'section_replace' ? e.newLines.map(n => n.lineId) : [eventLineId(e)]
+      for (const id of ids) if (id && !firstSeen.has(id)) firstSeen.set(id, i)
+    })
+    return mapState.activeLines
+      .map(al => al.line)
+      .sort((a, b) => (firstSeen.get(a.id) ?? 0) - (firstSeen.get(b.id) ?? 0))
+  })()
+
+  // ミニマップ: キャンバス全体の路線
+  const mapStyle = getMapStyle(data.styleScale)
+  const stationMap = new Map(data.stations.map(s => [s.id, s]))
+  const vb = {
+    x: -(data.canvas?.left ?? 0),
+    y: -(data.canvas?.top ?? 0),
+    w: 800 + (data.canvas?.left ?? 0) + (data.canvas?.right ?? 0),
+    h: 550 + (data.canvas?.top ?? 0) + (data.canvas?.bottom ?? 0),
+  }
+
   if (year === 0) return null
 
   return (
@@ -149,7 +220,7 @@ export default function RailwayApp() {
       </header>
 
       <div className="flex flex-1 overflow-hidden">
-        <main className="flex-1 overflow-hidden">
+        <main className="flex-1 overflow-hidden relative" style={{ fontFamily: MAP_FONT }}>
           <MapView
             stations={data.stations}
             mapState={mapState}
@@ -158,7 +229,57 @@ export default function RailwayApp() {
             canvas={data.canvas}
             styleScale={data.styleScale}
             animated={isPlaying}
+            onAnimationsDone={handleAnimationsDone}
           />
+
+          {/* タイトルバー(左上): 直近のイベント */}
+          {titleEvents.length > 0 && (
+            <div className="absolute top-3 left-3 max-w-[60%] bg-white/85 backdrop-blur-sm rounded-xl shadow-md px-3 py-2 pointer-events-none">
+              {titleEvents.map(e => {
+                const line = data.lines.find(l => l.id === eventLineId(e))
+                return (
+                  <div key={e.id} className="flex items-center gap-2 py-0.5">
+                    {line && <LineBadge line={line} size={30} />}
+                    <div className="min-w-0">
+                      <p className="text-slate-900 font-bold text-lg leading-tight truncate">{e.label}</p>
+                      <p className="text-xs font-medium leading-tight" style={{ color: line?.color ?? '#475569' }}>
+                        {formatDate(e.date)}
+                      </p>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
+          {/* ミニマップ(右上): 路線網の全体 */}
+          {mapState.activeLines.length > 0 && (
+            <div className="absolute top-3 right-3 w-44 bg-white/85 backdrop-blur-sm rounded-xl shadow-md p-1.5 pointer-events-none">
+              <svg viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`} className="w-full block">
+                {mapState.activeLines.map(({ line, stationIds }) => {
+                  const geo = data.geometries.find(g => g.lineId === line.id)
+                  return (
+                    <path key={line.id}
+                      d={linePath(buildLinePoints(stationIds, stationMap, geo), mapStyle.scale)}
+                      fill="none" stroke={line.color} strokeWidth={vb.w / 55}
+                      strokeLinecap="round" strokeLinejoin="round" />
+                  )
+                })}
+              </svg>
+            </div>
+          )}
+
+          {/* 凡例(左下): 路線記号のバッジ */}
+          {legendLines.length > 0 && (
+            <div className="absolute bottom-3 left-3 max-w-[80%] flex flex-wrap items-center gap-1.5 bg-white/85 backdrop-blur-sm rounded-xl shadow-md px-2.5 py-2 pointer-events-none">
+              {legendLines.map(line => (
+                <span key={line.id} className="inline-flex items-center gap-1.5 pr-1.5">
+                  <LineBadge line={line} size={28} />
+                  <span className="text-slate-800 text-sm font-bold whitespace-nowrap">{line.name}</span>
+                </span>
+              ))}
+            </div>
+          )}
         </main>
         <EventLog events={data.events} currentYear={year} />
       </div>

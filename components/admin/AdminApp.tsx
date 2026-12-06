@@ -21,7 +21,7 @@ const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
   section_replace: { label: '区間改編',  cls: 'bg-purple-800 text-purple-200' },
 }
 
-type LeftTab    = 'events' | 'lines' | 'canvas'
+type LeftTab    = 'events' | 'lines' | 'stations' | 'canvas'
 type EventsMode = 'list' | 'wizard' | 'edit'   // イベントタブの左側: 一覧 / 追加フォーム / 編集フォーム
 
 const HISTORY_LIMIT    = 100
@@ -230,14 +230,14 @@ export default function AdminApp() {
         <aside className="w-80 bg-slate-900 border-r border-slate-700 flex flex-col shrink-0">
           {/* Tabs */}
           <div className="flex border-b border-slate-700 shrink-0">
-            {(['events', 'lines', 'canvas'] as LeftTab[]).map(tab => (
+            {(['events', 'lines', 'stations', 'canvas'] as LeftTab[]).map(tab => (
               <button
                 key={tab}
                 onClick={() => selectTab(tab)}
                 className={`flex-1 py-2.5 text-xs font-medium transition-colors
                   ${leftTab === tab ? 'text-white border-b-2 border-blue-500' : 'text-slate-400 hover:text-slate-200'}`}
               >
-                {tab === 'events' ? `イベント` : tab === 'lines' ? `路線` : 'キャンバス'}
+                {tab === 'events' ? `イベント` : tab === 'lines' ? `路線` : tab === 'stations' ? '駅' : 'キャンバス'}
               </button>
             ))}
           </div>
@@ -529,6 +529,35 @@ export default function AdminApp() {
             </div>
           )}
 
+          {/* 駅タブ: 駅名と読み(駅名の下に小さく出る)の編集 */}
+          {leftTab === 'stations' && (
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-700/50">
+              {data.stations.length === 0 ? (
+                <p className="text-slate-500 text-sm p-4">駅がありません。駅はイベントの追加時に地図上で配置します。</p>
+              ) : (
+                data.stations.map(s => {
+                  const update = (patch: { name?: string; reading?: string }) =>
+                    handleDataUpdate({ ...data, stations: data.stations.map(x => (x.id === s.id ? { ...x, ...patch } : x)) })
+                  const inputCls = 'w-full bg-slate-700 text-white text-sm rounded px-2 py-1 border border-slate-600 focus:border-blue-400 outline-none'
+                  return (
+                    <div key={s.id} className="px-4 py-2 flex gap-2">
+                      <input
+                        type="text" value={s.name} aria-label="駅名" placeholder="駅名"
+                        onChange={e => update({ name: e.target.value })}
+                        className={inputCls}
+                      />
+                      <input
+                        type="text" value={s.reading ?? ''} aria-label="読み" placeholder="読み(任意)"
+                        onChange={e => update({ reading: e.target.value || undefined })}
+                        className={inputCls}
+                      />
+                    </div>
+                  )
+                })
+              )}
+            </div>
+          )}
+
           <div className="px-4 py-3 border-t border-slate-700 text-xs text-slate-500 shrink-0">
             <p>駅: {data.stations.length}件 ／ ジオメトリ: {data.geometries.length}路線</p>
           </div>
@@ -539,8 +568,8 @@ export default function AdminApp() {
           {/* イベントの追加・編集中は、フォーム側がここに地図(その日付時点の路線)を描く */}
           <div ref={setMapHost} className={leftTab === 'events' && eventsMode !== 'list' ? 'h-full' : 'hidden'} />
 
-          {/* イベントタブ(一覧): 廃止済みも含む全路線 */}
-          {leftTab === 'events' && eventsMode === 'list' && (
+          {/* イベントタブ(一覧)・駅タブ: 廃止済みも含む全路線 */}
+          {((leftTab === 'events' && eventsMode === 'list') || leftTab === 'stations') && (
             <MapEditor
               stations={data.stations} pendingStations={[]}
               mapState={computeFullMapState(data.lines, data.events)}

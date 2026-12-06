@@ -1,6 +1,7 @@
 export interface Station {
   id: string
   name: string
+  reading?: string   // 駅名の下に小さく出す読み(ローマ字・かな等、任意)
   x: number
   y: number
 }
@@ -9,6 +10,7 @@ export interface Line {
   id: string
   name: string
   color: string
+  badge?: string     // 凡例やタイトルに出す路線記号(例: 1, S1, JY)。未指定なら路線名の先頭1文字
 }
 
 export interface ActiveLine {
@@ -75,16 +77,21 @@ export type RailwayEvent =
   | StationCloseEvent
   | SectionReplaceEvent
 
+// 線種: normal = 通常の塗りつぶし線 / cased = 両端に枠がある線(中が白抜き)
+export type LineStyleKind = 'normal' | 'cased'
+
 export interface Waypoint {
   x: number
   y: number
   tension?: number
+  style?: LineStyleKind   // 指定すると、この点から先(次の駅まで)の線種を切り替える
 }
 
 export interface LineSegmentGeometry {
   fromStationId: string
   toStationId: string
   waypoints: Waypoint[]
+  style?: LineStyleKind   // この駅間の始点側の線種(未指定 = normal)
 }
 
 export interface LineGeometry {

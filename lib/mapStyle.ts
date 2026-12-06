@@ -3,18 +3,24 @@
 export interface MapStyle {
   scale: number            // 路線全体のスケール(操作用の印や丸みの基準にも掛ける)
   lineWidth: number        // 路線の太さ
-  singleR: number          // 単独駅の半径(直径 = 路線の太さ)
-  singleGap: number        // 単独駅の透明な縁取りの幅
+  casedInnerWidth: number  // 枠線(cased)の白抜き部分の太さ
+  stationR: number         // 通常駅の半径(線の幅の内側に収まる白丸)
+  stationStroke: number    // 通常駅の縁取り(路線色)の太さ
   transferR: number        // 乗換駅の半径
   transferStroke: number   // 乗換駅の縁取りの幅
   fontSize: number         // 駅名の文字サイズ
-  labelOffsetSingle: number    // 駅の中心から駅名までの距離(単独駅)
+  readingSize: number      // 駅名の下の読みの文字サイズ
+  labelOffsetSingle: number    // 駅の中心から駅名ラベルの下端までの距離(通常駅)
   labelOffsetTransfer: number  // 同(乗換駅)
 }
 
-export const TRANSFER_FILL   = 'white'
-export const TRANSFER_STROKE = '#334155'
-export const LABEL_COLOR     = '#0f172a'
+export const STATION_FILL    = 'white'
+export const TRANSFER_STROKE = '#111827'
+export const LABEL_COLOR     = '#111827'
+export const READING_COLOR   = '#374151'
+export const CASED_INNER     = 'white'
+// 駅名などの書体: 英数字は DIN 系、日本語は太めのゴシック (app/layout.tsx で読み込み)
+export const MAP_FONT = 'var(--font-barlow), var(--font-noto-jp), "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif'
 
 // scale: 路線全体のスケール(RailwayData.styleScale)。線・駅・文字をまとめて拡大縮小する
 export function getMapStyle(scale?: number): MapStyle {
@@ -23,17 +29,19 @@ export function getMapStyle(scale?: number): MapStyle {
   return {
     scale: s,
     lineWidth,
-    singleR: lineWidth / 2,
-    singleGap: 3 * s,
-    transferR: 12 * s,
-    transferStroke: 3 * s,
+    casedInnerWidth: lineWidth * 0.5,
+    stationR: lineWidth * 0.3,
+    stationStroke: lineWidth * 0.12,
+    transferR: lineWidth * 0.72,
+    transferStroke: lineWidth * 0.3,
     fontSize: 13 * s,
-    labelOffsetSingle: 12 * s,
-    labelOffsetTransfer: 19 * s,
+    readingSize: 7.5 * s,
+    labelOffsetSingle: 8 * s,
+    labelOffsetTransfer: 10.5 * s,
   }
 }
 
-// 乗換駅 = 2路線以上が通る駅。それ以外は単独駅として路線色の小さな丸で描く
+// 乗換駅 = 2路線以上が通る駅
 export function stationRoles(activeLines: { line: { color: string }; stationIds: string[] }[]) {
   const colors = new Map<string, string[]>()   // stationId → 通る路線の色
   for (const { line, stationIds } of activeLines) {
@@ -46,4 +54,9 @@ export function stationRoles(activeLines: { line: { color: string }; stationIds:
     isTransfer: (sid: string) => (colors.get(sid)?.length ?? 0) >= 2,
     color: (sid: string): string | undefined => colors.get(sid)?.[0],
   }
+}
+
+// 路線記号(凡例・タイトル用)。未設定なら路線名の先頭1文字
+export function lineBadge(line: { name: string; badge?: string }): string {
+  return line.badge?.trim() || [...line.name][0] || '?'
 }

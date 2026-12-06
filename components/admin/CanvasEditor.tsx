@@ -1,12 +1,12 @@
 'use client'
 
-import { useId, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import type { RailwayData, BackgroundImage } from '@/lib/types'
 import { computeFullMapState } from '@/lib/engine'
-import { buildLinePoints, linePath } from '@/lib/geometry'
+import { buildLinePoints, lineRuns } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
-import { getMapStyle, stationRoles, LABEL_COLOR } from '@/lib/mapStyle'
-import { StationGapMask, StationDot } from '@/components/StationMarks'
+import { getMapStyle, stationRoles } from '@/lib/mapStyle'
+import { StationDot, StationLabel, LineStroke } from '@/components/StationMarks'
 
 const VB_W = 800
 const VB_H = 550
@@ -50,7 +50,6 @@ export default function CanvasEditor({ data, selectedId, onSelect, onUpdate }: P
   const st = getMapStyle(data.styleScale)
   const roles = stationRoles(mapState.activeLines)
   const activeStations = data.stations.filter(s => mapState.activeStationIds.has(s.id))
-  const maskId = `station-gap-${useId().replace(/[^a-zA-Z0-9]/g, '')}`
 
   const vbX = -(data.canvas?.left ?? 0)
   const vbY = -(data.canvas?.top ?? 0)
@@ -181,27 +180,19 @@ export default function CanvasEditor({ data, selectedId, onSelect, onUpdate }: P
 
         {/* 路線・駅(位置合わせの参考表示。操作はできない) */}
         <g style={{ pointerEvents: 'none' }}>
-          <StationGapMask id={maskId} stations={activeStations.filter(s => !roles.isTransfer(s.id))} style={st} />
-          <g mask={`url(#${maskId})`}>
-            {mapState.activeLines.map(({ line, stationIds }) => {
-              const geo = data.geometries.find(g => g.lineId === line.id)
-              return (
-                <path key={line.id}
-                  d={linePath(buildLinePoints(stationIds, stationMap, geo), st.scale)} fill="none"
-                  stroke={line.color} strokeWidth={st.lineWidth}
-                  strokeLinecap="round" strokeLinejoin="round" />
-              )
-            })}
-          </g>
+          {mapState.activeLines.map(({ line, stationIds }) => {
+            const geo = data.geometries.find(g => g.lineId === line.id)
+            return (
+              <LineStroke key={line.id} runs={lineRuns(buildLinePoints(stationIds, stationMap, geo), st.scale)}
+                color={line.color} style={st} />
+            )
+          })}
           {activeStations.map(s => {
             const transfer = roles.isTransfer(s.id)
             return (
               <g key={s.id}>
                 <StationDot x={s.x} y={s.y} transfer={transfer} color={roles.color(s.id) ?? '#334155'} style={st} />
-                <text x={s.x} y={s.y - (transfer ? st.labelOffsetTransfer : st.labelOffsetSingle)}
-                  textAnchor="middle" fontSize={st.fontSize} fill={LABEL_COLOR} fontFamily="sans-serif">
-                  {s.name}
-                </text>
+                <StationLabel x={s.x} y={s.y} name={s.name} reading={s.reading} transfer={transfer} style={st} />
               </g>
             )
           })}

@@ -1,16 +1,17 @@
 'use client'
 
-import { useState, useRef, useId } from 'react'
+import { useState, useRef } from 'react'
 import type { Station, MapState, LineGeometry, CanvasExpansion, BackgroundImage } from '@/lib/types'
-import { buildLinePoints, linePath } from '@/lib/geometry'
+import { buildLinePoints, lineRuns } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
-import { getMapStyle, stationRoles, LABEL_COLOR } from '@/lib/mapStyle'
-import { StationGapMask, StationDot } from '@/components/StationMarks'
+import { getMapStyle, stationRoles } from '@/lib/mapStyle'
+import { StationDot, StationLabel, LineStroke } from '@/components/StationMarks'
 import BackgroundImages from '@/components/BackgroundImages'
 
 export interface PendingStation {
   id: string
   name: string
+  reading?: string
   x: number
   y: number
 }
@@ -25,7 +26,7 @@ interface Props {
   mode: MapEditorMode
   selectedIds: string[]
   onStationClick?: (id: string) => void
-  onPlace?: (name: string, x: number, y: number) => void
+  onPlace?: (name: string, x: number, y: number, reading?: string) => void
   highlightStationIds?: string[]
   highlightLineId?: string  // この路線をフルカラー表示、他は暗く
   canvas?: CanvasExpansion
@@ -56,9 +57,8 @@ export default function MapEditor({
   // 駅・路線の見た目は描画画面と同じ
   const st = getMapStyle(styleScale)
   const roles = stationRoles(mapState.activeLines)
-  const maskId = `station-gap-${useId().replace(/[^a-zA-Z0-9]/g, '')}`
   const svgRef = useRef<SVGSVGElement>(null)
-  const [placingAt, setPlacingAt] = useState<{ x: number; y: number; name: string } | null>(null)
+  const [placingAt, setPlacingAt] = useState<{ x: number; y: number; name: string; reading: string } | null>(null)
 
   const stationMap = new Map([
     ...stations.map(s => [s.id, s] as const),
@@ -86,7 +86,7 @@ export default function MapEditor({
     if (mode === 'readonly' || !onPlace) return
     if (panZoom.wasGesturing()) return
     const coords = toSVGCoords(e)
-    setPlacingAt({ ...coords, name: '' })
+    setPlacingAt({ ...coords, name: '', reading: '' })
   }
 
   function handleStationClick(e: React.MouseEvent, id: string) {
@@ -98,7 +98,7 @@ export default function MapEditor({
 
   function commitPlace() {
     if (!placingAt || !placingAt.name.trim()) return
-    onPlace?.(placingAt.name.trim(), placingAt.x, placingAt.y)
+    onPlace?.(placingAt.name.trim(), placingAt.x, placingAt.y, placingAt.reading.trim() || undefined)
     setPlacingAt(null)
   }
 
@@ -124,29 +124,15 @@ export default function MapEditor({
           <rect x={vbX} y={vbY} width={vbW} height={vbH} fill="#ffffff" />
           <BackgroundImages images={backgrounds} />
 
-          <StationGapMask id={maskId}
-            stations={allDisplayStations.filter(s => !roles.isTransfer(s.id) && !isSpecial(s.id))} style={st} />
-
-          <g mask={`url(#${maskId})`}>
-          {/* Active lines with curves */}
+          {/* Active lines */}
           {mapState.activeLines.map(({ line, stationIds }) => {
             const geo = geometries.find(g => g.lineId === line.id)
-            const pts = buildLinePoints(stationIds, stationMap, geo)
             const isHL = !highlightLineId || line.id === highlightLineId
             return (
-              <path
-                key={line.id}
-                d={linePath(pts, st.scale)}
-                fill="none"
-                stroke={line.color}
-                strokeWidth={st.lineWidth}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                opacity={isHL ? 1 : 0.2}
-              />
+              <LineStroke key={line.id} runs={lineRuns(buildLinePoints(stationIds, stationMap, geo), st.scale)}
+                color={line.color} style={st} opacity={isHL ? 1 : 0.2} />
             )
           })}
-          </g>
 
           {/* Selected station path preview (straight lines as placeholder) */}
           {selectedIds.length > 1 && (
@@ -173,9 +159,7 @@ export default function MapEditor({
 
             const special = isPending || isSelected || isHighlighted
             const transfer = roles.isTransfer(station.id)
-            const labelOffset = special
-              ? 12 * s
-              : transfer ? st.labelOffsetTransfer : st.labelOffsetSingle
+            const labelOffset = special ? 10 * s : undefined
             const fill = isPending ? '#FBBF24' : isSelected ? '#3B82F6' : isHighlighted ? '#A78BFA' : 'white'
 
             return (
@@ -193,10 +177,8 @@ export default function MapEditor({
                     {selIdx + 1}
                   </text>
                 )}
-                <text x={station.x} y={station.y - labelOffset} textAnchor="middle" fontSize={st.fontSize}
-                  fill={isPending ? '#B45309' : LABEL_COLOR} fontFamily="sans-serif">
-                  {station.name}
-                </text>
+                <StationLabel x={station.x} y={station.y} name={station.name} reading={station.reading}
+                  transfer={transfer} style={st} offset={labelOffset} color={isPending ? '#B45309' : undefined} />
               </g>
             )
           })}
@@ -235,6 +217,16 @@ export default function MapEditor({
               if (e.key === 'Escape') setPlacingAt(null)
             }}
             placeholder="駅名を入力..."
+          />
+          <input
+            className="w-32 bg-slate-700 text-white text-sm rounded px-2 py-1 outline-none border border-slate-600 focus:border-blue-400"
+            value={placingAt.reading}
+            onChange={e => setPlacingAt(p => p ? { ...p, reading: e.target.value } : null)}
+            onKeyDown={e => {
+              if (e.key === 'Enter') commitPlace()
+              if (e.key === 'Escape') setPlacingAt(null)
+            }}
+            placeholder="読み(任意)"
           />
           <button onClick={commitPlace} className="text-xs bg-yellow-600 hover:bg-yellow-500 text-white px-2 py-1 rounded">追加</button>
           <button onClick={() => setPlacingAt(null)} className="text-xs text-slate-400 hover:text-white px-1">✕</button>

@@ -240,8 +240,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     }
   }
 
-  function handlePlace(name: string, x: number, y: number) {
-    const s: PendingStation = { id: genId(), name, x, y }
+  function handlePlace(name: string, x: number, y: number, reading?: string) {
+    const s: PendingStation = { id: genId(), name, x, y, reading }
     switch (w.type) {
       case 'line_extend':
         setW(prev => ({ ...prev, pendingStations: [...prev.pendingStations, s], lineStationIds: [...prev.lineStationIds, s.id] }))

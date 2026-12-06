@@ -1,26 +1,34 @@
 'use client'
 
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { MapState, Station, LineGeometry, BackgroundImage, CanvasExpansion } from '@/lib/types'
-import { buildLinePoints, linePath } from '@/lib/geometry'
+import { buildLinePoints, linePath, lineRuns } from '@/lib/geometry'
 import params from '@/paramSettings'
 import BackgroundImages from './BackgroundImages'
-import { getMapStyle, stationRoles, LABEL_COLOR, TRANSFER_FILL, TRANSFER_STROKE } from '@/lib/mapStyle'
+import { StationDot, StationLabel } from './StationMarks'
+import { getMapStyle, stationRoles, CASED_INNER } from '@/lib/mapStyle'
 
 // ── animation constants ───────────────────────────────────────────────────────
 
-const ANIM_MS           = params.animDurationMs
-const ANIM_RAMP_MS      = params.animRampMs
-const STATION_APPEAR_MS = params.stationAppearMs
-const STATION_ARRIVE_MS = params.stationArriveMs
+const STATION_APPEAR_MS     = params.stationAppearMs
+const STATION_ARRIVE_MS     = params.stationArriveMs
+const ANIM_RAMP_MS          = params.animRampMs
+const DRAW_SPEED            = params.drawSpeed
+const CAMERA_ZOOM           = params.cameraZoom
+const CAMERA_TRAVEL_MAX_MS  = params.cameraTravelMaxMs
+const MIN_DRAW_MS           = 400    // 短い線でも最低これだけかけて描く
+const CAMERA_FOLLOW_TAU_MS  = 120    // 先端を追うときのカメラの追従の速さ(小さいほど機敏)
+const CAMERA_TRAVEL_TAU_MS  = 300    // 次の開始地点へ移動するときの速さ
 
 // appearance constants
-const MAP_BG             = '#ffffff'
+const MAP_BG = '#ffffff'
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-function easeOut(t: number): number {
-  return 1 - (1 - t) ** 3
+// 少し行き過ぎてから戻る(駅の丸が「ポン」と出る動き)
+function easeOutBack(t: number): number {
+  const c1 = 1.70158, c3 = c1 + 1
+  return 1 + c3 * (t - 1) ** 3 + c1 * (t - 1) ** 2
 }
 
 // 台形の速度プロファイル: 開始 rampMs で加速 → 等速 → 終了 rampMs で減速。戻り値は進捗 0→1
@@ -57,32 +65,59 @@ function findDistOnPath(path: SVGPathElement, x: number, y: number): number {
 }
 
 function scaleTransform(x: number, y: number, s: number): string {
-  return s >= 1 ? '' : `translate(${x},${y}) scale(${s}) translate(${-x},${-y})`
+  return `translate(${x},${y}) scale(${s}) translate(${-x},${-y})`
+}
+
+type Range = [number, number]
+
+// 表示する区間の一覧 → stroke-dasharray(それ以外は隠す)
+function dashFromIntervals(intervals: Range[]): string {
+  const parts: number[] = [0]
+  let pos = 0
+  for (const [a, b] of [...intervals].sort((p, q) => p[0] - q[0])) {
+    if (b <= a) continue
+    parts.push(Math.max(0, a - pos), b - a)
+    pos = b
+  }
+  parts.push(99999)
+  return parts.map(n => n.toFixed(2)).join(' ')
 }
 
 // ── types ─────────────────────────────────────────────────────────────────────
 
-interface StationPos { x: number; y: number }
+interface Pos { x: number; y: number }
 
 // open / extend: drawn 0→totalLength  |  close: drawn totalLength→0
 type AnimKind = 'open' | 'extend' | 'close'
 
+// 枠線(cased)の白抜き部分 1区間が、路線全体のパス上のどこに当たるか
+interface RunMetric {
+  a: number          // 路線パス上の開始距離
+  b: number          // 同 終了距離
+  sameDir: boolean   // 区間の向きが路線パスの向きと同じか
+}
+
 interface LineAnim {
   kind: AnimKind
-  startTime: number
+  lineId: string
+  started: boolean           // カメラが開始地点に着いて描画が始まったか
+  createdAt: number
+  startTime: number          // 描画を始めた時刻(started 後に有効)
   totalLength: number
+  durationMs: number         // 線を描く(消す)のにかける時間
   forwardPathD: string
   reversed: boolean          // path was reversed at setup
-  // extend only: keep existing portion visible via dasharray
-  existingLen: number        // 0 for open/close
+  existingLen: number        // extend only: すでに描かれている部分の長さ
   extAnimFrom: 'junction' | 'tip'  // only meaningful for 'extend'
   // phase A: start/tip station appears before line draws (open/extend)
   startStationId: string
   phaseAMs: number           // 0 if start station is not new (or close)
-  stationPositions: Map<string, StationPos>
+  stationPositions: Map<string, Pos>
   affectedStationIds: Set<string>     // new stations (open/extend) or disappearing (close)
   stationDistances: Map<string, number>
   stationAppearTimes: Map<string, number>
+  startPoint: Pos            // 描画が始まる地点(カメラの移動先)
+  runs: Map<number, RunMetric>
 }
 
 // ghost path rendered while a line is closing
@@ -90,10 +125,8 @@ interface ClosingLine {
   animId: string
   lineId: string
   color: string
-  pathD: string              // forward d (before possible reversal)
-  reversed: boolean
-  totalLength: number
-  animDirection: 'start' | 'end'
+  pathD: string              // 消去の進む向きに合わせた d(末尾から消える)
+  casedDs: string[]          // 枠線区間の白抜き部分
   stationIds: string[]       // stations that disappear
 }
 
@@ -107,93 +140,209 @@ interface Props {
   canvas?: CanvasExpansion
   styleScale?: number
   animated?: boolean
+  // この mapState への変化に伴うアニメーションがすべて終わったとき(何もなければすぐ)に呼ばれる
+  onAnimationsDone?: () => void
 }
 
-export default function MapView({ stations, mapState, geometries, backgrounds, canvas, styleScale, animated = false }: Props) {
+export default function MapView({
+  stations, mapState, geometries, backgrounds, canvas, styleScale, animated = false, onAnimationsDone,
+}: Props) {
   const st = getMapStyle(styleScale)
   const stationMap = new Map(stations.map(s => [s.id, s]))
 
   const pathRefs         = useRef<Map<string, SVGPathElement>>(new Map())
+  const runRefs          = useRef<Map<string, Map<number, SVGPathElement>>>(new Map())   // lineId → 枠線の白抜き区間
   const closingPathRefs  = useRef<Map<string, SVGPathElement>>(new Map())
+  const closingRunRefs   = useRef<Map<string, Map<number, SVGPathElement>>>(new Map())
   const stationRefs      = useRef<Map<string, SVGGElement>>(new Map())
-  // 単独駅の周囲で路線をくり抜くマスク用の円（駅アイコンと同じアニメーションを適用する）
-  const stationMaskRefs  = useRef<Map<string, SVGCircleElement>>(new Map())
 
-  function stationEls(sid: string): SVGElement[] {
-    return [stationRefs.current.get(sid), stationMaskRefs.current.get(sid)].filter((el): el is SVGGElement | SVGCircleElement => !!el)
-  }
-
-  const lineAnimRef            = useRef<Map<string, LineAnim>>(new Map())
-  const prevLineIdsRef         = useRef<Set<string>>(new Set())
-  const prevStationIdsRef      = useRef<Set<string>>(new Set())
-  const prevLineStationIdsRef  = useRef<Map<string, string[]>>(new Map())
-  const rafRef                 = useRef<number | null>(null)
+  const lineAnimRef   = useRef<Map<string, LineAnim>>(new Map())
+  // 直前の状態(路線ごとの色と駅の並び)。廃線時はここから消える線を作る
+  const prevLinesRef  = useRef<Map<string, { color: string; stationIds: string[] }>>(new Map())
+  const prevStationIdsRef = useRef<Set<string>>(new Set())
+  const rafRef        = useRef<number | null>(null)
+  const lastFrameRef  = useRef(0)
+  const onDoneRef     = useRef(onAnimationsDone)
 
   const [closingLines, setClosingLines] = useState<ClosingLine[]>([])
 
   const cameraGroupRef = useRef<SVGGElement>(null)
-  const cameraXRef     = useRef(0)   // current translate X (SVG coords)
-  const cameraYRef     = useRef(0)   // current translate Y
-  const vbParamsRef    = useRef({ vbX: 0, vbY: 0, vbW: 800, vbH: 550 })
+  const camRef         = useRef({ x: 0, y: 0, z: 1 })   // カメラの中心(SVG座標)と拡大率
+  const vbRef          = useRef({ vbX: 0, vbY: 0, vbW: 800, vbH: 550 })
+
+  useEffect(() => { onDoneRef.current = onAnimationsDone })
+
+  function setRef<K>(map: Map<K, SVGPathElement>, key: K, el: SVGPathElement | null) {
+    if (el) map.set(key, el); else map.delete(key)
+  }
+  function setRunRef(store: Map<string, Map<number, SVGPathElement>>, id: string, i: number, el: SVGPathElement | null) {
+    let m = store.get(id)
+    if (!m) { m = new Map(); store.set(id, m) }
+    if (el) m.set(i, el)
+    else { m.delete(i); if (m.size === 0) store.delete(id) }
+  }
+
+  // ── station appearance (t: 0 = 見えない → 1 = 完全に表示) ──────────────────
+
+  function setStationT(sid: string, t: number, pos: Pos | undefined) {
+    const el = stationRefs.current.get(sid)
+    if (!el) return
+    const dot   = el.querySelector<SVGGElement>('[data-dot]')
+    const label = el.querySelector<SVGGElement>('[data-label]')
+    if (t >= 1 || !pos) {
+      dot?.removeAttribute('transform')
+      if (label) label.style.opacity = ''
+      return
+    }
+    const tt = Math.max(0, t)
+    dot?.setAttribute('transform', scaleTransform(pos.x, pos.y, Math.max(0, easeOutBack(tt))))   // 丸は「ポン」と出る
+    if (label) label.style.opacity = String(tt)                                                   // 駅名はフェードイン
+  }
+
+  // ── camera ───────────────────────────────────────────────────────────────────
+
+  function applyCamera() {
+    const g = cameraGroupRef.current
+    if (!g) return
+    const { vbX, vbY, vbW, vbH } = vbRef.current
+    const { x, y, z } = camRef.current
+    g.setAttribute('transform',
+      `translate(${(vbX + vbW / 2).toFixed(2)} ${(vbY + vbH / 2).toFixed(2)}) scale(${z.toFixed(4)}) translate(${(-x).toFixed(2)} ${(-y).toFixed(2)})`)
+  }
+
+  function resetCamera() {
+    const { vbX, vbY, vbW, vbH } = vbRef.current
+    camRef.current = { x: vbX + vbW / 2, y: vbY + vbH / 2, z: 1 }
+    cameraGroupRef.current?.removeAttribute('transform')
+  }
+
+  // ── 枠線の白抜き区間を、線の描画の進み具合に合わせて表示する ─────────────────
+
+  function measureRuns(mainEl: SVGPathElement, els: Map<number, SVGPathElement> | undefined): Map<number, RunMetric> {
+    const out = new Map<number, RunMetric>()
+    if (!els) return out
+    for (const [i, el] of els) {
+      const len = el.getTotalLength()
+      const p0 = el.getPointAtLength(0)
+      const p1 = el.getPointAtLength(len)
+      const d0 = findDistOnPath(mainEl, p0.x, p0.y)
+      const d1 = findDistOnPath(mainEl, p1.x, p1.y)
+      out.set(i, { a: Math.min(d0, d1), b: Math.max(d0, d1), sameDir: d0 <= d1 })
+    }
+    return out
+  }
+
+  function applyRuns(anim: LineAnim, els: Map<number, SVGPathElement> | undefined, visible: Range[]) {
+    if (!els) return
+    for (const [i, m] of anim.runs) {
+      const el = els.get(i)
+      if (!el) continue
+      const local: Range[] = []
+      for (const [lo, hi] of visible) {
+        const x0 = Math.max(lo, m.a), x1 = Math.min(hi, m.b)
+        if (x1 > x0) local.push(m.sameDir ? [x0 - m.a, x1 - m.a] : [m.b - x1, m.b - x0])
+      }
+      el.style.strokeDasharray = dashFromIntervals(local)
+    }
+  }
+
+  function clearRuns(els: Map<number, SVGPathElement> | undefined) {
+    if (!els) return
+    for (const el of els.values()) el.style.strokeDasharray = ''
+  }
+
+  // 路線パス上で現在見えている範囲と、描画の先端の位置
+  function visibleState(anim: LineAnim, progress: number): { visible: Range[]; tip: number } {
+    const total = anim.totalLength
+    if (anim.kind === 'close') {
+      const drawn = total * (1 - progress)
+      return { visible: [[0, drawn]], tip: drawn }
+    }
+    if (anim.kind === 'extend') {
+      const drawn = (total - anim.existingLen) * progress
+      return anim.extAnimFrom === 'tip'
+        ? { visible: [[0, anim.existingLen], [total - drawn, total]], tip: total - drawn }
+        : { visible: [[0, anim.existingLen + drawn]], tip: anim.existingLen + drawn }
+    }
+    return { visible: [[0, total * progress]], tip: total * progress }
+  }
+
+  function applyLine(pathEl: SVGPathElement, anim: LineAnim, progress: number) {
+    const total = anim.totalLength
+    if (anim.kind === 'extend') {
+      const drawn = (total - anim.existingLen) * progress
+      pathEl.style.strokeDashoffset = '0'
+      pathEl.style.strokeDasharray = anim.extAnimFrom === 'tip'
+        // existing | gap shrinking from junction | new segment growing from tip
+        ? `${anim.existingLen} ${Math.max(0, total - anim.existingLen - drawn)} ${drawn}`
+        : `${anim.existingLen + drawn} 99999`
+    } else {
+      const drawn = anim.kind === 'close' ? total * (1 - progress) : total * progress
+      pathEl.style.strokeDasharray  = String(total)
+      pathEl.style.strokeDashoffset = String(total - drawn)
+    }
+  }
 
   // ── RAF ──────────────────────────────────────────────────────────────────────
 
   function runRaf() {
     if (rafRef.current !== null) return
-
-    function setStationScale(sid: string, scale: number, pos: Map<string, StationPos>) {
-      const p  = pos.get(sid)
-      if (!p) return
-      const tr = scaleTransform(p.x, p.y, scale)
-      for (const el of stationEls(sid)) {
-        if (tr) el.setAttribute('transform', tr)
-        else    el.removeAttribute('transform')
-      }
-    }
+    lastFrameRef.current = performance.now()
 
     function frame() {
       const now = performance.now()
+      const dt = Math.min(100, now - lastFrameRef.current)
+      lastFrameRef.current = now
+      const { vbW } = vbRef.current
+      const cam = camRef.current
+
       let anyActive = false
-      const cameraTips: { x: number; y: number }[] = []
+      let anyWaiting = false
+      const targets: Pos[] = []   // カメラが向かう先(描画の先端、または次の開始地点)
 
       for (const [elemId, anim] of lineAnimRef.current) {
-        const elapsed  = now - anim.startTime
-        const TOTAL_MS = anim.phaseAMs + ANIM_MS + STATION_ARRIVE_MS
-
-        // resolve which DOM path element to use
         const pathEl = anim.kind === 'close'
           ? closingPathRefs.current.get(elemId)
           : pathRefs.current.get(elemId)
+        const runEls = anim.kind === 'close'
+          ? closingRunRefs.current.get(elemId)
+          : runRefs.current.get(elemId)
+
+        // ── 開始待ち: カメラが開始地点に着くまで描き始めない ───────────────────
+        if (!anim.started) {
+          const dist = Math.hypot(cam.x - anim.startPoint.x, cam.y - anim.startPoint.y)
+          const arrived = dist < 0.04 * (vbW / cam.z) && Math.abs(cam.z - CAMERA_ZOOM) < 0.08 * CAMERA_ZOOM
+          if (arrived || now - anim.createdAt > CAMERA_TRAVEL_MAX_MS) {
+            anim.started = true
+            anim.startTime = now
+          } else {
+            targets.push(anim.startPoint)
+            anyActive = true
+            anyWaiting = true
+            continue
+          }
+        }
+
+        const elapsed  = now - anim.startTime
+        const TOTAL_MS = anim.phaseAMs + anim.durationMs + STATION_ARRIVE_MS
 
         // ── Phase A: start station appears (open/extend) ──────────────────────
         if (anim.phaseAMs > 0) {
-          const s = easeOut(Math.min(1, elapsed / anim.phaseAMs))
-          setStationScale(anim.startStationId, s, anim.stationPositions)
+          setStationT(anim.startStationId, Math.min(1, elapsed / anim.phaseAMs), anim.stationPositions.get(anim.startStationId))
         }
 
         // ── Line animation ─────────────────────────────────────────────────────
         const lineElapsed = Math.max(0, elapsed - anim.phaseAMs)
-        const progress    = trapezoidProgress(lineElapsed, ANIM_MS, ANIM_RAMP_MS)  // 0→1
+        const progress    = trapezoidProgress(lineElapsed, anim.durationMs, ANIM_RAMP_MS)  // 0→1
+        const { visible, tip } = visibleState(anim, progress)
 
         if (pathEl) {
-          if (anim.kind === 'close') {
-            // erase: drawn goes totalLength→0
-            const drawn = anim.totalLength * (1 - progress)
-            pathEl.style.strokeDashoffset = String(anim.totalLength - drawn)
-          } else if (anim.kind === 'extend') {
-            const extensionLen = anim.totalLength - anim.existingLen
-            const drawn = extensionLen * progress
-            if (anim.extAnimFrom === 'tip') {
-              // 3-value dasharray: existing | gap shrinking from junction | new segment growing from tip
-              pathEl.style.strokeDasharray = `${anim.existingLen} ${Math.max(0, extensionLen - drawn)} ${drawn}`
-            } else {
-              pathEl.style.strokeDasharray = `${anim.existingLen + drawn} 99999`
-            }
-          } else {
-            // open: standard
-            const drawn = anim.totalLength * progress
-            pathEl.style.strokeDashoffset = String(anim.totalLength - drawn)
-          }
+          applyLine(pathEl, anim, progress)
+          applyRuns(anim, runEls, visible)
+          try {
+            const pt = pathEl.getPointAtLength(Math.max(0, Math.min(tip, anim.totalLength)))
+            targets.push({ x: pt.x, y: pt.y })
+          } catch { /* ignore */ }
         }
 
         // ── Station animations ────────────────────────────────────────────────
@@ -203,50 +352,18 @@ export default function MapView({ stations, mapState, geometries, backgrounds, c
 
           if (anim.kind === 'close') {
             // disappear when erase front reaches station
-            const drawn = anim.totalLength * (1 - progress)
-            if (drawn < dist && !anim.stationAppearTimes.has(sid)) {
-              anim.stationAppearTimes.set(sid, now)
-            }
+            if (tip < dist && !anim.stationAppearTimes.has(sid)) anim.stationAppearTimes.set(sid, now)
             const t = anim.stationAppearTimes.get(sid)
-            if (t !== undefined) {
-              const s = easeOut(Math.max(0, 1 - (now - t) / STATION_ARRIVE_MS))
-              setStationScale(sid, s, anim.stationPositions)
-            }
+            if (t !== undefined) setStationT(sid, 1 - (now - t) / STATION_ARRIVE_MS, anim.stationPositions.get(sid))
           } else {
             // appear when line reaches station
             const drawn = anim.kind === 'extend'
               ? (anim.totalLength - anim.existingLen) * progress
               : anim.totalLength * progress
-            if (drawn >= dist && !anim.stationAppearTimes.has(sid)) {
-              anim.stationAppearTimes.set(sid, now)
-            }
+            if (drawn >= dist && !anim.stationAppearTimes.has(sid)) anim.stationAppearTimes.set(sid, now)
             const t = anim.stationAppearTimes.get(sid)
-            if (t !== undefined) {
-              const s = easeOut(Math.min(1, (now - t) / STATION_ARRIVE_MS))
-              setStationScale(sid, s, anim.stationPositions)
-            }
+            if (t !== undefined) setStationT(sid, (now - t) / STATION_ARRIVE_MS, anim.stationPositions.get(sid))
           }
-        }
-
-        // ── Camera: collect drawing tip ───────────────────────────────────────
-        if (pathEl) {
-          let tipDist: number
-          if (anim.kind === 'open') {
-            tipDist = anim.totalLength * progress
-          } else if (anim.kind === 'extend') {
-            const extensionLen = anim.totalLength - anim.existingLen
-            const drawn = extensionLen * progress
-            tipDist = anim.extAnimFrom === 'tip'
-              ? anim.totalLength - drawn
-              : anim.existingLen + drawn
-          } else {
-            // close: erase front moves from 0 toward totalLength
-            tipDist = anim.totalLength * (1 - progress)
-          }
-          try {
-            const pt = pathEl.getPointAtLength(Math.max(0, Math.min(tipDist, anim.totalLength)))
-            cameraTips.push({ x: pt.x, y: pt.y })
-          } catch { /* ignore */ }
         }
 
         // ── Completion ────────────────────────────────────────────────────────
@@ -256,16 +373,12 @@ export default function MapView({ stations, mapState, geometries, backgrounds, c
             pathEl.style.strokeDasharray  = ''
             pathEl.style.strokeDashoffset = ''
           }
+          clearRuns(runEls)
           if (anim.kind === 'close') {
-            // remove ghost; hide disappearing stations
+            // remove ghost (消える駅も一緒に描画対象から外れる)
             setClosingLines(prev => prev.filter(cl => cl.animId !== elemId))
-            for (const sid of anim.affectedStationIds) {
-              for (const el of stationEls(sid)) { el.removeAttribute('transform'); el.style.visibility = 'hidden' }
-            }
           } else {
-            for (const sid of anim.affectedStationIds) {
-              setStationScale(sid, 1, anim.stationPositions)
-            }
+            for (const sid of anim.affectedStationIds) setStationT(sid, 1, undefined)
           }
           lineAnimRef.current.delete(elemId)
         } else {
@@ -273,33 +386,24 @@ export default function MapView({ stations, mapState, geometries, backgrounds, c
         }
       }
 
-      // ── Camera update ──────────────────────────────────────────────────────
-      if (cameraGroupRef.current) {
-        if (cameraTips.length > 0) {
-          // Lerp toward average tip position (frame-rate–independent, speed=3)
-          const avgX = cameraTips.reduce((s, p) => s + p.x, 0) / cameraTips.length
-          const avgY = cameraTips.reduce((s, p) => s + p.y, 0) / cameraTips.length
-          const { vbX, vbY, vbW, vbH } = vbParamsRef.current
-          const targetDx = (vbX + vbW / 2) - avgX
-          const targetDy = (vbY + vbH / 2) - avgY
-          const lerpFactor = 0.05
-          cameraXRef.current += (targetDx - cameraXRef.current) * lerpFactor
-          cameraYRef.current += (targetDy - cameraYRef.current) * lerpFactor
-          cameraGroupRef.current.style.transition = 'none'
-          cameraGroupRef.current.setAttribute('transform',
-            `translate(${cameraXRef.current.toFixed(1)},${cameraYRef.current.toFixed(1)})`)
-        }
-
-        if (!anyActive && (Math.abs(cameraXRef.current) > 0.5 || Math.abs(cameraYRef.current) > 0.5)) {
-          // All animations done → return camera to center smoothly
-          cameraGroupRef.current.style.transition = 'transform 0.9s ease-out'
-          cameraGroupRef.current.setAttribute('transform', 'translate(0,0)')
-          cameraXRef.current = 0
-          cameraYRef.current = 0
-        }
+      // ── Camera: 拡大したまま、描画の先端(または次の開始地点)を追う ──────────
+      if (targets.length > 0) {
+        const tx = targets.reduce((s, p) => s + p.x, 0) / targets.length
+        const ty = targets.reduce((s, p) => s + p.y, 0) / targets.length
+        const k  = 1 - Math.exp(-dt / (anyWaiting ? CAMERA_TRAVEL_TAU_MS : CAMERA_FOLLOW_TAU_MS))
+        const kz = 1 - Math.exp(-dt / CAMERA_TRAVEL_TAU_MS)
+        cam.x += (tx - cam.x) * k
+        cam.y += (ty - cam.y) * k
+        cam.z += (CAMERA_ZOOM - cam.z) * kz
+        applyCamera()
       }
 
-      rafRef.current = anyActive ? requestAnimationFrame(frame) : null
+      if (anyActive) {
+        rafRef.current = requestAnimationFrame(frame)
+      } else {
+        rafRef.current = null
+        onDoneRef.current?.()
+      }
     }
 
     rafRef.current = requestAnimationFrame(frame)
@@ -309,240 +413,191 @@ export default function MapView({ stations, mapState, geometries, backgrounds, c
     if (rafRef.current !== null) { cancelAnimationFrame(rafRef.current); rafRef.current = null }
   }
 
-  // ── useLayoutEffect: detect open / extend ─────────────────────────────────
+  // 線を描く時間: 画面に映る範囲に対して一定の速さになるようにする
+  function drawDurationMs(length: number): number {
+    const unitsPerMs = DRAW_SPEED * (vbRef.current.vbW / CAMERA_ZOOM) / 1000
+    return Math.max(MIN_DRAW_MS, length / unitsPerMs + ANIM_RAMP_MS)
+  }
+
+  // ── useLayoutEffect: detect open / extend / close ─────────────────────────
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
-    const currentLineIds    = new Set(mapState.activeLines.map(al => al.line.id))
+    const currentLines = new Map(mapState.activeLines.map(al => [al.line.id, { color: al.line.color, stationIds: [...al.stationIds] }]))
     const currentStationIds = mapState.activeStationIds
+    const remember = () => {
+      prevLinesRef.current      = currentLines
+      prevStationIdsRef.current = new Set(currentStationIds)
+    }
 
     if (!animated) {
+      // 再生していないとき: アニメーションを打ち切り、全体表示に戻す
       stopRaf()
-      // Reset camera immediately (no transition when user pauses)
-      if (cameraGroupRef.current) {
-        cameraGroupRef.current.style.transition = 'none'
-        cameraGroupRef.current.setAttribute('transform', 'translate(0,0)')
-      }
-      cameraXRef.current = 0
-      cameraYRef.current = 0
+      resetCamera()
       for (const [elemId, anim] of lineAnimRef.current) {
-        const p = anim.kind === 'close'
-          ? closingPathRefs.current.get(elemId)
-          : pathRefs.current.get(elemId)
+        const p = anim.kind === 'close' ? closingPathRefs.current.get(elemId) : pathRefs.current.get(elemId)
         if (p) {
           if (anim.reversed) p.setAttribute('d', anim.forwardPathD)
           p.style.strokeDasharray  = ''
           p.style.strokeDashoffset = ''
         }
-        for (const sid of anim.affectedStationIds) {
-          for (const el of stationEls(sid)) {
-            el.removeAttribute('transform')
-            el.style.visibility = anim.kind === 'close' ? 'hidden' : 'visible'
-          }
-        }
+        clearRuns(anim.kind === 'close' ? closingRunRefs.current.get(elemId) : runRefs.current.get(elemId))
+        for (const sid of anim.affectedStationIds) setStationT(sid, 1, undefined)
       }
       lineAnimRef.current = new Map()
       setClosingLines([])
-      prevLineIdsRef.current         = currentLineIds
-      prevStationIdsRef.current      = new Set(currentStationIds)
-      prevLineStationIdsRef.current  = new Map(mapState.activeLines.map(al => [al.line.id, [...al.stationIds]]))
+      remember()
       return
     }
 
     const newStationIds = new Set([...currentStationIds].filter(id => !prevStationIdsRef.current.has(id)))
     const now = performance.now()
 
+    const hideStations = (ids: Iterable<string>, positions: Map<string, Pos>) => {
+      for (const sid of ids) setStationT(sid, 0, positions.get(sid))
+    }
+    const positionsOf = (ids: Iterable<string>) => {
+      const m = new Map<string, Pos>()
+      for (const sid of ids) {
+        const s = stationMap.get(sid)
+        if (s) m.set(sid, { x: s.x, y: s.y })
+      }
+      return m
+    }
+
     // ── New lines (open) ──────────────────────────────────────────────────────
-    const newLineIds = [...currentLineIds].filter(id => !prevLineIdsRef.current.has(id))
-    for (const lineId of newLineIds) {
+    for (const al of mapState.activeLines) {
+      const lineId = al.line.id
+      if (prevLinesRef.current.has(lineId)) continue
       const pathEl = pathRefs.current.get(lineId)
       if (!pathEl) continue
 
       const geo           = geometries.find(g => g.lineId === lineId)
       const animDirection = geo?.animDirection ?? 'start'
-      const activeLine    = mapState.activeLines.find(al => al.line.id === lineId)!
 
       const forwardPathD = pathEl.getAttribute('d') ?? ''
       let reversed = false
       if (animDirection === 'end') {
-        const pts = buildLinePoints(activeLine.stationIds, stationMap, geo).reverse()
+        const pts = buildLinePoints(al.stationIds, stationMap, geo).reverse()
         pathEl.setAttribute('d', linePath(pts, st.scale))
         reversed = true
       }
 
       const totalLength = pathEl.getTotalLength()
-      pathEl.style.strokeDasharray  = String(totalLength)
-      pathEl.style.strokeDashoffset = String(totalLength)
-
       const stationDistances = new Map<string, number>()
-      for (const sid of activeLine.stationIds) {
-        const st = stationMap.get(sid)
-        if (st) stationDistances.set(sid, findDistOnPath(pathEl, st.x, st.y))
+      for (const sid of al.stationIds) {
+        const s = stationMap.get(sid)
+        if (s) stationDistances.set(sid, findDistOnPath(pathEl, s.x, s.y))
       }
 
-      const lineNewStations = new Set(activeLine.stationIds.filter(id => newStationIds.has(id)))
-      const stationPositions = new Map<string, StationPos>()
-      for (const sid of lineNewStations) {
-        const st = stationMap.get(sid)
-        if (st) stationPositions.set(sid, { x: st.x, y: st.y })
-      }
-
-      const ids = activeLine.stationIds
+      const lineNewStations  = new Set(al.stationIds.filter(id => newStationIds.has(id)))
+      const stationPositions = positionsOf(lineNewStations)
+      const ids = al.stationIds
       const startStationId = animDirection === 'end' ? ids[ids.length - 1] : ids[0]
-      const phaseAMs = lineNewStations.has(startStationId) ? STATION_APPEAR_MS : 0
+      const start = pathEl.getPointAtLength(0)
 
-      for (const sid of lineNewStations) {
-        const pos = stationPositions.get(sid)
-        if (!pos) continue
-        for (const el of stationEls(sid)) {
-          el.style.visibility = 'visible'
-          el.setAttribute('transform', scaleTransform(pos.x, pos.y, 0))
-        }
-      }
-
-      lineAnimRef.current.set(lineId, {
-        kind: 'open', startTime: now, totalLength, forwardPathD, reversed,
-        existingLen: 0, extAnimFrom: 'junction', startStationId, phaseAMs,
+      const anim: LineAnim = {
+        kind: 'open', lineId, started: false, createdAt: now, startTime: 0,
+        totalLength, durationMs: drawDurationMs(totalLength), forwardPathD, reversed,
+        existingLen: 0, extAnimFrom: 'junction', startStationId,
+        phaseAMs: lineNewStations.has(startStationId) ? STATION_APPEAR_MS : 0,
         stationPositions, affectedStationIds: lineNewStations,
         stationDistances, stationAppearTimes: new Map(),
-      })
+        startPoint: { x: start.x, y: start.y },
+        runs: measureRuns(pathEl, runRefs.current.get(lineId)),
+      }
+      applyLine(pathEl, anim, 0)
+      applyRuns(anim, runRefs.current.get(lineId), visibleState(anim, 0).visible)
+      hideStations(lineNewStations, stationPositions)
+      lineAnimRef.current.set(lineId, anim)
     }
 
     // ── Extended lines ────────────────────────────────────────────────────────
     for (const al of mapState.activeLines) {
       const lineId = al.line.id
-      if (newLineIds.includes(lineId)) continue  // already handled as new
-
-      const prevIds = prevLineStationIdsRef.current.get(lineId) ?? []
-      if (prevIds.length === al.stationIds.length) continue  // not extended
+      const prevIds = prevLinesRef.current.get(lineId)?.stationIds
+      if (!prevIds || prevIds.length === al.stationIds.length) continue  // new line / not extended
 
       const pathEl = pathRefs.current.get(lineId)
       if (!pathEl) continue
 
       // direction: 'end' if new stations appended, 'start' if prepended
       const extDir = al.stationIds[0] === prevIds[0] ? 'end' : 'start'
-
-      // find the junction station and new stations
       const junctionId = extDir === 'end' ? prevIds[prevIds.length - 1] : prevIds[0]
       const newStIds   = al.stationIds.filter(id => !prevIds.includes(id))
-      const tipId      = extDir === 'end'
-        ? al.stationIds[al.stationIds.length - 1]
-        : al.stationIds[0]
+      const tipId      = extDir === 'end' ? al.stationIds[al.stationIds.length - 1] : al.stationIds[0]
 
-      const geo       = geometries.find(g => g.lineId === lineId)
-      const animFrom  = geo?.extAnimFrom ?? 'junction'
+      const geo      = geometries.find(g => g.lineId === lineId)
+      const animFrom = geo?.extAnimFrom ?? 'junction'
 
       const forwardPathD = pathEl.getAttribute('d') ?? ''
       let reversed = false
-
       // Reverse for 'start' extensions so the new segment is always at the path's end.
-      // This lets the same dasharray trick work regardless of animFrom.
       if (extDir === 'start') {
         const pts = buildLinePoints(al.stationIds, stationMap, geo).reverse()
         pathEl.setAttribute('d', linePath(pts, st.scale))
         reversed = true
       }
 
-      const totalLength  = pathEl.getTotalLength()
-      const junctionSt   = stationMap.get(junctionId)
-      const existingLen  = junctionSt
-        ? findDistOnPath(pathEl, junctionSt.x, junctionSt.y)
-        : 0
-      const extensionLen = totalLength - existingLen
-
-      // initial dasharray: show existing portion, hide new extension
-      pathEl.style.strokeDasharray  = `${existingLen} 99999`
-      pathEl.style.strokeDashoffset = '0'
+      const totalLength = pathEl.getTotalLength()
+      const junctionSt  = stationMap.get(junctionId)
+      const existingLen = junctionSt ? findDistOnPath(pathEl, junctionSt.x, junctionSt.y) : 0
 
       // station distances from the animation start point
-      // junction: distance from junction (position existingLen) to station
-      // tip:      distance from tip (position totalLength) to station
       const stationDistances = new Map<string, number>()
       for (const sid of newStIds) {
-        const st = stationMap.get(sid)
-        if (!st) continue
-        const distOnPath = findDistOnPath(pathEl, st.x, st.y)
-        stationDistances.set(sid, animFrom === 'tip'
-          ? totalLength - distOnPath
-          : distOnPath - existingLen)
-      }
-      void extensionLen
-
-      const lineNewSts = new Set(newStIds.filter(id => newStationIds.has(id)))
-      const stationPositions = new Map<string, StationPos>()
-      for (const sid of lineNewSts) {
-        const st = stationMap.get(sid)
-        if (st) stationPositions.set(sid, { x: st.x, y: st.y })
+        const s = stationMap.get(sid)
+        if (!s) continue
+        const distOnPath = findDistOnPath(pathEl, s.x, s.y)
+        stationDistances.set(sid, animFrom === 'tip' ? totalLength - distOnPath : distOnPath - existingLen)
       }
 
-      // phase A start station
-      const startStationId = animFrom === 'tip' ? tipId : junctionId
-      // junction is never "new", tip might be
-      const phaseAMs = lineNewSts.has(startStationId) ? STATION_APPEAR_MS : 0
+      const lineNewSts       = new Set(newStIds.filter(id => newStationIds.has(id)))
+      const stationPositions = positionsOf(lineNewSts)
+      const startStationId   = animFrom === 'tip' ? tipId : junctionId   // junction is never "new", tip might be
+      const start = pathEl.getPointAtLength(animFrom === 'tip' ? totalLength : existingLen)
 
-      for (const sid of lineNewSts) {
-        const pos = stationPositions.get(sid)
-        if (!pos) continue
-        for (const el of stationEls(sid)) {
-          el.style.visibility = 'visible'
-          el.setAttribute('transform', scaleTransform(pos.x, pos.y, 0))
-        }
-      }
-
-      lineAnimRef.current.set(lineId, {
-        kind: 'extend', startTime: now, totalLength, forwardPathD, reversed,
-        existingLen, extAnimFrom: animFrom, startStationId, phaseAMs,
+      const anim: LineAnim = {
+        kind: 'extend', lineId, started: false, createdAt: now, startTime: 0,
+        totalLength, durationMs: drawDurationMs(totalLength - existingLen), forwardPathD, reversed,
+        existingLen, extAnimFrom: animFrom, startStationId,
+        phaseAMs: lineNewSts.has(startStationId) ? STATION_APPEAR_MS : 0,
         stationPositions, affectedStationIds: lineNewSts,
         stationDistances, stationAppearTimes: new Map(),
-      })
-    }
-
-    // ── Closed lines ──────────────────────────────────────────────────────────
-    const closedLineIds = [...prevLineIdsRef.current].filter(id => !currentLineIds.has(id))
-    const newClosingLines: ClosingLine[] = []
-
-    for (const lineId of closedLineIds) {
-      const prevIds = prevLineStationIdsRef.current.get(lineId) ?? []
-      // find the line's color from stationMap… we need line info
-      // We'll look it up via the path element's stroke attribute — or just pass through
-      const pathEl = pathRefs.current.get(lineId)
-      if (!pathEl) continue
-      const color = pathEl.getAttribute('stroke') ?? '#fff'
-      const pathD = pathEl.getAttribute('d') ?? ''
-
-      const geo = geometries.find(g => g.lineId === lineId)
-      const animDirection = geo?.closeAnimDirection ?? 'end'
-
-      // stations that will disappear (those only on this line)
-      const disappearingStationIds = prevIds.filter(sid => {
-        // check if still in current mapState
-        return !currentStationIds.has(sid)
-      })
-
-      let reversed = false
-      let finalPathD = pathD
-      if (animDirection === 'start') {
-        // reverse so erase front moves from start
-        const pts = buildLinePoints(prevIds, stationMap, geo).reverse()
-        finalPathD = linePath(pts, st.scale)
-        reversed = true
+        startPoint: { x: start.x, y: start.y },
+        runs: measureRuns(pathEl, runRefs.current.get(lineId)),
       }
-
-      const animId = `close-${lineId}-${Date.now()}`
-      newClosingLines.push({ animId, lineId, color, pathD: finalPathD, reversed, totalLength: 0, animDirection, stationIds: disappearingStationIds })
+      applyLine(pathEl, anim, 0)
+      applyRuns(anim, runRefs.current.get(lineId), visibleState(anim, 0).visible)
+      hideStations(lineNewSts, stationPositions)
+      lineAnimRef.current.set(lineId, anim)
     }
 
-    if (newClosingLines.length > 0) {
-      setClosingLines(prev => [...prev, ...newClosingLines])
+    // ── Closed lines: 直前の状態から、消えていく線(ゴースト)を作る ─────────────
+    const newClosingLines: ClosingLine[] = []
+    for (const [lineId, prev] of prevLinesRef.current) {
+      if (currentLines.has(lineId)) continue
+      const geo = geometries.find(g => g.lineId === lineId)
+      const pts = buildLinePoints(prev.stationIds, stationMap, geo)
+      if (pts.length < 2) continue
+      // 消去は d の末尾から進む。'start' から消すなら向きを逆にする
+      const eraseFrom = geo?.closeAnimDirection ?? 'end'
+      const pathD = linePath(eraseFrom === 'start' ? [...pts].reverse() : pts, st.scale)
+      newClosingLines.push({
+        animId: `close-${lineId}-${Math.round(now)}`,
+        lineId, color: prev.color, pathD,
+        casedDs: lineRuns(pts, st.scale).filter(r => r.style === 'cased').map(r => r.d),
+        stationIds: prev.stationIds.filter(sid => !currentStationIds.has(sid)),
+      })
     }
+    if (newClosingLines.length > 0) setClosingLines(prev => [...prev, ...newClosingLines])
 
-    prevLineIdsRef.current        = currentLineIds
-    prevStationIdsRef.current     = new Set(currentStationIds)
-    prevLineStationIdsRef.current = new Map(mapState.activeLines.map(al => [al.line.id, [...al.stationIds]]))
+    remember()
 
-    // Start RAF if any animations were queued (open or extend).
-    // prevLineStationIdsRef is already updated here so we can't compare lengths;
-    // instead check whether lineAnimRef has any entries.
     if (lineAnimRef.current.size > 0) runRaf()
+    else if (newClosingLines.length === 0) {
+      // 動かすものが何もない → すぐ完了を知らせる
+      queueMicrotask(() => { if (lineAnimRef.current.size === 0) onDoneRef.current?.() })
+    }
   }, [mapState, animated])
 
   // ── useLayoutEffect: set up closing line animations after mount ───────────
@@ -553,43 +608,41 @@ export default function MapView({ stations, mapState, geometries, backgrounds, c
 
     for (const cl of closingLines) {
       if (lineAnimRef.current.has(cl.animId)) continue  // already set up
-
       const pathEl = closingPathRefs.current.get(cl.animId)
       if (!pathEl) continue
 
       const totalLength = pathEl.getTotalLength()
-
-      // hide via dasharray (start fully visible)
-      pathEl.style.strokeDasharray  = String(totalLength)
-      pathEl.style.strokeDashoffset = '0'
-
-      const stationPositions = new Map<string, StationPos>()
+      const stationPositions = new Map<string, Pos>()
       const stationDistances = new Map<string, number>()
       for (const sid of cl.stationIds) {
-        const st = stationMap.get(sid)
-        if (st) {
-          stationPositions.set(sid, { x: st.x, y: st.y })
-          stationDistances.set(sid, findDistOnPath(pathEl, st.x, st.y))
-          // start at scale 1
-          for (const el of stationEls(sid)) { el.removeAttribute('transform'); el.style.visibility = 'visible' }
-        }
+        const s = stationMap.get(sid)
+        if (!s) continue
+        stationPositions.set(sid, { x: s.x, y: s.y })
+        stationDistances.set(sid, findDistOnPath(pathEl, s.x, s.y))
       }
+      const start = pathEl.getPointAtLength(totalLength)
 
-      lineAnimRef.current.set(cl.animId, {
-        kind: 'close', startTime: now, totalLength,
-        forwardPathD: cl.reversed ? '' : cl.pathD,
-        reversed: cl.reversed,
+      const anim: LineAnim = {
+        kind: 'close', lineId: cl.lineId, started: false, createdAt: now, startTime: 0,
+        totalLength, durationMs: drawDurationMs(totalLength),
+        forwardPathD: cl.pathD, reversed: false,
         existingLen: 0, extAnimFrom: 'junction',
         startStationId: '', phaseAMs: 0,
         stationPositions,
         affectedStationIds: new Set(cl.stationIds),
         stationDistances,
         stationAppearTimes: new Map(),
-      })
+        startPoint: { x: start.x, y: start.y },
+        runs: measureRuns(pathEl, closingRunRefs.current.get(cl.animId)),
+      }
+      applyLine(pathEl, anim, 0)
+      lineAnimRef.current.set(cl.animId, anim)
     }
 
     if (closingLines.length > 0) runRaf()
   }, [closingLines, animated])
+
+  useEffect(() => stopRaf, [])
 
   // ── Render ────────────────────────────────────────────────────────────────
 
@@ -597,15 +650,16 @@ export default function MapView({ stations, mapState, geometries, backgrounds, c
   const vbY = -(canvas?.top ?? 0)
   const vbW = 800 + (canvas?.left ?? 0) + (canvas?.right ?? 0)
   const vbH = 550 + (canvas?.top ?? 0) + (canvas?.bottom ?? 0)
-  vbParamsRef.current = { vbX, vbY, vbW, vbH }
+  vbRef.current = { vbX, vbY, vbW, vbH }
 
   const roles = stationRoles(mapState.activeLines)
-  const isTransfer = roles.isTransfer
   const stationColor = (sid: string) =>
     roles.color(sid)
     ?? closingLines.find(cl => cl.stationIds.includes(sid))?.color
     ?? '#334155'
-  const visibleStations = stations.filter(s => mapState.activeStationIds.has(s.id))
+  // 廃線アニメーション中は、消えていく駅も描く
+  const closingStationIds = new Set(closingLines.flatMap(cl => cl.stationIds))
+  const visibleStations = stations.filter(s => mapState.activeStationIds.has(s.id) || closingStationIds.has(s.id))
 
   return (
     <svg
@@ -617,67 +671,63 @@ export default function MapView({ stations, mapState, geometries, backgrounds, c
       <g ref={cameraGroupRef}>
         <BackgroundImages images={backgrounds} />
 
-        {/* 単独駅の透明な縁取り: 路線をくり抜くマスク */}
-        <mask id="station-gap-mask" maskUnits="userSpaceOnUse"
-          x={vbX - 5000} y={vbY - 5000} width={vbW + 10000} height={vbH + 10000}>
-          <rect x={vbX - 5000} y={vbY - 5000} width={vbW + 10000} height={vbH + 10000} fill="white" />
-          {visibleStations.filter(s => !isTransfer(s.id)).map(station => (
-            <circle key={station.id}
-              ref={el => { el ? stationMaskRefs.current.set(station.id, el) : stationMaskRefs.current.delete(station.id) }}
-              cx={station.x} cy={station.y} r={st.singleR + st.singleGap} fill="black" />
-          ))}
-        </mask>
-
-        <g mask="url(#station-gap-mask)">
-          {/* Active lines */}
-          {mapState.activeLines.map(({ line, stationIds }) => {
-            const geo = geometries.find(g => g.lineId === line.id)
-            const pts = buildLinePoints(stationIds, stationMap, geo)
-            return (
-              <path key={line.id}
-                ref={el => { el ? pathRefs.current.set(line.id, el) : pathRefs.current.delete(line.id) }}
+        {/* Active lines */}
+        {mapState.activeLines.map(({ line, stationIds }) => {
+          const geo = geometries.find(g => g.lineId === line.id)
+          const pts = buildLinePoints(stationIds, stationMap, geo)
+          const cased = lineRuns(pts, st.scale).filter(r => r.style === 'cased')
+          return (
+            <g key={line.id}>
+              <path
+                ref={el => setRef(pathRefs.current, line.id, el)}
                 d={linePath(pts, st.scale)} fill="none"
                 stroke={line.color} strokeWidth={st.lineWidth}
                 strokeLinecap="round" strokeLinejoin="round" />
-            )
-          })}
-
-          {/* Closing line ghosts */}
-          {closingLines.map(cl => (
-            <path key={cl.animId}
-              ref={el => { el ? closingPathRefs.current.set(cl.animId, el) : closingPathRefs.current.delete(cl.animId) }}
-              d={cl.pathD} fill="none"
-              stroke={cl.color} strokeWidth={st.lineWidth}
-              strokeLinecap="round" strokeLinejoin="round" />
-          ))}
-        </g>
-
-        {/* Stations */}
-        {visibleStations.map(station => {
-          const transfer = isTransfer(station.id)
-          return (
-            <g key={station.id}
-              ref={el => { el ? stationRefs.current.set(station.id, el) : stationRefs.current.delete(station.id) }}>
-              {transfer
-                ? <circle cx={station.x} cy={station.y} r={st.transferR} fill={TRANSFER_FILL} stroke={TRANSFER_STROKE} strokeWidth={st.transferStroke} />
-                : <circle cx={station.x} cy={station.y} r={st.singleR} fill={stationColor(station.id)} />}
-              <text x={station.x} y={station.y - (transfer ? st.labelOffsetTransfer : st.labelOffsetSingle)} textAnchor="middle" fontSize={st.fontSize} fill={LABEL_COLOR} fontFamily="sans-serif">
-                {station.name}
-              </text>
+              {/* 枠線区間: 中を白抜きにする */}
+              {cased.map((run, i) => (
+                <path key={i}
+                  ref={el => setRunRef(runRefs.current, line.id, i, el)}
+                  d={run.d} fill="none"
+                  stroke={CASED_INNER} strokeWidth={st.casedInnerWidth}
+                  strokeLinecap="butt" strokeLinejoin="round" />
+              ))}
             </g>
           )
         })}
-      </g>
 
-      {/* Legend — fixed to viewport (not camera-tracked) */}
-      <g transform={`translate(${vbX + 20}, ${vbY + vbH - 90})`}>
-        <rect x={0} y={0} width={160} height={mapState.activeLines.length * 24 + 12} rx={6} fill="#1e293b" opacity={0.9} />
-        {mapState.activeLines.map(({ line }, i) => (
-          <g key={line.id} transform={`translate(10, ${i * 24 + 16})`}>
-            <line x1={0} y1={0} x2={20} y2={0} stroke={line.color} strokeWidth={4} strokeLinecap="round" />
-            <text x={28} y={5} fontSize={12} fill="white" fontFamily="sans-serif">{line.name}</text>
+        {/* Closing line ghosts */}
+        {closingLines.map(cl => (
+          <g key={cl.animId}>
+            <path
+              ref={el => setRef(closingPathRefs.current, cl.animId, el)}
+              d={cl.pathD} fill="none"
+              stroke={cl.color} strokeWidth={st.lineWidth}
+              strokeLinecap="round" strokeLinejoin="round" />
+            {cl.casedDs.map((d, i) => (
+              <path key={i}
+                ref={el => setRunRef(closingRunRefs.current, cl.animId, i, el)}
+                d={d} fill="none"
+                stroke={CASED_INNER} strokeWidth={st.casedInnerWidth}
+                strokeLinecap="butt" strokeLinejoin="round" />
+            ))}
           </g>
         ))}
+
+        {/* Stations */}
+        {visibleStations.map(station => {
+          const transfer = roles.isTransfer(station.id)
+          return (
+            <g key={station.id}
+              ref={el => { if (el) stationRefs.current.set(station.id, el); else stationRefs.current.delete(station.id) }}>
+              <g data-dot>
+                <StationDot x={station.x} y={station.y} transfer={transfer} color={stationColor(station.id)} style={st} />
+              </g>
+              <g data-label>
+                <StationLabel x={station.x} y={station.y} name={station.name} reading={station.reading} transfer={transfer} style={st} />
+              </g>
+            </g>
+          )
+        })}
       </g>
     </svg>
   )
