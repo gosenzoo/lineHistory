@@ -3,22 +3,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { MapState, Station, LineGeometry, BackgroundImage, CanvasExpansion } from '@/lib/types'
 import { buildLinePoints, linePath, lineRuns } from '@/lib/geometry'
-import params from '@/paramSettings'
+import { type AnimParams, DEFAULT_PARAMS } from '@/lib/params'
 import BackgroundImages from './BackgroundImages'
 import { StationDot, StationLabel } from './StationMarks'
 import { getMapStyle, stationRoles, CASED_INNER } from '@/lib/mapStyle'
 
 // ── animation constants ───────────────────────────────────────────────────────
 
-const STATION_APPEAR_MS     = params.stationAppearMs
-const STATION_ARRIVE_MS     = params.stationArriveMs
-const ANIM_RAMP_MS          = params.animRampMs
-const DRAW_SPEED            = params.drawSpeed
-const CAMERA_ZOOM           = params.cameraZoom
-const CAMERA_TRAVEL_MAX_MS  = params.cameraTravelMaxMs
+// 速さ・時間などの調整値は AnimParams(画面の「設定」で編集)から受け取る
 const MIN_DRAW_MS           = 400    // 短い線でも最低これだけかけて描く
 const CAMERA_FOLLOW_TAU_MS  = 120    // 先端を追うときのカメラの追従の速さ(小さいほど機敏)
-const CAMERA_TRAVEL_TAU_MS  = 300    // 次の開始地点へ移動するときの速さ
+const CAMERA_TRAVEL_TAU_MS  = 300    // 次の開始地点へ移動するとき、着く手前で減速するなめらかさ
 
 // appearance constants
 const MAP_BG = '#ffffff'
@@ -41,6 +36,19 @@ function trapezoidProgress(elapsedMs: number, totalMs: number, rampMs: number): 
   if (elapsedMs < r) return v * elapsedMs ** 2 / (2 * r)
   if (elapsedMs > totalMs - r) return 1 - v * (totalMs - elapsedMs) ** 2 / (2 * r)
   return v * (elapsedMs - r / 2)
+}
+
+// trapezoidProgress の逆: 進捗が target (0〜1) に達する経過時間
+function timeForProgress(target: number, totalMs: number, rampMs: number): number {
+  if (target <= 0) return 0
+  if (target >= 1) return totalMs
+  let lo = 0, hi = totalMs
+  for (let i = 0; i < 30; i++) {
+    const mid = (lo + hi) / 2
+    if (trapezoidProgress(mid, totalMs, rampMs) < target) lo = mid
+    else hi = mid
+  }
+  return (lo + hi) / 2
 }
 
 function findDistOnPath(path: SVGPathElement, x: number, y: number): number {
@@ -112,6 +120,8 @@ interface LineAnim {
   // phase A: start/tip station appears before line draws (open/extend)
   startStationId: string
   phaseAMs: number           // 0 if start station is not new (or close)
+  beatMs: number             // 始点駅の出現が終わってから線が動き出すまでの間
+  stationArriveAt: Map<string, number>   // 線が動き出してから、先端が各駅に届くまでの時間 (open/extend)
   stationPositions: Map<string, Pos>
   affectedStationIds: Set<string>     // new stations (open/extend) or disappearing (close)
   stationDistances: Map<string, number>
@@ -146,6 +156,8 @@ interface Props {
   showMinimap?: boolean
   // 今回の変化に含まれる「一部区間の廃止」。無くなった区間だけを消去アニメーションで消す
   sectionCloses?: SectionCloseHint[]
+  // 速さ・時間などの調整値(省略時は既定値)
+  animParams?: AnimParams
 }
 
 export interface SectionCloseHint {
@@ -155,9 +167,10 @@ export interface SectionCloseHint {
 }
 
 export default function MapView({
-  stations, mapState, geometries, backgrounds, canvas, styleScale, animated = false, onAnimationsDone, showMinimap = false, sectionCloses,
+  stations, mapState, geometries, backgrounds, canvas, styleScale, animated = false, onAnimationsDone, showMinimap = false, sectionCloses, animParams,
 }: Props) {
   const st = getMapStyle(styleScale)
+  const P = animParams ?? DEFAULT_PARAMS
   const stationMap = new Map(stations.map(s => [s.id, s]))
 
   const pathRefs         = useRef<Map<string, SVGPathElement>>(new Map())
@@ -337,8 +350,8 @@ export default function MapView({
         // ── 開始待ち: カメラが開始地点に着くまで描き始めない ───────────────────
         if (!anim.started) {
           const dist = Math.hypot(cam.x - anim.startPoint.x, cam.y - anim.startPoint.y)
-          const arrived = dist < 0.04 * (vbW / cam.z) && Math.abs(cam.z - CAMERA_ZOOM) < 0.08 * CAMERA_ZOOM
-          if (arrived || now - anim.createdAt > CAMERA_TRAVEL_MAX_MS) {
+          const arrived = dist < 0.04 * (vbW / cam.z) && Math.abs(cam.z - P.cameraZoom) < 0.08 * P.cameraZoom
+          if (arrived || now - anim.createdAt > P.cameraTravelMaxMs) {
             anim.started = true
             anim.startTime = now
           } else {
@@ -350,7 +363,9 @@ export default function MapView({
         }
 
         const elapsed  = now - anim.startTime
-        const TOTAL_MS = anim.phaseAMs + anim.durationMs + STATION_ARRIVE_MS
+        const leadMs   = anim.phaseAMs + anim.beatMs   // 始点駅の出現 + 一拍
+        // 廃止では、最後の駅が消え終わるまで待つ
+        const TOTAL_MS = leadMs + anim.durationMs + (anim.kind === 'close' ? P.stationArriveMs : 0)
 
         // ── Phase A: start station appears (open/extend) ──────────────────────
         if (anim.phaseAMs > 0) {
@@ -358,8 +373,9 @@ export default function MapView({
         }
 
         // ── Line animation ─────────────────────────────────────────────────────
-        const lineElapsed = Math.max(0, elapsed - anim.phaseAMs)
-        const progress    = trapezoidProgress(lineElapsed, anim.durationMs, ANIM_RAMP_MS)  // 0→1
+        const lineElapsedRaw = elapsed - leadMs          // 線が動き出してからの時間(動き出す前は負)
+        const lineElapsed    = Math.max(0, lineElapsedRaw)
+        const progress       = trapezoidProgress(lineElapsed, anim.durationMs, P.animRampMs)  // 0→1
         const { visible, tip } = visibleState(anim, progress)
 
         if (pathEl) {
@@ -380,15 +396,13 @@ export default function MapView({
             // disappear when erase front reaches station
             if (tip < dist && !anim.stationAppearTimes.has(sid)) anim.stationAppearTimes.set(sid, now)
             const t = anim.stationAppearTimes.get(sid)
-            if (t !== undefined) setStationT(sid, 1 - (now - t) / STATION_ARRIVE_MS, anim.stationPositions.get(sid))
+            if (t !== undefined) setStationT(sid, 1 - (now - t) / Math.max(1, P.stationArriveMs), anim.stationPositions.get(sid))
           } else {
-            // appear when line reaches station
-            const drawn = anim.kind === 'extend'
-              ? (anim.totalLength - anim.existingLen) * progress
-              : anim.totalLength * progress
-            if (drawn >= dist && !anim.stationAppearTimes.has(sid)) anim.stationAppearTimes.set(sid, now)
-            const t = anim.stationAppearTimes.get(sid)
-            if (t !== undefined) setStationT(sid, (now - t) / STATION_ARRIVE_MS, anim.stationPositions.get(sid))
+            // 線の先端が駅に届く瞬間に、ちょうど出現し終わるようにする(届く stationArriveMs 前から出現を始める)
+            const at = anim.stationArriveAt.get(sid)
+            if (at !== undefined) {
+              setStationT(sid, 1 - (at - lineElapsedRaw) / Math.max(1, P.stationArriveMs), anim.stationPositions.get(sid))
+            }
           }
         }
 
@@ -416,11 +430,21 @@ export default function MapView({
       if (targets.length > 0) {
         const tx = targets.reduce((s, p) => s + p.x, 0) / targets.length
         const ty = targets.reduce((s, p) => s + p.y, 0) / targets.length
-        const k  = 1 - Math.exp(-dt / (anyWaiting ? CAMERA_TRAVEL_TAU_MS : CAMERA_FOLLOW_TAU_MS))
         const kz = 1 - Math.exp(-dt / CAMERA_TRAVEL_TAU_MS)
-        cam.x += (tx - cam.x) * k
-        cam.y += (ty - cam.y) * k
-        cam.z += (CAMERA_ZOOM - cam.z) * kz
+        if (anyWaiting) {
+          // 次の開始地点への移動: 一定の速さ(路線スケールに比例)で進み、着く手前でなめらかに減速する
+          const dx = tx - cam.x, dy = ty - cam.y
+          const dist = Math.hypot(dx, dy)
+          const maxStep = P.cameraTravelSpeed * (vbW / P.cameraZoom) * st.scale * dt / 1000
+          const step = Math.min(dist * (1 - Math.exp(-dt / CAMERA_TRAVEL_TAU_MS)) * 3, maxStep)
+          if (dist > 0) { cam.x += dx / dist * step; cam.y += dy / dist * step }
+        } else {
+          // 描画中: 線の先端に張り付く
+          const k = 1 - Math.exp(-dt / CAMERA_FOLLOW_TAU_MS)
+          cam.x += (tx - cam.x) * k
+          cam.y += (ty - cam.y) * k
+        }
+        cam.z += (P.cameraZoom - cam.z) * kz
         applyCamera()
       }
 
@@ -441,11 +465,24 @@ export default function MapView({
     if (rafRef.current !== null) { cancelAnimationFrame(rafRef.current); rafRef.current = null }
   }
 
-  // 線を描く時間: 画面に映る範囲に対して一定の速さになるようにする
+  // 線を描く時間: 画面に映る範囲に対して一定の速さ(路線スケールに比例)になるようにする
   function drawDurationMs(length: number): number {
-    const unitsPerMs = DRAW_SPEED * (vbRef.current.vbW / CAMERA_ZOOM) / 1000
-    return Math.max(MIN_DRAW_MS, length / unitsPerMs + ANIM_RAMP_MS)
+    const unitsPerMs = P.drawSpeed * (vbRef.current.vbW / P.cameraZoom) * st.scale / 1000
+    return Math.max(MIN_DRAW_MS, length / unitsPerMs + P.animRampMs)
   }
+
+  // 線が動き出してから、先端が各駅(始点からの距離 dist)に届くまでの時間
+  function arrivalTimes(distances: Map<string, number>, drawLength: number, durationMs: number): Map<string, number> {
+    const out = new Map<string, number>()
+    for (const [sid, dist] of distances) {
+      out.set(sid, timeForProgress(drawLength > 0 ? dist / drawLength : 0, durationMs, P.animRampMs))
+    }
+    return out
+  }
+
+  // 始点駅が新しく出現する場合: 出現にかける時間と、そのあと線が動き出すまでの一拍
+  const leadFor = (startIsNew: boolean) =>
+    startIsNew ? { phaseAMs: P.stationAppearMs, beatMs: P.lineStartDelayMs } : { phaseAMs: 0, beatMs: 0 }
 
   // ── useLayoutEffect: detect open / extend / close ─────────────────────────
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -529,11 +566,13 @@ export default function MapView({
       const startStationId = animDirection === 'end' ? ids[ids.length - 1] : ids[0]
       const start = pathEl.getPointAtLength(0)
 
+      const durationMs = drawDurationMs(totalLength)
       const anim: LineAnim = {
         kind: 'open', lineId, started: false, createdAt: now, startTime: 0,
-        totalLength, durationMs: drawDurationMs(totalLength), forwardPathD, reversed,
+        totalLength, durationMs, forwardPathD, reversed,
         existingLen: 0, extAnimFrom: 'junction', startStationId,
-        phaseAMs: lineNewStations.has(startStationId) ? STATION_APPEAR_MS : 0,
+        ...leadFor(lineNewStations.has(startStationId)),
+        stationArriveAt: arrivalTimes(stationDistances, totalLength, durationMs),
         stationPositions, affectedStationIds: lineNewStations,
         stationDistances, stationAppearTimes: new Map(),
         startPoint: { x: start.x, y: start.y },
@@ -591,11 +630,13 @@ export default function MapView({
       const startStationId   = animFrom === 'tip' ? tipId : junctionId   // junction is never "new", tip might be
       const start = pathEl.getPointAtLength(animFrom === 'tip' ? totalLength : existingLen)
 
+      const durationMs = drawDurationMs(totalLength - existingLen)
       const anim: LineAnim = {
         kind: 'extend', lineId, started: false, createdAt: now, startTime: 0,
-        totalLength, durationMs: drawDurationMs(totalLength - existingLen), forwardPathD, reversed,
+        totalLength, durationMs, forwardPathD, reversed,
         existingLen, extAnimFrom: animFrom, startStationId,
-        phaseAMs: lineNewSts.has(startStationId) ? STATION_APPEAR_MS : 0,
+        ...leadFor(lineNewSts.has(startStationId)),
+        stationArriveAt: arrivalTimes(stationDistances, totalLength - existingLen, durationMs),
         stationPositions, affectedStationIds: lineNewSts,
         stationDistances, stationAppearTimes: new Map(),
         startPoint: { x: start.x, y: start.y },
@@ -699,7 +740,7 @@ export default function MapView({
         totalLength, durationMs: drawDurationMs(totalLength),
         forwardPathD: cl.pathD, reversed: false,
         existingLen: 0, extAnimFrom: 'junction',
-        startStationId: '', phaseAMs: 0,
+        startStationId: '', phaseAMs: 0, beatMs: 0, stationArriveAt: new Map(),
         stationPositions,
         affectedStationIds: new Set(cl.stationIds),
         stationDistances,

@@ -12,6 +12,7 @@ import EventEditor from './EventEditor'
 import PathEditor from './PathEditor'
 import CanvasEditor from './CanvasEditor'
 import MapEditor from './MapEditor'
+import ParamsDialog, { useAnimParams } from '@/components/ParamsDialog'
 
 const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
   line_open:       { label: '路線開業',  cls: 'bg-green-800 text-green-200' },
@@ -44,6 +45,9 @@ export default function AdminApp() {
   const [editingEvent,  setEditingEvent]  = useState<RailwayEvent | null>(null)
   const [selectedBgId,  setSelectedBgId]  = useState<string | null>(null)
   const [saveFailed,    setSaveFailed]    = useState(false)
+  // アニメーションの調整値(ヘッダーの「設定」で編集。再生画面と共通)
+  const [animParams, setAnimParams] = useAnimParams()
+  const [showParams, setShowParams] = useState(false)
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   // ── undo / redo ───────────────────────────────────────────────────────────
@@ -224,8 +228,15 @@ export default function AdminApp() {
             ⚠ 保存できませんでした(容量超過)
           </span>
         )}
+        <button
+          onClick={() => setShowParams(true)}
+          className="text-xs px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200"
+        >
+          設定
+        </button>
         <button onClick={handleReset} className="text-xs text-slate-500 hover:text-slate-300">リセット</button>
       </header>
+      {showParams && <ParamsDialog params={animParams} onChange={setAnimParams} onClose={() => setShowParams(false)} />}
 
       <div className="flex flex-1 overflow-hidden">
         {/* Left panel */}

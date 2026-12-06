@@ -9,7 +9,7 @@ import type { RailwayData, RailwayEvent, Line } from '@/lib/types'
 import MapView, { type SectionCloseHint } from './MapView'
 import Timeline from './Timeline'
 import EventLog from './EventLog'
-import params from '@/paramSettings'
+import ParamsDialog, { useAnimParams } from './ParamsDialog'
 import { lineBadge, MAP_FONT } from '@/lib/mapStyle'
 
 // ── Play steps ────────────────────────────────────────────────────────────────
@@ -94,6 +94,9 @@ export default function RailwayApp() {
   })
   const [stepIdx, setStepIdx] = useState(-1)   // -1 = not yet initialized
   const [isPlaying, setIsPlaying] = useState(false)
+  // 速さ・待ち時間などの調整値(ヘッダーの「設定」で編集)
+  const [params, setParams] = useAnimParams()
+  const [showParams, setShowParams] = useState(false)
   // 路線アニメーションが終わったステップ(-1 = まだ)。描画の長さが路線ごとに違うので、完了を待って次へ進む
   const [animDoneStep, setAnimDoneStep] = useState(-1)
 
@@ -139,7 +142,7 @@ export default function RailwayApp() {
 
     const timer = setTimeout(() => setStepIdx(i => i + 1), delay)
     return () => clearTimeout(timer)
-  }, [isPlaying, stepIdx, playSteps, animDoneStep])
+  }, [isPlaying, stepIdx, playSteps, animDoneStep, params.pauseAfterAnimMs, params.yearDurationMs])
 
   const handleAnimationsDone = useCallback(() => setAnimDoneStep(stepIdx), [stepIdx])
 
@@ -220,6 +223,12 @@ export default function RailwayApp() {
         <h1 className="text-slate-100 font-bold text-lg tracking-wide">路線歴史アニメーション</h1>
         <div className="flex items-center gap-4">
           <span className="text-blue-400 font-mono text-2xl font-bold tabular-nums">{year}年</span>
+          <button
+            onClick={() => setShowParams(true)}
+            className="text-xs text-slate-400 hover:text-white border border-slate-600 hover:border-slate-400 px-3 py-1 rounded transition-colors"
+          >
+            設定
+          </button>
           <Link href="/admin" className="text-xs text-slate-400 hover:text-white border border-slate-600 hover:border-slate-400 px-3 py-1 rounded transition-colors">
             管理画面
           </Link>
@@ -239,6 +248,7 @@ export default function RailwayApp() {
             onAnimationsDone={handleAnimationsDone}
             showMinimap
             sectionCloses={sectionCloses}
+            animParams={params}
           />
 
           {/* タイトルバー(左上): 直近のイベント */}
@@ -284,6 +294,8 @@ export default function RailwayApp() {
         onYearChange={handleYearChange}
         onPlayPause={handlePlayPause}
       />
+
+      {showParams && <ParamsDialog params={params} onChange={setParams} onClose={() => setShowParams(false)} />}
     </div>
   )
 }
