@@ -2,7 +2,7 @@
 
 import { useId, useRef, useState } from 'react'
 import type { RailwayData, BackgroundImage } from '@/lib/types'
-import { computeMapState } from '@/lib/engine'
+import { computeFullMapState } from '@/lib/engine'
 import { buildLinePoints, linePath } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle, stationRoles, LABEL_COLOR } from '@/lib/mapStyle'
@@ -44,11 +44,8 @@ export default function CanvasEditor({ data, selectedId, onSelect, onUpdate }: P
   const backgrounds = data.backgrounds ?? []
   const selected = backgrounds.find(b => b.id === selectedId) ?? null
 
-  // 参考表示用の路線(全イベント適用後の状態)
-  const maxYear = data.events.length > 0
-    ? Math.max(...data.events.map(e => parseInt(e.date.slice(0, 4))))
-    : 9999
-  const mapState = computeMapState(data.stations, data.lines, data.events, `${maxYear}-12-31`)
+  // 参考表示用の路線(廃止済みも含む全路線)
+  const mapState = computeFullMapState(data.lines, data.events)
   const stationMap = new Map(data.stations.map(s => [s.id, s]))
   const st = getMapStyle(data.styleScale)
   const roles = stationRoles(mapState.activeLines)
@@ -62,6 +59,7 @@ export default function CanvasEditor({ data, selectedId, onSelect, onUpdate }: P
 
   const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, {
     wheelPan: 'always',
+    storeKey: 'admin',
     onGestureStart: () => setDrag(null),
   })
   const px = 1 / panZoom.pxPerUnit   // 画面 1px ぶんの SVG 単位
@@ -189,7 +187,7 @@ export default function CanvasEditor({ data, selectedId, onSelect, onUpdate }: P
               const geo = data.geometries.find(g => g.lineId === line.id)
               return (
                 <path key={line.id}
-                  d={linePath(buildLinePoints(stationIds, stationMap, geo))} fill="none"
+                  d={linePath(buildLinePoints(stationIds, stationMap, geo), st.scale)} fill="none"
                   stroke={line.color} strokeWidth={st.lineWidth}
                   strokeLinecap="round" strokeLinejoin="round" />
               )

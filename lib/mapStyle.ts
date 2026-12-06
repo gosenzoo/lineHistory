@@ -1,6 +1,7 @@
 // 路線図の見た目(描画画面・編集画面で共通)
 
 export interface MapStyle {
+  scale: number            // 路線全体のスケール(操作用の印や丸みの基準にも掛ける)
   lineWidth: number        // 路線の太さ
   singleR: number          // 単独駅の半径(直径 = 路線の太さ)
   singleGap: number        // 単独駅の透明な縁取りの幅
@@ -20,6 +21,7 @@ export function getMapStyle(scale?: number): MapStyle {
   const s = scale && scale > 0 ? scale : 1
   const lineWidth = 7.5 * s
   return {
+    scale: s,
     lineWidth,
     singleR: lineWidth / 2,
     singleGap: 3 * s,

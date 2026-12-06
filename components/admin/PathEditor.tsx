@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect, useId } from 'react'
 import type { RailwayData, LineSegmentGeometry, LineGeometry } from '@/lib/types'
-import { computeMapState } from '@/lib/engine'
+import { computeFullMapState } from '@/lib/engine'
 import { buildLinePoints, linePath } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle, stationRoles, LABEL_COLOR } from '@/lib/mapStyle'
@@ -29,23 +29,20 @@ interface SelectedWP {
 
 interface Props {
   data: RailwayData
-  initialLineId?: string
+  lineId: string                       // 編集中の路線('' = 未選択)
+  onLineChange: (lineId: string) => void
   onUpdate: (data: RailwayData) => void
-  onClose?: () => void
 }
 
-export default function PathEditor({ data, initialLineId = '', onUpdate, onClose }: Props) {
-  const [lineId, setLineId] = useState(initialLineId)
+export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Props) {
   const [dragState, setDragState] = useState<DragState | null>(null)
   const [selectedWP, setSelectedWP] = useState<SelectedWP | null>(null)
   const svgRef = useRef<SVGSVGElement>(null)
   const dragMovedRef = useRef(false)
   const dragStartRef = useRef({ x: 0, y: 0 })   // ドラッグ開始時のポインタ位置(画面px)
 
-  const maxYear = data.events.length > 0
-    ? Math.max(...data.events.map(e => parseInt(e.date.slice(0, 4))))
-    : 9999
-  const mapState = computeMapState(data.stations, data.lines, data.events, `${maxYear}-12-31`)
+  // 廃止済みも含む全路線を描く
+  const mapState = computeFullMapState(data.lines, data.events)
   const stationMap = new Map(data.stations.map(s => [s.id, s]))
 
   // 駅・路線の見た目は描画画面と同じ
@@ -87,7 +84,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
     pt.x = e.clientX
     pt.y = e.clientY
     const svgPt = pt.matrixTransform(svg.getScreenCTM()!.inverse())
-    return { x: Math.round(svgPt.x), y: Math.round(svgPt.y) }
+    return { x: Math.round(svgPt.x * 10) / 10, y: Math.round(svgPt.y * 10) / 10 }
   }
 
   function handleSubsegmentClick(e: React.MouseEvent, segIdx: number, insertIdx: number) {
@@ -188,9 +185,10 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
   // 2本指での移動・拡大縮小。始まったら進行中のドラッグは取り消す
   const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, {
     wheelPan: 'always',
+    storeKey: 'admin',
     onGestureStart: () => setDragState(null),
   })
-  const wpHitR = WP_HIT_PX / panZoom.pxPerUnit
+  const wpHitR = Math.max(WP_HIT_PX / panZoom.pxPerUnit, 6 * st.scale)
 
   // Delete / Backspace で選択中の中間点を削除
   useEffect(() => {
@@ -217,7 +215,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
           {/* Line selector */}
           <select
             value={lineId}
-            onChange={e => { setLineId(e.target.value); setSelectedWP(null) }}
+            onChange={e => onLineChange(e.target.value)}
             className="flex-1 bg-slate-700 text-white text-sm rounded px-3 py-1.5 border border-slate-600 focus:border-blue-400 outline-none"
           >
             <option value="">路線を選択...</option>
@@ -243,10 +241,6 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
                 </button>
               ))}
             </div>
-          )}
-
-          {onClose && (
-            <button onClick={onClose} className="text-slate-400 hover:text-white text-sm shrink-0 ml-1">✕</button>
           )}
         </div>
       </div>
@@ -285,13 +279,13 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
             return (
               <path
                 key={line.id}
-                d={linePath(pts)}
+                d={linePath(pts, st.scale)}
                 fill="none"
                 stroke={line.color}
                 strokeWidth={st.lineWidth}
                 strokeLinecap="round"
                 strokeLinejoin="round"
-                opacity={0.2}
+                opacity={lineId ? 0.2 : 1}
               />
             )
           })}
@@ -301,7 +295,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
             const pts = buildLinePoints(selectedActiveLine.stationIds, stationMap, currentGeo)
             return (
               <path
-                d={linePath(pts)}
+                d={linePath(pts, st.scale)}
                 fill="none"
                 stroke={selectedLine?.color ?? '#60A5FA'}
                 strokeWidth={st.lineWidth}
@@ -348,7 +342,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
                       x1={p1.x} y1={p1.y}
                       x2={p2.x} y2={p2.y}
                       stroke="transparent"
-                      strokeWidth={Math.max(18, st.lineWidth + 10)}
+                      strokeWidth={Math.max(18 / panZoom.pxPerUnit, st.lineWidth + 10 * st.scale)}
                       style={{ cursor: 'copy' }}
                       onClick={e => handleSubsegmentClick(e, si, j)}
                     />
@@ -367,15 +361,15 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
                       <polyline
                         points={`${prev.x},${prev.y} ${wp.x},${wp.y} ${next.x},${next.y}`}
                         fill="none"
-                        stroke="#64748B" strokeWidth={1} strokeDasharray="4 3" opacity={0.7}
+                        stroke="#64748B" strokeWidth={1 * st.scale} strokeDasharray={`${4 * st.scale} ${3 * st.scale}`} opacity={0.7}
                         style={{ pointerEvents: 'none' }}
                       />
                       <circle
                         cx={wp.x} cy={wp.y}
-                        r={isSelected ? 4 : 2.5}
+                        r={(isSelected ? 4 : 2.5) * st.scale}
                         fill={isSelected ? '#7DD3FC' : '#000'}
                         stroke={isSelected ? '#000' : 'none'}
-                        strokeWidth={isSelected ? 1.5 : 0}
+                        strokeWidth={isSelected ? 1.5 * st.scale : 0}
                         style={{ pointerEvents: 'none' }}
                       />
                       {/* 当たり判定(見た目より広い透明な円) */}
@@ -388,8 +382,8 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
                       />
                       {tension !== 1.0 && (
                         <text
-                          x={wp.x} y={wp.y - 14}
-                          textAnchor="middle" fontSize={10}
+                          x={wp.x} y={wp.y - 14 * st.scale}
+                          textAnchor="middle" fontSize={10 * st.scale}
                           fill="#94A3B8" fontFamily="monospace"
                           style={{ pointerEvents: 'none' }}
                         >

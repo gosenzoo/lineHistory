@@ -54,7 +54,8 @@ function stationTangent(pts: Pt[], i: number, chord: number): { x: number; y: nu
 // - 駅どうしが直接つながる区間: 駅を必ず通る滑らかな曲線 (Catmull-Rom → 3次ベジェ)
 // - 中間点を含む区間: 隣の点から中間点へ向かう直線を引き、中間点の位置で丸く曲がる
 //   (線は中間点そのものは通らない。tension が丸みの大きさで、0 なら角になる)
-export function linePath(pts: Pt[]): string {
+// scale: 路線全体のスケール(丸みの基準の大きさに掛かる)
+export function linePath(pts: Pt[], scale = 1): string {
   if (pts.length === 0) return ''
   let d = `M ${pts[0].x} ${pts[0].y}`
 
@@ -67,7 +68,7 @@ export function linePath(pts: Pt[]): string {
       // 丸めた角: 手前 ta まで直線 → p を制御点にした2次ベジェ → 先 tb
       const legIn  = Math.hypot(p.x - prev.x, p.y - prev.y)
       const legOut = Math.hypot(next.x - p.x, next.y - p.y)
-      const want = Math.max(0, p.tension ?? 1.0) * CORNER_BASE
+      const want = Math.max(0, p.tension ?? 1.0) * CORNER_BASE * scale
       // 隣も中間点なら、その辺は半分ずつ分け合う
       const dIn  = Math.min(want, prev.wp ? legIn / 2 : legIn)
       const dOut = Math.min(want, next.wp ? legOut / 2 : legOut)

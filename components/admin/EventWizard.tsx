@@ -1,9 +1,10 @@
 'use client'
 
 import { useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { RailwayData, RailwayEvent, Line } from '@/lib/types'
 import { computeMapState } from '@/lib/engine'
-import MapEditor, { type PendingStation } from './MapEditor'
+import MapEditor, { type PendingStation, type MapEditorMode } from './MapEditor'
 
 // ── Helpers ────────────────────────────────────────────────────
 
@@ -169,7 +170,7 @@ function StationOrderList({ stationIds, allStations, pendingStations, onReorder,
     onReorder(next)
   }
 
-  if (stationIds.length === 0) return <p className="text-slate-500 text-xs">地図をクリックして駅を追加</p>
+  if (stationIds.length === 0) return <p className="text-slate-500 text-xs">右の地図をクリックして駅を追加</p>
 
   return (
     <ol className="space-y-1">
@@ -192,9 +193,10 @@ interface Props {
   data: RailwayData
   onSave: (data: RailwayData) => void
   onCancel: () => void
+  mapHost: HTMLElement | null   // 地図を描く先(右側のキャンバス領域)
 }
 
-export default function EventWizard({ data, onSave, onCancel }: Props) {
+export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) {
   const [w, setW] = useState<WizardState>(initState)
   const patch = (p: Partial<WizardState>) => setW(prev => ({ ...prev, ...p }))
 
@@ -369,32 +371,78 @@ export default function EventWizard({ data, onSave, onCancel }: Props) {
       return d !== 0 ? d : a.orderIndex - b.orderIndex
     })
 
-    onSave({ stations: newStations, lines: newLines, events: newEvents, geometries: newGeometries })
+    onSave({ ...data, stations: newStations, lines: newLines, events: newEvents, geometries: newGeometries })
   }
 
-  // ── Map props ──
+  // ── Map (右側のキャンバスに描く) ──
 
-  const needsMap = ['line_extend', 'station_open', 'station_close'].includes(w.type)
-  const selectedIds =
-    w.type === 'line_extend' ? w.lineStationIds :
-    w.type === 'station_open' && w.soStationId ? [w.soStationId] :
-    w.type === 'station_close' && w.scStationId ? [w.scStationId] : []
+  const isExtend = w.type === 'line_extend' && !!w.lineExistingId
+  const extLineIds = isExtend ? activeStationsOnLine(w.lineExistingId) : []
+  const extEndpoints = [extLineIds[0], extLineIds[extLineIds.length - 1]].filter(Boolean)
+
+  const map: {
+    mode: MapEditorMode
+    selectedIds: string[]
+    highlightStationIds?: string[]
+    highlightLineId?: string
+    canPlace?: boolean
+    hint?: string
+  } = (() => {
+    switch (w.type) {
+      case 'line_extend':
+        if (isExtend && !w.lineJunctionId) {
+          return { mode: 'single-select', selectedIds: [], highlightStationIds: extEndpoints,
+            highlightLineId: w.lineExistingId, hint: '紫色の端駅をクリックして延伸の起点を選択' }
+        }
+        return { mode: 'multi-select', selectedIds: w.lineStationIds,
+          highlightStationIds: w.lineJunctionId ? [w.lineJunctionId] : [],
+          highlightLineId: w.lineExistingId || undefined, canPlace: true,
+          hint: '駅をクリックして順番に選択 / 空白をクリックして新駅を配置' }
+      case 'station_open':
+        return { mode: 'single-select', selectedIds: w.soStationId ? [w.soStationId] : [],
+          highlightLineId: w.soLineId || undefined, canPlace: true,
+          hint: '開業する駅をクリックして選択 / 空白をクリックして新駅を配置' }
+      case 'station_close':
+        return { mode: 'single-select', selectedIds: w.scStationId ? [w.scStationId] : [],
+          hint: '廃駅にする駅をクリックして選択' }
+      case 'line_close':
+        return { mode: 'readonly', selectedIds: [], highlightLineId: w.clLineId || undefined }
+      case 'section_replace':
+        return { mode: 'readonly', selectedIds: [], highlightLineId: w.srOldLineId || undefined }
+      default:
+        return { mode: 'readonly', selectedIds: [] }
+    }
+  })()
 
   // ── Render ──
 
   return (
-    <div className="flex gap-5 text-slate-200">
+    <div className="flex flex-col gap-4 text-slate-200">
+      {mapHost && createPortal(
+        <MapEditor
+          stations={data.stations} pendingStations={w.pendingStations}
+          mapState={mapState} geometries={data.geometries}
+          mode={map.mode} selectedIds={map.selectedIds}
+          highlightStationIds={map.highlightStationIds}
+          highlightLineId={map.highlightLineId}
+          onStationClick={handleStationClick}
+          onPlace={map.canPlace ? handlePlace : undefined}
+          hint={map.hint}
+          canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
+        />,
+        mapHost
+      )}
 
-      {/* Left: type listbox */}
-      <div className="shrink-0 w-32">
+      {/* イベント種別 */}
+      <div>
         <p className="text-xs text-slate-400 mb-2">イベント種別</p>
-        <div className="border border-slate-600 rounded-lg overflow-hidden">
+        <div className="grid grid-cols-2 gap-1.5">
           {EVENT_TYPES.map(t => (
             <button
               key={t}
               onClick={() => patch({ type: t })}
-              className={`w-full text-left px-3 py-2.5 text-sm border-b border-slate-700/60 last:border-0 transition-colors
-                ${w.type === t ? 'bg-blue-600 text-white font-medium' : 'text-slate-300 hover:bg-slate-700'}`}
+              className={`text-left px-3 py-2 text-sm rounded-lg border transition-colors
+                ${w.type === t ? 'bg-blue-600 border-blue-500 text-white font-medium' : 'border-slate-600 text-slate-300 hover:bg-slate-700'}`}
             >
               {EVENT_TYPE_LABELS[t]}
             </button>
@@ -402,36 +450,30 @@ export default function EventWizard({ data, onSave, onCancel }: Props) {
         </div>
       </div>
 
-      {/* Right: form area */}
-      <div className="flex-1 min-w-0 flex flex-col gap-4">
+      <div className="flex flex-col gap-4">
 
-        {/* Top row: date + label */}
-        <div className="flex gap-3">
-          <div className="w-40 shrink-0">
-            <Label>日付</Label>
-            <input
-              type="date"
-              value={w.date}
-              onChange={e => patch({ date: e.target.value })}
-              className="w-full bg-slate-700 text-white text-sm rounded px-3 py-1.5 border border-slate-600 focus:border-blue-400 outline-none"
-            />
-          </div>
-          <div className="flex-1">
-            <Label>説明（省略で自動生成）</Label>
-            <Inp value={w.label} onChange={v => patch({ label: v })} placeholder="イベントの説明..." />
-          </div>
+        {/* 日付 + 説明 */}
+        <div>
+          <Label>日付</Label>
+          <input
+            type="date"
+            value={w.date}
+            onChange={e => patch({ date: e.target.value })}
+            className="w-full bg-slate-700 text-white text-sm rounded px-3 py-1.5 border border-slate-600 focus:border-blue-400 outline-none"
+          />
+        </div>
+        <div>
+          <Label>説明（省略で自動生成）</Label>
+          <Inp value={w.label} onChange={v => patch({ label: v })} placeholder="イベントの説明..." />
         </div>
 
         {/* Empty state */}
         {!w.type && (
-          <p className="text-slate-500 text-sm pt-4">← 左のリストからイベント種別を選択してください</p>
+          <p className="text-slate-500 text-sm">イベント種別を選択してください。右の地図には、入力した日付の時点の路線が表示されます。</p>
         )}
 
         {/* ──── line_extend (統合: 新規開業 or 延伸) ──── */}
         {w.type === 'line_extend' && (() => {
-          const isExtend = !!w.lineExistingId
-          const lineIds = isExtend ? activeStationsOnLine(w.lineExistingId) : []
-          const endpoints = [lineIds[0], lineIds[lineIds.length - 1]].filter(Boolean)
           const junctionName = allStations.find(s => s.id === w.lineJunctionId)?.name ?? ''
           const tipId = w.lineStationIds[w.lineStationIds.length - 1]
           const tipName = allStations.find(s => s.id === tipId)?.name ?? '新端駅'
@@ -441,41 +483,30 @@ export default function EventWizard({ data, onSave, onCancel }: Props) {
           return (
             <>
               {/* 既存路線 or 新規路線 */}
-              <div className="grid grid-cols-2 gap-3 items-start">
-                <Field label="既存路線（延伸する場合）">
-                  <LineSelector
-                    lines={data.lines}
-                    value={w.lineExistingId}
-                    onChange={v => patch({ lineExistingId: v, lineJunctionId: null, lineStationIds: [] })}
-                    placeholder="選択しない（新規）"
-                  />
-                </Field>
-                <div className={isExtend ? 'opacity-30 pointer-events-none' : ''}>
-                  <Field label="新規路線名 + 色">
-                    <div className="flex gap-2">
-                      <div className="flex-1">
-                        <Inp value={w.lineNewName} onChange={v => patch({ lineNewName: v, lineExistingId: '' })} placeholder="路線名" />
-                      </div>
-                      <input type="color" value={w.lineNewColor} onChange={e => patch({ lineNewColor: e.target.value })}
-                        className="w-10 h-9 rounded cursor-pointer bg-transparent border border-slate-600" />
+              <Field label="既存路線（延伸する場合）">
+                <LineSelector
+                  lines={data.lines}
+                  value={w.lineExistingId}
+                  onChange={v => patch({ lineExistingId: v, lineJunctionId: null, lineStationIds: [] })}
+                  placeholder="選択しない（新規）"
+                />
+              </Field>
+              <div className={isExtend ? 'opacity-30 pointer-events-none' : ''}>
+                <Field label="新規路線名 + 色">
+                  <div className="flex gap-2">
+                    <div className="flex-1">
+                      <Inp value={w.lineNewName} onChange={v => patch({ lineNewName: v, lineExistingId: '' })} placeholder="路線名" />
                     </div>
-                  </Field>
-                </div>
+                    <input type="color" value={w.lineNewColor} onChange={e => patch({ lineNewColor: e.target.value })}
+                      className="w-10 h-9 rounded cursor-pointer bg-transparent border border-slate-600" />
+                  </div>
+                </Field>
               </div>
 
               {/* 延伸モード: 端駅を選択 */}
               {isExtend && !w.lineJunctionId && (
-                <Field label="延伸の起点（端駅をクリック）">
-                  <MapEditor
-                    stations={data.stations} pendingStations={w.pendingStations}
-                    mapState={mapState} geometries={data.geometries}
-                    highlightLineId={w.lineExistingId}
-                    mode="single-select" selectedIds={[]}
-                    highlightStationIds={endpoints}
-                    onStationClick={handleStationClick}
-                    canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
-                  />
-                  <p className="text-xs text-slate-500 mt-1">紫色の端駅をクリックして起点を選択</p>
+                <Field label="延伸の起点">
+                  <p className="text-xs text-slate-400">右の地図で、紫色の端駅をクリックして起点を選択してください</p>
                 </Field>
               )}
 
@@ -490,21 +521,10 @@ export default function EventWizard({ data, onSave, onCancel }: Props) {
 
               {/* 駅選択 */}
               {(!isExtend || w.lineJunctionId) && (
-                <Field label={isExtend ? '追加する駅（地図をクリック）' : '経由駅（順番にクリック）'}>
-                  <MapEditor
-                    stations={data.stations} pendingStations={w.pendingStations}
-                    mapState={mapState} geometries={data.geometries}
-                    highlightLineId={w.lineExistingId || undefined}
-                    mode="multi-select" selectedIds={w.lineStationIds}
-                    highlightStationIds={w.lineJunctionId ? [w.lineJunctionId] : []}
-                    onStationClick={handleStationClick} onPlace={handlePlace}
-                    canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
-                  />
-                  <div className="mt-2">
-                    <StationOrderList stationIds={w.lineStationIds} allStations={data.stations} pendingStations={w.pendingStations}
-                      onReorder={ids => patch({ lineStationIds: ids })}
-                      onRemove={id => patch({ lineStationIds: w.lineStationIds.filter(x => x !== id) })} />
-                  </div>
+                <Field label={isExtend ? '追加する駅（右の地図をクリック）' : '経由駅（右の地図で順番にクリック）'}>
+                  <StationOrderList stationIds={w.lineStationIds} allStations={data.stations} pendingStations={w.pendingStations}
+                    onReorder={ids => patch({ lineStationIds: ids })}
+                    onRemove={id => patch({ lineStationIds: w.lineStationIds.filter(x => x !== id) })} />
                 </Field>
               )}
 
@@ -554,10 +574,10 @@ export default function EventWizard({ data, onSave, onCancel }: Props) {
                 </Sel>
               </Field>
             )}
-            <Field label="開業する駅（地図をクリック）">
-              <MapEditor stations={data.stations} pendingStations={w.pendingStations} mapState={mapState} geometries={data.geometries}
-                mode="single-select" selectedIds={selectedIds} onStationClick={handleStationClick} onPlace={handlePlace} canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds} />
-              {w.soStationId && <p className="mt-1 text-sm text-blue-300">選択: {allStations.find(s => s.id === w.soStationId)?.name}</p>}
+            <Field label="開業する駅（右の地図をクリック）">
+              {w.soStationId
+                ? <p className="text-sm text-blue-300">選択: {allStations.find(s => s.id === w.soStationId)?.name}</p>
+                : <p className="text-xs text-slate-500">未選択</p>}
             </Field>
           </>
         )}
@@ -591,10 +611,10 @@ export default function EventWizard({ data, onSave, onCancel }: Props) {
         {/* ──── station_close ──── */}
         {w.type === 'station_close' && (
           <>
-            <Field label="廃駅にする駅（地図をクリック）">
-              <MapEditor stations={data.stations} pendingStations={w.pendingStations} mapState={mapState} geometries={data.geometries}
-                mode="single-select" selectedIds={selectedIds} onStationClick={handleStationClick} onPlace={undefined} canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds} />
-              {w.scStationId && <p className="mt-1 text-sm text-blue-300">選択: {data.stations.find(s => s.id === w.scStationId)?.name}</p>}
+            <Field label="廃駅にする駅（右の地図をクリック）">
+              {w.scStationId
+                ? <p className="text-sm text-blue-300">選択: {data.stations.find(s => s.id === w.scStationId)?.name}</p>
+                : <p className="text-xs text-slate-500">未選択</p>}
             </Field>
             <Field label="対象路線">
               <div className="flex gap-2 mb-2">

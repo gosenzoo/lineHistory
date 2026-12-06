@@ -31,6 +31,7 @@ interface Props {
   canvas?: CanvasExpansion
   styleScale?: number
   backgrounds?: BackgroundImage[]
+  hint?: string   // 地図の左上に出す操作説明
 }
 
 const VB_W = 800
@@ -50,6 +51,7 @@ export default function MapEditor({
   canvas,
   styleScale,
   backgrounds,
+  hint,
 }: Props) {
   // 駅・路線の見た目は描画画面と同じ
   const st = getMapStyle(styleScale)
@@ -69,15 +71,16 @@ export default function MapEditor({
     pt.x = e.clientX
     pt.y = e.clientY
     const svgPt = pt.matrixTransform(svg.getScreenCTM()!.inverse())
-    return { x: Math.round(svgPt.x), y: Math.round(svgPt.y) }
+    return { x: Math.round(svgPt.x * 10) / 10, y: Math.round(svgPt.y * 10) / 10 }
   }
 
   const vbX = -(canvas?.left ?? 0)
   const vbY = -(canvas?.top ?? 0)
   const vbW = VB_W + (canvas?.left ?? 0) + (canvas?.right ?? 0)
   const vbH = VB_H + (canvas?.top ?? 0) + (canvas?.bottom ?? 0)
-  // 2本指での移動・拡大縮小(ホイールでの移動は、表示を動かしているときだけ)
-  const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, { wheelPan: 'zoomed' })
+  // 2本指での移動・拡大縮小(表示位置は編集画面の他の地図と共有)
+  const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, { wheelPan: 'always', storeKey: 'admin' })
+  const s = st.scale   // 操作用の印(選択マーカー・点線など)もスケールに合わせる
 
   function handleSVGClick(e: React.MouseEvent<SVGSVGElement>) {
     if (mode === 'readonly' || !onPlace) return
@@ -109,13 +112,12 @@ export default function MapEditor({
   ]
 
   return (
-    <div className="flex flex-col gap-2">
-      <div className="relative rounded-lg overflow-hidden border border-slate-600">
+    <div className="h-full relative">
         <svg
           ref={svgRef}
           viewBox={panZoom.viewBox}
-          className="w-full"
-          style={{ background: '#0f172a', cursor: mode !== 'readonly' ? 'crosshair' : 'default', aspectRatio: `${vbW}/${vbH}`, display: 'block' }}
+          className="w-full h-full"
+          style={{ background: '#0f172a', cursor: mode !== 'readonly' && onPlace ? 'crosshair' : 'default', display: 'block', userSelect: 'none', touchAction: 'none' }}
           onClick={handleSVGClick}
         >
           {/* キャンバス描画範囲 */}
@@ -134,7 +136,7 @@ export default function MapEditor({
             return (
               <path
                 key={line.id}
-                d={linePath(pts)}
+                d={linePath(pts, st.scale)}
                 fill="none"
                 stroke={line.color}
                 strokeWidth={st.lineWidth}
@@ -156,8 +158,8 @@ export default function MapEditor({
                 .join(' ')}
               fill="none"
               stroke="#60A5FA"
-              strokeWidth={3}
-              strokeDasharray="6 3"
+              strokeWidth={3 * s}
+              strokeDasharray={`${6 * s} ${3 * s}`}
               strokeLinecap="round"
             />
           )}
@@ -172,7 +174,7 @@ export default function MapEditor({
             const special = isPending || isSelected || isHighlighted
             const transfer = roles.isTransfer(station.id)
             const labelOffset = special
-              ? Math.max(12, st.labelOffsetSingle)
+              ? 12 * s
               : transfer ? st.labelOffsetTransfer : st.labelOffsetSingle
             const fill = isPending ? '#FBBF24' : isSelected ? '#3B82F6' : isHighlighted ? '#A78BFA' : 'white'
 
@@ -182,12 +184,12 @@ export default function MapEditor({
                 onClick={e => handleStationClick(e, station.id)}
                 style={{ cursor: mode !== 'readonly' ? 'pointer' : 'default' }}
               >
-                <circle cx={station.x} cy={station.y} r={Math.max(10, st.transferR)} fill="transparent" />
+                <circle cx={station.x} cy={station.y} r={Math.max(12 / panZoom.pxPerUnit, st.transferR, 10 * s)} fill="transparent" />
                 {special
-                  ? <circle cx={station.x} cy={station.y} r={7} fill={fill} stroke="#334155" strokeWidth={1.5} />
+                  ? <circle cx={station.x} cy={station.y} r={7 * s} fill={fill} stroke="#334155" strokeWidth={1.5 * s} />
                   : <StationDot x={station.x} y={station.y} transfer={transfer} color={roles.color(station.id) ?? '#334155'} style={st} />}
                 {isSelected && (
-                  <text x={station.x} y={station.y + 4} textAnchor="middle" fontSize={9} fill="white" fontWeight="bold">
+                  <text x={station.x} y={station.y + 3.2 * s} textAnchor="middle" fontSize={9 * s} fill="white" fontWeight="bold" style={{ pointerEvents: 'none' }}>
                     {selIdx + 1}
                   </text>
                 )}
@@ -200,7 +202,7 @@ export default function MapEditor({
           })}
 
           {placingAt && (
-            <circle cx={placingAt.x} cy={placingAt.y} r={7} fill="#FBBF24" stroke="#F59E0B" strokeWidth={2} />
+            <circle cx={placingAt.x} cy={placingAt.y} r={7 * s} fill="#FBBF24" stroke="#F59E0B" strokeWidth={2 * s} />
           )}
         </svg>
 
@@ -214,15 +216,14 @@ export default function MapEditor({
           </button>
         )}
 
-        {mode !== 'readonly' && (
+        {hint && (
           <div className="absolute top-2 left-2 bg-slate-800/80 text-slate-300 text-xs px-2 py-1 rounded pointer-events-none">
-            駅をクリックして選択 / 空白をクリックして新駅を配置
+            {hint}
           </div>
         )}
-      </div>
 
       {placingAt && (
-        <div className="flex gap-2 items-center bg-slate-800 rounded-lg px-3 py-2 border border-yellow-500/50">
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 w-[min(28rem,90%)] flex gap-2 items-center bg-slate-800 rounded-lg px-3 py-2 border border-yellow-500/50 shadow-lg">
           <span className="text-yellow-400 text-sm shrink-0">新駅名:</span>
           <input
             autoFocus

@@ -4,11 +4,13 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import Link from 'next/link'
 import type { RailwayData, RailwayEvent, BackgroundImage } from '@/lib/types'
 import { loadData, saveData, resetData } from '@/lib/store'
+import { computeFullMapState } from '@/lib/engine'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import EventWizard from './EventWizard'
 import EventEditor from './EventEditor'
 import PathEditor from './PathEditor'
 import CanvasEditor from './CanvasEditor'
+import MapEditor from './MapEditor'
 
 const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
   line_open:       { label: '路線開業',  cls: 'bg-green-800 text-green-200' },
@@ -20,7 +22,7 @@ const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
 }
 
 type LeftTab    = 'events' | 'lines' | 'canvas'
-type RightPanel = 'wizard' | 'event-editor' | 'path-editor' | 'canvas-editor' | null
+type EventsMode = 'list' | 'wizard' | 'edit'   // イベントタブの左側: 一覧 / 追加フォーム / 編集フォーム
 
 const HISTORY_LIMIT    = 100
 const HISTORY_MERGE_MS = 500   // この間隔以内に続いた変更(ドラッグ・スライダー)は undo 1回分にまとめる
@@ -33,7 +35,9 @@ export default function AdminApp() {
     geometries: [],
   })
   const [leftTab,       setLeftTab]       = useState<LeftTab>('events')
-  const [rightPanel,    setRightPanel]    = useState<RightPanel>(null)
+  const [eventsMode,    setEventsMode]    = useState<EventsMode>('list')
+  // イベントの追加・編集フォームが地図を描く先(右側のキャンバス領域)
+  const [mapHost,       setMapHost]       = useState<HTMLElement | null>(null)
   const [editingLineId, setEditingLineId] = useState('')
   const [editingEvent,  setEditingEvent]  = useState<RailwayEvent | null>(null)
   const [selectedBgId,  setSelectedBgId]  = useState<string | null>(null)
@@ -88,7 +92,7 @@ export default function AdminApp() {
     setData(target)
     persist(target, true)
     // 編集中のイベントは内容が古くなりうるので閉じる
-    setRightPanel(p => (p === 'event-editor' ? null : p))
+    setEventsMode(m => (m === 'edit' ? 'list' : m))
     setEditingEvent(null)
     syncHistorySize()
   }, [persist, syncHistorySize])
@@ -121,18 +125,18 @@ export default function AdminApp() {
 
   const handleWizardSave = useCallback((newData: RailwayData) => {
     commit(newData, true)
-    setRightPanel(null)
+    setEventsMode('list')
   }, [commit])
 
   const handleEditorSave = useCallback((newData: RailwayData) => {
     commit(newData, true)
-    setRightPanel(null)
+    setEventsMode('list')
     setEditingEvent(null)
   }, [commit])
 
   function openEventEditor(ev: RailwayEvent) {
     setEditingEvent(ev)
-    setRightPanel('event-editor')
+    setEventsMode('edit')
   }
 
   function handleReset() {
@@ -140,19 +144,20 @@ export default function AdminApp() {
     resetData()
     const d = { stations: defaultStations, lines: defaultLines, events: defaultEvents, geometries: [] }
     commit(d, true)
-    setRightPanel(null)
+    setEventsMode('list')
     setEditingEvent(null)
   }
 
-  // タブ切り替え。キャンバスタブでは右側にキャンバス編集画面を出す
+  // タブ切り替え(入力途中のイベント追加・編集は閉じる)
   function selectTab(tab: LeftTab) {
     setLeftTab(tab)
-    if (tab === 'canvas') {
-      setRightPanel('canvas-editor')
-      setEditingEvent(null)
-    } else {
-      setRightPanel(p => (p === 'canvas-editor' ? null : p))
-    }
+    setEventsMode('list')
+    setEditingEvent(null)
+  }
+
+  function closeEventForm() {
+    setEventsMode('list')
+    setEditingEvent(null)
   }
 
   // 背景画像を追加(複数ファイル可)。読み込みは非同期なので、追加時点の最新データに足す
@@ -182,11 +187,6 @@ export default function AdminApp() {
       }
       reader.readAsDataURL(file)
     }
-  }
-
-  function openPathEditor(lineId: string) {
-    setEditingLineId(lineId)
-    setRightPanel('path-editor')
   }
 
   const sortedEvents = [...data.events].sort((a, b) => {
@@ -227,7 +227,7 @@ export default function AdminApp() {
 
       <div className="flex flex-1 overflow-hidden">
         {/* Left panel */}
-        <aside className="w-72 bg-slate-900 border-r border-slate-700 flex flex-col shrink-0">
+        <aside className="w-80 bg-slate-900 border-r border-slate-700 flex flex-col shrink-0">
           {/* Tabs */}
           <div className="flex border-b border-slate-700 shrink-0">
             {(['events', 'lines', 'canvas'] as LeftTab[]).map(tab => (
@@ -402,12 +402,43 @@ export default function AdminApp() {
           })()}
 
           {/* Events tab */}
-          {leftTab === 'events' && (
+          {leftTab === 'events' && eventsMode === 'wizard' && (
+            <>
+              <div className="flex items-center justify-between px-4 py-2 border-b border-slate-700 shrink-0">
+                <span className="text-sm font-bold">イベント追加</span>
+                <button onClick={closeEventForm} className="text-slate-400 hover:text-white text-sm">✕</button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-4">
+                <EventWizard data={data} onSave={handleWizardSave} onCancel={closeEventForm} mapHost={mapHost} />
+              </div>
+            </>
+          )}
+
+          {leftTab === 'events' && eventsMode === 'edit' && editingEvent && (
+            <>
+              <div className="flex items-center justify-between px-4 py-2 border-b border-slate-700 shrink-0">
+                <span className="text-sm font-bold">イベント編集</span>
+                <button onClick={closeEventForm} className="text-slate-400 hover:text-white text-sm">✕</button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-4">
+                <EventEditor
+                  key={editingEvent.id}
+                  event={editingEvent}
+                  data={data}
+                  onSave={handleEditorSave}
+                  onCancel={closeEventForm}
+                  mapHost={mapHost}
+                />
+              </div>
+            </>
+          )}
+
+          {leftTab === 'events' && eventsMode === 'list' && (
             <>
               <div className="flex items-center justify-between px-4 py-2 border-b border-slate-700 shrink-0">
                 <span className="text-xs text-slate-400">時系列順</span>
                 <button
-                  onClick={() => { setRightPanel('wizard'); setEditingEvent(null) }}
+                  onClick={() => { setEventsMode('wizard'); setEditingEvent(null) }}
                   className="text-xs bg-blue-600 hover:bg-blue-500 px-3 py-1 rounded-lg"
                 >
                   + 追加
@@ -419,7 +450,7 @@ export default function AdminApp() {
                 ) : (
                   sortedEvents.map(ev => {
                     const badge     = TYPE_BADGE[ev.type]
-                    const isEditing = rightPanel === 'event-editor' && editingEvent?.id === ev.id
+                    const isEditing = editingEvent?.id === ev.id
                     return (
                       <div
                         key={ev.id}
@@ -446,7 +477,7 @@ export default function AdminApp() {
                             onClick={() => {
                               if (!confirm(`「${ev.label}」を削除しますか？`)) return
                               const newData = { ...data, events: data.events.filter(e => e.id !== ev.id) }
-                              if (editingEvent?.id === ev.id) { setEditingEvent(null); setRightPanel(null) }
+                              if (editingEvent?.id === ev.id) closeEventForm()
                               handleDataUpdate(newData)
                             }}
                             className="text-xs px-2 py-0.5 rounded bg-red-900/60 hover:bg-red-800 text-red-300"
@@ -472,21 +503,25 @@ export default function AdminApp() {
                   const wpCount = data.geometries.find(g => g.lineId === line.id)
                     ?.segments.reduce((n, s) => n + s.waypoints.length, 0) ?? 0
                   return (
-                    <div key={line.id} className="px-4 py-3 hover:bg-slate-800/50 flex items-center gap-3">
+                    <div
+                      key={line.id}
+                      onClick={() => setEditingLineId(id => (id === line.id ? '' : line.id))}
+                      className={`px-4 py-3 flex items-center gap-3 cursor-pointer transition-colors
+                        ${editingLineId === line.id ? 'bg-slate-700/60' : 'hover:bg-slate-800/50'}`}
+                    >
                       <span className="w-4 h-4 rounded-full shrink-0" style={{ background: line.color }} />
                       <div className="flex-1 min-w-0">
                         <p className="text-sm text-white truncate">{line.name}</p>
                         <p className="text-xs text-slate-500">WP: {wpCount}個</p>
                       </div>
-                      <button
-                        onClick={() => openPathEditor(line.id)}
+                      <span
                         className={`text-xs px-2 py-1 rounded shrink-0 transition-colors
-                          ${rightPanel === 'path-editor' && editingLineId === line.id
+                          ${editingLineId === line.id
                             ? 'bg-blue-600 text-white'
-                            : 'bg-slate-700 hover:bg-slate-600 text-slate-300'}`}
+                            : 'bg-slate-700 text-slate-300'}`}
                       >
-                        パス編集
-                      </button>
+                        {editingLineId === line.id ? '編集中' : 'パス編集'}
+                      </span>
                     </div>
                   )
                 })
@@ -499,71 +534,41 @@ export default function AdminApp() {
           </div>
         </aside>
 
-        {/* Right panel */}
-        <main className={`flex-1 ${rightPanel === 'path-editor' || rightPanel === 'canvas-editor' ? 'overflow-hidden' : 'overflow-y-auto'}`}>
-          {rightPanel === 'wizard' && (
-            <div className="max-w-4xl mx-auto px-6 py-6">
-              <div className="flex items-center justify-between mb-5">
-                <h2 className="font-bold text-base">イベント追加</h2>
-                <button onClick={() => setRightPanel(null)} className="text-slate-400 hover:text-white text-sm">✕</button>
-              </div>
-              <EventWizard data={data} onSave={handleWizardSave} onCancel={() => setRightPanel(null)} />
-            </div>
+        {/* 右側: 常にキャンバス。各タブの操作はこの中で行う */}
+        <main className="flex-1 overflow-hidden relative">
+          {/* イベントの追加・編集中は、フォーム側がここに地図(その日付時点の路線)を描く */}
+          <div ref={setMapHost} className={leftTab === 'events' && eventsMode !== 'list' ? 'h-full' : 'hidden'} />
+
+          {/* イベントタブ(一覧): 廃止済みも含む全路線 */}
+          {leftTab === 'events' && eventsMode === 'list' && (
+            <MapEditor
+              stations={data.stations} pendingStations={[]}
+              mapState={computeFullMapState(data.lines, data.events)}
+              geometries={data.geometries}
+              mode="readonly" selectedIds={[]}
+              canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
+            />
           )}
 
-          {rightPanel === 'event-editor' && editingEvent && (
-            <div className="max-w-lg mx-auto px-6 py-6">
-              <div className="flex items-center justify-between mb-5">
-                <h2 className="font-bold text-base">イベント編集</h2>
-                <button onClick={() => { setRightPanel(null); setEditingEvent(null) }} className="text-slate-400 hover:text-white text-sm">✕</button>
-              </div>
-              <EventEditor
-                event={editingEvent}
-                data={data}
-                onSave={handleEditorSave}
-                onCancel={() => { setRightPanel(null); setEditingEvent(null) }}
-              />
-            </div>
+          {/* 路線タブ: パス編集(路線未選択なら全路線を通常色で表示) */}
+          {leftTab === 'lines' && (
+            <PathEditor
+              key={editingLineId}
+              data={data}
+              lineId={editingLineId}
+              onLineChange={setEditingLineId}
+              onUpdate={handleDataUpdate}
+            />
           )}
 
-          {rightPanel === 'path-editor' && (
-            <div className="h-full">
-              <PathEditor
-                data={data}
-                initialLineId={editingLineId}
-                onUpdate={handleDataUpdate}
-                onClose={() => setRightPanel(null)}
-              />
-            </div>
-          )}
-
-          {rightPanel === 'canvas-editor' && (
+          {/* キャンバスタブ: 背景画像の配置 */}
+          {leftTab === 'canvas' && (
             <CanvasEditor
               data={data}
               selectedId={selectedBgId}
               onSelect={setSelectedBgId}
               onUpdate={handleDataUpdate}
             />
-          )}
-
-          {rightPanel === null && (
-            <div className="flex flex-col items-center justify-center h-full text-slate-500 gap-4">
-              <p className="text-4xl">🗺</p>
-              <div className="flex gap-3">
-                <button
-                  onClick={() => setRightPanel('wizard')}
-                  className="text-sm bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded-lg"
-                >
-                  + イベントを追加
-                </button>
-                <button
-                  onClick={() => selectTab('lines')}
-                  className="text-sm bg-slate-700 hover:bg-slate-600 text-slate-300 px-4 py-2 rounded-lg"
-                >
-                  パスを編集
-                </button>
-              </div>
-            </div>
           )}
         </main>
       </div>

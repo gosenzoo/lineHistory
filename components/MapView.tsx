@@ -365,7 +365,7 @@ export default function MapView({ stations, mapState, geometries, backgrounds, c
       let reversed = false
       if (animDirection === 'end') {
         const pts = buildLinePoints(activeLine.stationIds, stationMap, geo).reverse()
-        pathEl.setAttribute('d', linePath(pts))
+        pathEl.setAttribute('d', linePath(pts, st.scale))
         reversed = true
       }
 
@@ -438,7 +438,7 @@ export default function MapView({ stations, mapState, geometries, backgrounds, c
       // This lets the same dasharray trick work regardless of animFrom.
       if (extDir === 'start') {
         const pts = buildLinePoints(al.stationIds, stationMap, geo).reverse()
-        pathEl.setAttribute('d', linePath(pts))
+        pathEl.setAttribute('d', linePath(pts, st.scale))
         reversed = true
       }
 
@@ -523,7 +523,7 @@ export default function MapView({ stations, mapState, geometries, backgrounds, c
       if (animDirection === 'start') {
         // reverse so erase front moves from start
         const pts = buildLinePoints(prevIds, stationMap, geo).reverse()
-        finalPathD = linePath(pts)
+        finalPathD = linePath(pts, st.scale)
         reversed = true
       }
 
@@ -636,7 +636,7 @@ export default function MapView({ stations, mapState, geometries, backgrounds, c
             return (
               <path key={line.id}
                 ref={el => { el ? pathRefs.current.set(line.id, el) : pathRefs.current.delete(line.id) }}
-                d={linePath(pts)} fill="none"
+                d={linePath(pts, st.scale)} fill="none"
                 stroke={line.color} strokeWidth={st.lineWidth}
                 strokeLinecap="round" strokeLinejoin="round" />
             )

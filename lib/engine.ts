@@ -98,3 +98,29 @@ export function computeMapState(
 export function getEventsForYear(events: RailwayEvent[], year: number): RailwayEvent[] {
   return sortEvents(events.filter(e => e.date.slice(0, 4) === String(year)))
 }
+
+// 編集画面の既定表示用: 廃止済みも含め、これまでに存在したすべての路線を、
+// それぞれ駅数が最も多かった時点の形で返す(同数なら新しい方)
+export function computeFullMapState(lines: Line[], events: RailwayEvent[]): MapState {
+  const longest = new Map<string, string[]>()
+  const seen = new Set<string>()
+  for (const e of sortEvents(events)) {
+    const key = `${e.date}\t${e.orderIndex}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const state = computeMapState([], lines, events, e.date, e.orderIndex)
+    for (const { line, stationIds } of state.activeLines) {
+      const prev = longest.get(line.id)
+      if (!prev || stationIds.length >= prev.length) longest.set(line.id, [...stationIds])
+    }
+  }
+  const activeLines: ActiveLine[] = []
+  const activeStationIds = new Set<string>()
+  for (const line of lines) {
+    const stationIds = longest.get(line.id)
+    if (!stationIds) continue
+    activeLines.push({ line, stationIds })
+    stationIds.forEach(id => activeStationIds.add(id))
+  }
+  return { activeLines, activeStationIds }
+}

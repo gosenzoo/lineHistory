@@ -10,7 +10,11 @@ interface Options {
   wheelPan?: 'always' | 'zoomed'
   // タッチの2本指操作が始まったとき(ドラッグ中の操作を取り消す用)
   onGestureStart?: () => void
+  // 同じキーを指定した地図どうしで、表示位置・拡大率を引き継ぐ
+  storeKey?: string
 }
+
+const viewStore = new Map<string, ViewBox>()
 
 const MIN_ZOOM = 0.25
 const MAX_ZOOM = 20
@@ -19,7 +23,8 @@ const MAX_ZOOM = 20
 // - タッチ画面: 2本指ドラッグで移動、ピンチで拡大縮小
 // - タッチパッド: 2本指スクロールで移動、ピンチ(= Ctrl+ホイール)で拡大縮小
 export function usePanZoom(svgRef: RefObject<SVGSVGElement | null>, base: ViewBox, opts: Options = {}) {
-  const [view, setView] = useState<ViewBox | null>(null)   // null = 初期表示(base)
+  const [view, setView] = useState<ViewBox | null>(   // null = 初期表示(base)
+    () => (opts.storeKey ? viewStore.get(opts.storeKey) ?? null : null))
   const [size, setSize] = useState<{ w: number; h: number } | null>(null)
   const viewRef = useRef<ViewBox | null>(null)
   const baseRef = useRef(base)
@@ -35,8 +40,14 @@ export function usePanZoom(svgRef: RefObject<SVGSVGElement | null>, base: ViewBo
     const svg = svgRef.current
     if (!svg) return
 
+    const storeKey = optsRef.current.storeKey
+    viewRef.current = (storeKey ? viewStore.get(storeKey) : undefined) ?? null
     const cur = () => viewRef.current ?? baseRef.current
-    const apply = (v: ViewBox) => { viewRef.current = v; setView(v) }
+    const apply = (v: ViewBox) => {
+      viewRef.current = v
+      if (storeKey) viewStore.set(storeKey, v)
+      setView(v)
+    }
     // 画面 px / SVG 単位 (preserveAspectRatio = xMidYMid meet 前提)
     const pxPerUnit = (v: ViewBox, rect: DOMRect) => Math.min(rect.width / v.w, rect.height / v.h)
 
@@ -128,7 +139,11 @@ export function usePanZoom(svgRef: RefObject<SVGSVGElement | null>, base: ViewBo
     }
   }, [svgRef])
 
-  const resetView = useCallback(() => { viewRef.current = null; setView(null) }, [])
+  const resetView = useCallback(() => {
+    viewRef.current = null
+    if (optsRef.current.storeKey) viewStore.delete(optsRef.current.storeKey)
+    setView(null)
+  }, [])
 
   // 2本指操作の最中、または直後か(操作の終わりに出るクリック等を無視する用)
   const wasGesturing = useCallback(

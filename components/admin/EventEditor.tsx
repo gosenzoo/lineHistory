@@ -1,8 +1,10 @@
 'use client'
 
 import { useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { RailwayData, RailwayEvent } from '@/lib/types'
 import { computeMapState } from '@/lib/engine'
+import MapEditor from './MapEditor'
 
 const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   line_open:       '路線開業',
@@ -64,9 +66,10 @@ interface Props {
   data: RailwayData
   onSave: (data: RailwayData) => void
   onCancel: () => void
+  mapHost: HTMLElement | null   // 地図を描く先(右側のキャンバス領域)
 }
 
-export default function EventEditor({ event, data, onSave, onCancel }: Props) {
+export default function EventEditor({ event, data, onSave, onCancel, mapHost }: Props) {
   const [date, setDate]           = useState(event.date)
   const [orderIndex, setOrderIndex] = useState(event.orderIndex)
   const [label, setLabel]         = useState(event.label)
@@ -177,11 +180,34 @@ export default function EventEditor({ event, data, onSave, onCancel }: Props) {
     ? data.stations.find(s => s.id === (event.type === 'station_open' ? event.stationId : event.stationId))?.name
     : null
 
+  // 右側のキャンバス: このイベントの時点の路線図(廃止系は廃止直前の状態)を描き、対象を強調する
+  const isRemoval = event.type === 'line_close' || event.type === 'station_close' || event.type === 'section_replace'
+  const mapState = isRemoval
+    ? computeMapState(data.stations, data.lines, data.events, prevDay(event.date))
+    : computeMapState(data.stations, data.lines, data.events, event.date, event.orderIndex)
+  const highlightLineId =
+    event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_close' || event.type === 'station_open'
+      ? event.lineId
+      : event.type === 'section_replace' ? event.oldLineId : undefined
+  const highlightStationIds =
+    event.type === 'station_open' || event.type === 'station_close' ? [event.stationId] : []
+
   return (
     <div className="flex flex-col gap-5 text-slate-200">
+      {mapHost && createPortal(
+        <MapEditor
+          stations={data.stations} pendingStations={[]}
+          mapState={mapState} geometries={data.geometries}
+          mode="readonly" selectedIds={[]}
+          highlightLineId={highlightLineId}
+          highlightStationIds={highlightStationIds}
+          canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
+        />,
+        mapHost
+      )}
 
       {/* Type badge + read-only info */}
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <span className={`text-xs px-2 py-1 rounded font-medium ${TYPE_BADGE[event.type]}`}>
           {TYPE_LABELS[event.type]}
         </span>
@@ -190,8 +216,8 @@ export default function EventEditor({ event, data, onSave, onCancel }: Props) {
       </div>
 
       {/* Date + orderIndex + label */}
-      <div className="flex gap-3">
-        <div className="w-40 shrink-0">
+      <div className="flex flex-wrap gap-3">
+        <div className="flex-1 min-w-0">
           <Label>日付</Label>
           <input
             type="date"
@@ -210,7 +236,7 @@ export default function EventEditor({ event, data, onSave, onCancel }: Props) {
             className="w-full bg-slate-700 text-white text-sm rounded px-3 py-1.5 border border-slate-600 focus:border-blue-400 outline-none"
           />
         </div>
-        <div className="flex-1">
+        <div className="w-full">
           <Label>説明</Label>
           <input
             type="text"
