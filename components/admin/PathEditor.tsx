@@ -1,12 +1,19 @@
 'use client'
 
-import { useState, useRef } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import type { RailwayData, LineSegmentGeometry, LineGeometry } from '@/lib/types'
 import { computeMapState } from '@/lib/engine'
-import { buildLinePoints, catmullRomPath } from '@/lib/geometry'
+import { buildLinePoints, linePath } from '@/lib/geometry'
+import { usePanZoom } from '@/lib/usePanZoom'
 
 const VB_W = 800
 const VB_H = 550
+
+const CANVAS_BG   = '#ffffff'
+const OUTSIDE_BG  = '#0f172a'   // キャンバス描画範囲の外側
+const LABEL_COLOR = '#0f172a'
+const WP_HIT_PX   = 16          // 中間点の当たり判定の半径(画面px)
+const DRAG_START_PX = 5         // これ以上動いたらドラッグとみなす(画面px)
 
 interface DragState {
   segmentIdx: number
@@ -37,6 +44,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
   const [selectedWP, setSelectedWP] = useState<SelectedWP | null>(null)
   const svgRef = useRef<SVGSVGElement>(null)
   const dragMovedRef = useRef(false)
+  const dragStartRef = useRef({ x: 0, y: 0 })   // ドラッグ開始時のポインタ位置(画面px)
 
   const maxYear = data.events.length > 0
     ? Math.max(...data.events.map(e => parseInt(e.date.slice(0, 4))))
@@ -70,7 +78,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
     saveGeo({ segments })
   }
 
-  function toSVGCoords(e: React.MouseEvent): { x: number; y: number } {
+  function toSVGCoords(e: { clientX: number; clientY: number }): { x: number; y: number } {
     const svg = svgRef.current
     if (!svg) return { x: 0, y: 0 }
     const pt = svg.createSVGPoint()
@@ -82,6 +90,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
 
   function handleSubsegmentClick(e: React.MouseEvent, segIdx: number, insertIdx: number) {
     e.stopPropagation()
+    if (panZoom.wasGesturing()) return
     const coords = toSVGCoords(e)
     const segs = getSegments()
     setSelectedWP(null)
@@ -93,15 +102,24 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
     }))
   }
 
-  function handleWpMouseDown(e: React.MouseEvent, segIdx: number, wpIdx: number) {
+  function handleWpPointerDown(e: React.PointerEvent, segIdx: number, wpIdx: number) {
     e.preventDefault()
     e.stopPropagation()
+    if (panZoom.wasGesturing()) return
     dragMovedRef.current = false
+    dragStartRef.current = { x: e.clientX, y: e.clientY }
     setDragState({ segmentIdx: segIdx, waypointIdx: wpIdx })
   }
 
-  function handleSVGMouseMove(e: React.MouseEvent<SVGSVGElement>) {
+  function handleSVGPointerMove(e: React.PointerEvent<SVGSVGElement>) {
+    if (!bgDrag && !dragState) return
+    // 少し動くまではドラッグ扱いにしない(タップでの選択や、2本指操作の1本目の指で動かないように)
+    if (!dragMovedRef.current) {
+      const moved = Math.hypot(e.clientX - dragStartRef.current.x, e.clientY - dragStartRef.current.y)
+      if (moved < DRAG_START_PX) return
+    }
     if (bgDrag && data.background) {
+      dragMovedRef.current = true
       const mouse = toSVGCoords(e)
       const dx = mouse.x - bgDrag.startMouse.x
       const dy = mouse.y - bgDrag.startMouse.y
@@ -124,7 +142,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
     }))
   }
 
-  function handleSVGMouseUp() {
+  function handleSVGPointerUp() {
     if (bgDrag) { setBgDrag(null); return }
     if (dragState && !dragMovedRef.current) {
       const { segmentIdx, waypointIdx } = dragState
@@ -139,6 +157,10 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
 
   function handleWpDoubleClick(e: React.MouseEvent, segIdx: number, wpIdx: number) {
     e.stopPropagation()
+    deleteWaypoint(segIdx, wpIdx)
+  }
+
+  function deleteWaypoint(segIdx: number, wpIdx: number) {
     setSelectedWP(null)
     const segs = getSegments()
     saveSegments(segs.map((seg, si) => {
@@ -174,6 +196,29 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
   const vbY = -(data.canvas?.top ?? 0)
   const vbW = VB_W + (data.canvas?.left ?? 0) + (data.canvas?.right ?? 0)
   const vbH = VB_H + (data.canvas?.top ?? 0) + (data.canvas?.bottom ?? 0)
+
+  // 2本指での移動・拡大縮小。始まったら進行中のドラッグは取り消す
+  const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, {
+    wheelPan: 'always',
+    onGestureStart: () => { setDragState(null); setBgDrag(null) },
+  })
+  const wpHitR = WP_HIT_PX / panZoom.pxPerUnit
+
+  // Delete / Backspace で選択中の中間点を削除
+  useEffect(() => {
+    if (!selectedWP || !selectedWpData) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Delete' && e.key !== 'Backspace') return
+      const t = e.target as HTMLElement | null
+      const isTextField = !!t && (t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable
+        || (t.tagName === 'INPUT' && (t as HTMLInputElement).type !== 'range'))
+      if (isTextField) return
+      e.preventDefault()
+      deleteWaypoint(selectedWP.segIdx, selectedWP.wpIdx)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
 
   return (
     <div className="h-full flex flex-col text-slate-200">
@@ -222,18 +267,23 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
       <div className="flex-1 min-h-0 relative">
         <svg
           ref={svgRef}
-          viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
+          viewBox={panZoom.viewBox}
           className="w-full h-full"
           style={{
-            background: '#0f172a',
+            background: OUTSIDE_BG,
             cursor: dragState ? 'grabbing' : 'default',
             userSelect: 'none',
             display: 'block',
+            touchAction: 'none',
           }}
-          onMouseMove={handleSVGMouseMove}
-          onMouseUp={handleSVGMouseUp}
-          onMouseLeave={handleSVGMouseUp}
+          onPointerMove={handleSVGPointerMove}
+          onPointerUp={handleSVGPointerUp}
+          onPointerCancel={handleSVGPointerUp}
+          onPointerLeave={handleSVGPointerUp}
         >
+          {/* キャンバス描画範囲 */}
+          <rect x={vbX} y={vbY} width={vbW} height={vbH} fill={CANVAS_BG} />
+
           {/* Background image */}
           {data.background && (
             <image
@@ -245,8 +295,11 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
               opacity={data.background.opacity}
               preserveAspectRatio="none"
               style={{ cursor: bgDrag ? 'grabbing' : 'grab' }}
-              onMouseDown={e => {
+              onPointerDown={e => {
                 e.stopPropagation()
+                if (panZoom.wasGesturing()) return
+                dragMovedRef.current = false
+                dragStartRef.current = { x: e.clientX, y: e.clientY }
                 setBgDrag({
                   startMouse: toSVGCoords(e),
                   startOffset: { x: data.background!.offsetX, y: data.background!.offsetY },
@@ -263,7 +316,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
             return (
               <path
                 key={line.id}
-                d={catmullRomPath(pts)}
+                d={linePath(pts)}
                 fill="none"
                 stroke={line.color}
                 strokeWidth={3}
@@ -278,7 +331,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
             const pts = buildLinePoints(selectedActiveLine.stationIds, stationMap, currentGeo)
             return (
               <path
-                d={catmullRomPath(pts)}
+                d={linePath(pts)}
                 fill="none"
                 stroke={selectedLine?.color ?? '#60A5FA'}
                 strokeWidth={5}
@@ -293,7 +346,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
             .map(s => (
               <g key={s.id}>
                 <circle cx={s.x} cy={s.y} r={7} fill="white" stroke="#334155" strokeWidth={1.5} />
-                <text x={s.x} y={s.y - 11} textAnchor="middle" fontSize={11} fill="white" fontFamily="sans-serif">
+                <text x={s.x} y={s.y - 11} textAnchor="middle" fontSize={11} fill={LABEL_COLOR} fontFamily="sans-serif">
                   {s.name}
                 </text>
               </g>
@@ -330,14 +383,17 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
 
                 {seg.waypoints.map((wp, wi) => {
                   const prev = wi === 0 ? fromPos : seg.waypoints[wi - 1]
+                  const next = wi === seg.waypoints.length - 1 ? toPos : seg.waypoints[wi + 1]
                   const isSelected = selectedWP?.segIdx === si && selectedWP?.wpIdx === wi
                   const tension = wp.tension ?? 1.0
 
                   return (
                     <g key={`wp-${wi}`}>
-                      <line
-                        x1={prev.x} y1={prev.y} x2={wp.x} y2={wp.y}
-                        stroke="#94A3B8" strokeWidth={1} strokeDasharray="4 3" opacity={0.6}
+                      {/* 中間点から両隣の点への補助線 */}
+                      <polyline
+                        points={`${prev.x},${prev.y} ${wp.x},${wp.y} ${next.x},${next.y}`}
+                        fill="none"
+                        stroke="#64748B" strokeWidth={1} strokeDasharray="4 3" opacity={0.7}
                         style={{ pointerEvents: 'none' }}
                       />
                       <circle
@@ -346,8 +402,14 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
                         fill={isSelected ? '#7DD3FC' : '#000'}
                         stroke={isSelected ? '#000' : 'none'}
                         strokeWidth={isSelected ? 1.5 : 0}
+                        style={{ pointerEvents: 'none' }}
+                      />
+                      {/* 当たり判定(見た目より広い透明な円) */}
+                      <circle
+                        cx={wp.x} cy={wp.y} r={wpHitR}
+                        fill="transparent"
                         style={{ cursor: dragState ? 'grabbing' : 'grab' }}
-                        onMouseDown={e => handleWpMouseDown(e, si, wi)}
+                        onPointerDown={e => handleWpPointerDown(e, si, wi)}
                         onDoubleClick={e => handleWpDoubleClick(e, si, wi)}
                       />
                       {tension !== 1.0 && (
@@ -367,6 +429,15 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
             )
           })}
         </svg>
+
+        {panZoom.isTransformed && (
+          <button
+            onClick={panZoom.resetView}
+            className="absolute top-2 right-2 text-xs bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-600 px-2.5 py-1 rounded"
+          >
+            表示をリセット
+          </button>
+        )}
       </div>
 
       {/* ── Bottom bar ──────────────────────────────── */}
@@ -377,18 +448,18 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
           <div className="bg-slate-800 border border-slate-600 rounded-lg px-4 py-3">
             <div className="flex items-center gap-4">
               <div className="shrink-0">
-                <p className="text-xs text-slate-400 mb-0.5">曲がり強度</p>
+                <p className="text-xs text-slate-400 mb-0.5">曲がりの丸み</p>
                 <p className="text-xs text-slate-500">区間 {selectedWP.segIdx + 1} — WP {selectedWP.wpIdx + 1}</p>
               </div>
               <div className="flex-1 flex items-center gap-3">
-                <span className="text-xs text-slate-500 w-6">直線</span>
+                <span className="text-xs text-slate-500 w-6">角</span>
                 <input
                   type="range" min="0" max="3" step="0.1"
                   value={selectedWpData.tension ?? 1.0}
                   onChange={e => handleTensionChange(selectedWP.segIdx, selectedWP.wpIdx, parseFloat(e.target.value))}
                   className="flex-1 accent-cyan-400"
                 />
-                <span className="text-xs text-slate-500 w-8">強い</span>
+                <span className="text-xs text-slate-500 w-8">大きい</span>
                 <span className="text-sm font-mono text-cyan-300 w-8 text-right">
                   {(selectedWpData.tension ?? 1.0).toFixed(1)}
                 </span>
@@ -398,6 +469,12 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
                 className="text-xs text-slate-400 hover:text-white shrink-0"
               >
                 リセット
+              </button>
+              <button
+                onClick={() => deleteWaypoint(selectedWP.segIdx, selectedWP.wpIdx)}
+                className="text-xs px-3 py-1.5 rounded bg-red-900/60 hover:bg-red-800 text-red-200 shrink-0"
+              >
+                中間点を削除
               </button>
             </div>
             <div className="mt-2 flex gap-2 flex-wrap">
@@ -420,7 +497,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
         {/* Operation hints + WP count */}
         <div className="flex items-center justify-between gap-4">
           <p className="text-xs text-slate-500 leading-relaxed">
-            路線上クリック: WP追加　／　WPクリック: 選択・曲がり調整　／　ドラッグ: 移動　／　ダブルクリック: 削除
+            路線上クリック: 中間点追加　／　中間点クリック: 選択(丸み調整・削除)　／　ドラッグ: 移動　／　2本指: 地図の移動・拡大縮小
           </p>
           {lineId && (
             <p className="text-xs text-slate-500 shrink-0">

@@ -2,7 +2,7 @@
 
 import { useLayoutEffect, useRef, useState } from 'react'
 import type { MapState, Station, LineGeometry, BackgroundImage, CanvasExpansion } from '@/lib/types'
-import { buildLinePoints, catmullRomPath } from '@/lib/geometry'
+import { buildLinePoints, linePath } from '@/lib/geometry'
 import params from '@/paramSettings'
 
 // ── animation constants ───────────────────────────────────────────────────────
@@ -367,7 +367,7 @@ export default function MapView({ stations, mapState, geometries, background, ca
       let reversed = false
       if (animDirection === 'end') {
         const pts = buildLinePoints(activeLine.stationIds, stationMap, geo).reverse()
-        pathEl.setAttribute('d', catmullRomPath(pts))
+        pathEl.setAttribute('d', linePath(pts))
         reversed = true
       }
 
@@ -440,7 +440,7 @@ export default function MapView({ stations, mapState, geometries, background, ca
       // This lets the same dasharray trick work regardless of animFrom.
       if (extDir === 'start') {
         const pts = buildLinePoints(al.stationIds, stationMap, geo).reverse()
-        pathEl.setAttribute('d', catmullRomPath(pts))
+        pathEl.setAttribute('d', linePath(pts))
         reversed = true
       }
 
@@ -525,7 +525,7 @@ export default function MapView({ stations, mapState, geometries, background, ca
       if (animDirection === 'start') {
         // reverse so erase front moves from start
         const pts = buildLinePoints(prevIds, stationMap, geo).reverse()
-        finalPathD = catmullRomPath(pts)
+        finalPathD = linePath(pts)
         reversed = true
       }
 
@@ -651,7 +651,7 @@ export default function MapView({ stations, mapState, geometries, background, ca
             return (
               <path key={line.id}
                 ref={el => { el ? pathRefs.current.set(line.id, el) : pathRefs.current.delete(line.id) }}
-                d={catmullRomPath(pts)} fill="none"
+                d={linePath(pts)} fill="none"
                 stroke={line.color} strokeWidth={LINE_WIDTH}
                 strokeLinecap="round" strokeLinejoin="round" />
             )

@@ -21,6 +21,9 @@ const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
 type LeftTab    = 'events' | 'lines' | 'bg' | 'canvas'
 type RightPanel = 'wizard' | 'event-editor' | 'path-editor' | null
 
+const HISTORY_LIMIT    = 100
+const HISTORY_MERGE_MS = 500   // この間隔以内に続いた変更(ドラッグ・スライダー)は undo 1回分にまとめる
+
 export default function AdminApp() {
   const [data, setData] = useState<RailwayData>({
     stations: defaultStations,
@@ -34,26 +37,95 @@ export default function AdminApp() {
   const [editingEvent,  setEditingEvent]  = useState<RailwayEvent | null>(null)
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  useEffect(() => { setData(loadData()) }, [])
+  // ── undo / redo ───────────────────────────────────────────────────────────
+  const dataRef         = useRef(data)            // 最新のデータ(描画を待たずに参照する用)
+  const pastRef         = useRef<RailwayData[]>([])
+  const futureRef       = useRef<RailwayData[]>([])
+  const lastChangeAtRef = useRef(0)
+  const [historySize, setHistorySize] = useState({ past: 0, future: 0 })   // ボタンの有効/無効用
+  const syncHistorySize = useCallback(() => {
+    setHistorySize({ past: pastRef.current.length, future: futureRef.current.length })
+  }, [])
+
+  useEffect(() => {
+    const loaded = loadData()
+    dataRef.current = loaded
+    setData(loaded)
+  }, [])
+
+  const persist = useCallback((d: RailwayData, immediate: boolean) => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+    if (immediate) { saveTimerRef.current = null; saveData(d) }
+    else saveTimerRef.current = setTimeout(() => saveData(d), 400)
+  }, [])
+
+  // データの変更はすべてここを通し、変更前の状態を履歴に積む
+  const commit = useCallback((newData: RailwayData, immediateSave = false) => {
+    const now = Date.now()
+    if (now - lastChangeAtRef.current >= HISTORY_MERGE_MS) {
+      pastRef.current = [...pastRef.current, dataRef.current].slice(-HISTORY_LIMIT)
+    }
+    lastChangeAtRef.current = now
+    futureRef.current = []
+    dataRef.current = newData
+    setData(newData)
+    persist(newData, immediateSave)
+    syncHistorySize()
+  }, [persist, syncHistorySize])
+
+  const stepHistory = useCallback((dir: 'undo' | 'redo') => {
+    const from = dir === 'undo' ? pastRef : futureRef
+    const to   = dir === 'undo' ? futureRef : pastRef
+    const target = from.current[from.current.length - 1]
+    if (!target) return
+    from.current = from.current.slice(0, -1)
+    to.current   = [...to.current, dataRef.current]
+    lastChangeAtRef.current = 0
+    dataRef.current = target
+    setData(target)
+    persist(target, true)
+    // 編集中のイベントは内容が古くなりうるので閉じる
+    setRightPanel(p => (p === 'event-editor' ? null : p))
+    setEditingEvent(null)
+    syncHistorySize()
+  }, [persist, syncHistorySize])
+
+  const undo = useCallback(() => stepHistory('undo'), [stepHistory])
+  const redo = useCallback(() => stepHistory('redo'), [stepHistory])
+
+  // Ctrl+Z: 元に戻す / Ctrl+Y・Ctrl+Shift+Z: やり直す
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return
+      const key = e.key.toLowerCase()
+      if (key !== 'z' && key !== 'y') return
+      // 文字入力欄ではブラウザ標準の undo に任せる
+      const t = e.target as HTMLElement | null
+      const isTextField = !!t && (t.tagName === 'TEXTAREA' || t.isContentEditable
+        || (t.tagName === 'INPUT' && (t as HTMLInputElement).type !== 'range'))
+      if (isTextField) return
+      e.preventDefault()
+      if (key === 'y' || e.shiftKey) redo()
+      else undo()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [undo, redo])
 
   const handleDataUpdate = useCallback((newData: RailwayData) => {
-    setData(newData)
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
-    saveTimerRef.current = setTimeout(() => saveData(newData), 400)
-  }, [])
+    commit(newData)
+  }, [commit])
 
   const handleWizardSave = useCallback((newData: RailwayData) => {
-    saveData(newData)
-    setData(newData)
+    commit(newData, true)
     setRightPanel(null)
-  }, [])
+  }, [commit])
 
   const handleEditorSave = useCallback((newData: RailwayData) => {
-    saveData(newData)
-    setData(newData)
+    commit(newData, true)
     setRightPanel(null)
     setEditingEvent(null)
-  }, [])
+  }, [commit])
 
   function openEventEditor(ev: RailwayEvent) {
     setEditingEvent(ev)
@@ -64,7 +136,7 @@ export default function AdminApp() {
     if (!confirm('サンプルデータにリセットしますか？')) return
     resetData()
     const d = { stations: defaultStations, lines: defaultLines, events: defaultEvents, geometries: [] }
-    setData(d)
+    commit(d, true)
     setRightPanel(null)
     setEditingEvent(null)
   }
@@ -84,6 +156,24 @@ export default function AdminApp() {
       <header className="flex items-center gap-4 px-6 py-3 bg-slate-900 border-b border-slate-700 shrink-0">
         <Link href="/" className="text-slate-400 hover:text-white text-sm transition-colors">← 路線図</Link>
         <h1 className="font-bold text-lg flex-1">管理画面</h1>
+        <div className="flex gap-1">
+          <button
+            onClick={undo}
+            disabled={historySize.past === 0}
+            title="元に戻す (Ctrl+Z)"
+            className="text-xs px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 disabled:opacity-40 disabled:hover:bg-slate-700"
+          >
+            ↶ 元に戻す
+          </button>
+          <button
+            onClick={redo}
+            disabled={historySize.future === 0}
+            title="やり直す (Ctrl+Y)"
+            className="text-xs px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 disabled:opacity-40 disabled:hover:bg-slate-700"
+          >
+            ↷ やり直す
+          </button>
+        </div>
         <button onClick={handleReset} className="text-xs text-slate-500 hover:text-slate-300">リセット</button>
       </header>
 

@@ -2,7 +2,8 @@
 
 import { useState, useRef } from 'react'
 import type { Station, MapState, LineGeometry, CanvasExpansion } from '@/lib/types'
-import { buildLinePoints, catmullRomPath } from '@/lib/geometry'
+import { buildLinePoints, linePath } from '@/lib/geometry'
+import { usePanZoom } from '@/lib/usePanZoom'
 
 export interface PendingStation {
   id: string
@@ -60,8 +61,16 @@ export default function MapEditor({
     return { x: Math.round(svgPt.x), y: Math.round(svgPt.y) }
   }
 
+  const vbX = -(canvas?.left ?? 0)
+  const vbY = -(canvas?.top ?? 0)
+  const vbW = VB_W + (canvas?.left ?? 0) + (canvas?.right ?? 0)
+  const vbH = VB_H + (canvas?.top ?? 0) + (canvas?.bottom ?? 0)
+  // 2本指での移動・拡大縮小(ホイールでの移動は、表示を動かしているときだけ)
+  const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, { wheelPan: 'zoomed' })
+
   function handleSVGClick(e: React.MouseEvent<SVGSVGElement>) {
     if (mode === 'readonly' || !onPlace) return
+    if (panZoom.wasGesturing()) return
     const coords = toSVGCoords(e)
     setPlacingAt({ ...coords, name: '' })
   }
@@ -69,6 +78,7 @@ export default function MapEditor({
   function handleStationClick(e: React.MouseEvent, id: string) {
     e.stopPropagation()
     if (mode === 'readonly') return
+    if (panZoom.wasGesturing()) return
     onStationClick?.(id)
   }
 
@@ -88,11 +98,14 @@ export default function MapEditor({
       <div className="relative rounded-lg overflow-hidden border border-slate-600">
         <svg
           ref={svgRef}
-          viewBox={`${-(canvas?.left ?? 0)} ${-(canvas?.top ?? 0)} ${VB_W + (canvas?.left ?? 0) + (canvas?.right ?? 0)} ${VB_H + (canvas?.top ?? 0) + (canvas?.bottom ?? 0)}`}
+          viewBox={panZoom.viewBox}
           className="w-full"
-          style={{ background: '#0f172a', cursor: mode !== 'readonly' ? 'crosshair' : 'default', aspectRatio: `${VB_W + (canvas?.left ?? 0) + (canvas?.right ?? 0)}/${VB_H + (canvas?.top ?? 0) + (canvas?.bottom ?? 0)}` }}
+          style={{ background: '#0f172a', cursor: mode !== 'readonly' ? 'crosshair' : 'default', aspectRatio: `${vbW}/${vbH}`, display: 'block' }}
           onClick={handleSVGClick}
         >
+          {/* キャンバス描画範囲 */}
+          <rect x={vbX} y={vbY} width={vbW} height={vbH} fill="#ffffff" />
+
           {/* Active lines with curves */}
           {mapState.activeLines.map(({ line, stationIds }) => {
             const geo = geometries.find(g => g.lineId === line.id)
@@ -101,7 +114,7 @@ export default function MapEditor({
             return (
               <path
                 key={line.id}
-                d={catmullRomPath(pts)}
+                d={linePath(pts)}
                 fill="none"
                 stroke={line.color}
                 strokeWidth={isHL ? 5 : 3}
@@ -151,7 +164,7 @@ export default function MapEditor({
                   </text>
                 )}
                 <text x={station.x} y={station.y - 12} textAnchor="middle" fontSize={11}
-                  fill={isPending ? '#FBBF24' : 'white'} fontFamily="sans-serif">
+                  fill={isPending ? '#B45309' : '#0f172a'} fontFamily="sans-serif">
                   {station.name}
                 </text>
               </g>
@@ -162,6 +175,16 @@ export default function MapEditor({
             <circle cx={placingAt.x} cy={placingAt.y} r={7} fill="#FBBF24" stroke="#F59E0B" strokeWidth={2} />
           )}
         </svg>
+
+        {panZoom.isTransformed && (
+          <button
+            type="button"
+            onClick={panZoom.resetView}
+            className="absolute top-2 right-2 text-xs bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-600 px-2.5 py-1 rounded"
+          >
+            表示をリセット
+          </button>
+        )}
 
         {mode !== 'readonly' && (
           <div className="absolute top-2 left-2 bg-slate-800/80 text-slate-300 text-xs px-2 py-1 rounded pointer-events-none">
