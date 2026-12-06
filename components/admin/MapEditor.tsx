@@ -12,6 +12,7 @@ export interface PendingStation {
   id: string
   name: string
   reading?: string
+  labelOffset?: { dx: number; dy: number }
   x: number
   y: number
 }
@@ -210,13 +211,14 @@ export default function MapEditor({
                 <circle cx={station.x} cy={station.y} r={Math.max(12 / panZoom.pxPerUnit, st.transferR, 10 * s)} fill="transparent" />
                 {special
                   ? <circle cx={station.x} cy={station.y} r={7 * s} fill={fill} stroke="#334155" strokeWidth={1.5 * s} />
-                  : <StationDot x={station.x} y={station.y} transfer={transfer} color={roles.color(station.id) ?? '#334155'} style={st} />}
+                  : <StationDot x={station.x} y={station.y} transfer={transfer} color={roles.color(station.id) ?? '#334155'} colors={roles.colors(station.id)} style={st} />}
                 {isSelected && (
                   <text x={station.x} y={station.y + 3.2 * s} textAnchor="middle" fontSize={9 * s} fill="white" fontWeight="bold" style={{ pointerEvents: 'none' }}>
                     {selIdx + 1}
                   </text>
                 )}
                 <StationLabel x={station.x} y={station.y} name={station.name} reading={station.reading}
+                  shift={station.labelOffset}
                   transfer={transfer} style={st} offset={labelOffset} color={isPending ? '#B45309' : undefined} />
               </g>
             )

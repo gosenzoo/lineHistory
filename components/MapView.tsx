@@ -132,6 +132,16 @@ interface LineAnim {
   runs: Map<number, RunMetric>
 }
 
+// 駅名変更: カメラがその駅へ移動し、新しい駅名を1文字ずつ出す
+interface LabelAnim {
+  pos: Pos
+  started: boolean
+  createdAt: number
+  arrivedAt?: number
+  startTime: number
+  durationMs: number
+}
+
 // ghost path rendered while a line is closing
 interface ClosingLine {
   animId: string
@@ -187,6 +197,8 @@ export default function MapView({
   // 直前の状態(路線ごとの色と駅の並び)。廃線時はここから消える線を作る
   const prevLinesRef  = useRef<Map<string, { color: string; stationIds: string[] }>>(new Map())
   const prevStationIdsRef = useRef<Set<string>>(new Set())
+  const prevNamesRef      = useRef<Map<string, string>>(new Map())     // 直前の駅名(駅名変更の検出用)
+  const labelAnimRef      = useRef<Map<string, LabelAnim>>(new Map())  // stationId → 駅名変更アニメーション
   const rafRef        = useRef<number | null>(null)
   const lastFrameRef  = useRef(0)
   const onDoneRef     = useRef(onAnimationsDone)
@@ -214,24 +226,54 @@ export default function MapView({
   function setStationT(sid: string, t: number, pos: Pos | undefined) {
     const el = stationRefs.current.get(sid)
     if (!el) return
-    const dot   = el.querySelector<SVGGElement>('[data-dot]')
-    const label = el.querySelector<SVGGElement>('[data-label]')
+    const dot = el.querySelector<SVGGElement>('[data-dot]')
     if (t >= 1 || !pos) {
       dot?.removeAttribute('transform')
-      if (label) label.style.opacity = ''
+      setLabelT(sid, 1)
       return
     }
     const tt = Math.max(0, t)
     dot?.setAttribute('transform', scaleTransform(pos.x, pos.y, Math.max(0, easeOutBack(tt))))   // 丸は「ポン」と出る
-    if (label) label.style.opacity = String(tt)                                                   // 駅名はフェードイン
+    setLabelT(sid, tt)                                                                            // 駅名は1文字ずつ
   }
 
-  // 乗換駅の印(黒縁の丸)だけを出し入れする。下には通常駅の丸があるので、t = 0 なら通常駅に見える
-  function setTransferT(sid: string, t: number, pos: Pos | undefined) {
+  // 駅名を1文字目から順にフェードインさせる(t: 0 = 見えない → 1 = 全部表示)
+  function setLabelT(sid: string, t: number) {
+    const label = stationRefs.current.get(sid)?.querySelector<SVGGElement>('[data-label]')
+    if (!label) return
+    const chars   = label.querySelectorAll<SVGElement>('[data-ch]')
+    const reading = label.querySelector<SVGElement>('[data-reading]')
+    const setOpacity = (el: SVGElement, v: number | null) => {
+      el.style.fillOpacity   = v === null ? '' : String(v)
+      el.style.strokeOpacity = v === null ? '' : String(v)
+    }
+    if (t >= 1) {
+      chars.forEach(c => setOpacity(c, null))
+      if (reading) setOpacity(reading, null)
+      return
+    }
+    const clamp = (v: number) => Math.min(1, Math.max(0, v))
+    const n = chars.length
+    const overlap = 2   // 1文字が出きるまでに、次の何文字ぶん先まで出始めるか
+    chars.forEach((c, i) => setOpacity(c, clamp((t * (n - 1 + overlap) - i) / overlap)))
+    if (reading) setOpacity(reading, clamp(t * 1.5 - 0.5))   // 読みは後半で出る
+  }
+
+  // 乗換駅の印だけを出し入れする: 外枠を真上から時計回りに描き、同時に中の色をフェードインさせる。
+  // 下には通常駅の丸があるので、t = 0 なら通常駅に見える
+  function setTransferT(sid: string, t: number) {
     const mark = stationRefs.current.get(sid)?.querySelector<SVGGElement>('[data-transfer]')
     if (!mark) return
-    if (t >= 1 || !pos) mark.removeAttribute('transform')
-    else mark.setAttribute('transform', scaleTransform(pos.x, pos.y, Math.max(0, easeOutBack(Math.max(0, t)))))
+    const fill = mark.querySelector<SVGElement>('[data-transfer-fill]')
+    const ring = mark.querySelector<SVGElement>('[data-transfer-ring]')
+    if (t >= 1) {
+      if (fill) fill.style.opacity = ''
+      if (ring) ring.style.strokeDasharray = ''
+      return
+    }
+    const tt = Math.max(0, t)
+    if (fill) fill.style.opacity = String(tt)
+    if (ring) ring.style.strokeDasharray = `${tt.toFixed(4)} 1`   // 一周 = 1 (pathLength)
   }
 
   // ── camera ───────────────────────────────────────────────────────────────────
@@ -349,6 +391,19 @@ export default function MapView({
       let anyWaiting = false
       const targets: Pos[] = []   // カメラが向かう先(描画の先端、または次の開始地点)
 
+      // カメラが point に着き、一拍置いたら開始する。開始したら true
+      const tryStart = (a: { started: boolean; createdAt: number; arrivedAt?: number; startTime: number }, point: Pos) => {
+        const dist = Math.hypot(cam.x - point.x, cam.y - point.y)
+        const arrived = dist < 0.04 * (vbW / cam.z) && Math.abs(cam.z - P.cameraZoom) < 0.08 * P.cameraZoom
+        if (a.arrivedAt === undefined && (arrived || now - a.createdAt > P.cameraTravelMaxMs)) a.arrivedAt = now
+        if (a.arrivedAt !== undefined && now - a.arrivedAt >= P.eventStartDelayMs) {
+          a.started = true
+          a.startTime = now
+          return true
+        }
+        return false
+      }
+
       for (const [elemId, anim] of lineAnimRef.current) {
         const pathEl = anim.kind === 'close'
           ? closingPathRefs.current.get(elemId)
@@ -358,22 +413,11 @@ export default function MapView({
           : runRefs.current.get(elemId)
 
         // ── 開始待ち: カメラが開始地点に着くまで描き始めない ───────────────────
-        if (!anim.started) {
-          const dist = Math.hypot(cam.x - anim.startPoint.x, cam.y - anim.startPoint.y)
-          const arrived = dist < 0.04 * (vbW / cam.z) && Math.abs(cam.z - P.cameraZoom) < 0.08 * P.cameraZoom
-          if (anim.arrivedAt === undefined && (arrived || now - anim.createdAt > P.cameraTravelMaxMs)) {
-            anim.arrivedAt = now
-          }
-          // 着いてから一拍置いてアニメーションを始める
-          if (anim.arrivedAt !== undefined && now - anim.arrivedAt >= P.eventStartDelayMs) {
-            anim.started = true
-            anim.startTime = now
-          } else {
-            targets.push(anim.startPoint)
-            anyActive = true
-            anyWaiting = true
-            continue
-          }
+        if (!anim.started && !tryStart(anim, anim.startPoint)) {
+          targets.push(anim.startPoint)
+          anyActive = true
+          anyWaiting = true
+          continue
         }
 
         const elapsed  = now - anim.startTime
@@ -424,7 +468,7 @@ export default function MapView({
         for (const sid of anim.upgradeStationIds) {
           const at = anim.stationArriveAt.get(sid)
           if (at === undefined) continue
-          setTransferT(sid, 1 - (at - lineElapsedRaw) / Math.max(1, P.stationArriveMs), anim.stationPositions.get(sid))
+          setTransferT(sid, 1 - (at - lineElapsedRaw) / Math.max(1, P.stationArriveMs))
         }
 
         // ── Completion ────────────────────────────────────────────────────────
@@ -441,11 +485,25 @@ export default function MapView({
           } else {
             for (const sid of anim.affectedStationIds) setStationT(sid, 1, undefined)
           }
-          for (const sid of anim.upgradeStationIds) setTransferT(sid, 1, undefined)
+          for (const sid of anim.upgradeStationIds) setTransferT(sid, 1)
           lineAnimRef.current.delete(elemId)
         } else {
           anyActive = true
         }
+      }
+
+      // ── 駅名変更: カメラが駅に着いたら、新しい駅名を1文字ずつ出す ──────────
+      for (const [sid, la] of labelAnimRef.current) {
+        targets.push(la.pos)
+        if (!la.started && !tryStart(la, la.pos)) {
+          anyActive = true
+          anyWaiting = true
+          continue
+        }
+        const t = (now - la.startTime) / la.durationMs
+        setLabelT(sid, t)
+        if (t >= 1) labelAnimRef.current.delete(sid)
+        else anyActive = true
       }
 
       // ── Camera: 拡大したまま、描画の先端(または次の開始地点)を追う ──────────
@@ -511,9 +569,11 @@ export default function MapView({
   useLayoutEffect(() => {
     const currentLines = new Map(mapState.activeLines.map(al => [al.line.id, { color: al.line.color, stationIds: [...al.stationIds] }]))
     const currentStationIds = mapState.activeStationIds
+    const currentNames = new Map(stations.filter(s => currentStationIds.has(s.id)).map(s => [s.id, s.name]))
     const remember = () => {
       prevLinesRef.current      = currentLines
       prevStationIdsRef.current = new Set(currentStationIds)
+      prevNamesRef.current      = currentNames
     }
 
     if (!animated) {
@@ -529,8 +589,10 @@ export default function MapView({
         }
         clearRuns(anim.kind === 'close' ? closingRunRefs.current.get(elemId) : runRefs.current.get(elemId))
         for (const sid of anim.affectedStationIds) setStationT(sid, 1, undefined)
-        for (const sid of anim.upgradeStationIds) setTransferT(sid, 1, undefined)
+        for (const sid of anim.upgradeStationIds) setTransferT(sid, 1)
       }
+      for (const sid of labelAnimRef.current.keys()) setLabelT(sid, 1)
+      labelAnimRef.current = new Map()
       lineAnimRef.current = new Map()
       setClosingLines([])
       remember()
@@ -616,7 +678,7 @@ export default function MapView({
       applyLine(pathEl, anim, 0)
       applyRuns(anim, runRefs.current.get(lineId), visibleState(anim, 0).visible)
       hideStations(lineNewStations, stationPositions)
-      for (const sid of upgradeStationIds) setTransferT(sid, 0, stationPositions.get(sid))
+      for (const sid of upgradeStationIds) setTransferT(sid, 0)
       lineAnimRef.current.set(lineId, anim)
     }
 
@@ -682,7 +744,7 @@ export default function MapView({
       applyLine(pathEl, anim, 0)
       applyRuns(anim, runRefs.current.get(lineId), visibleState(anim, 0).visible)
       hideStations(lineNewSts, stationPositions)
-      for (const sid of upgradeStationIds) setTransferT(sid, 0, stationPositions.get(sid))
+      for (const sid of upgradeStationIds) setTransferT(sid, 0)
       lineAnimRef.current.set(lineId, anim)
     }
 
@@ -741,13 +803,25 @@ export default function MapView({
     }
     if (newClosingLines.length > 0) setClosingLines(prev => [...prev, ...newClosingLines])
 
+    // ── 駅名変更: 前からある駅の名前が変わった ──────────────────────────────
+    for (const [sid, name] of currentNames) {
+      const before = prevNamesRef.current.get(sid)
+      const s = stationMap.get(sid)
+      if (before === undefined || before === name || !s) continue
+      labelAnimRef.current.set(sid, {
+        pos: { x: s.x, y: s.y }, started: false, createdAt: now, startTime: 0,
+        durationMs: Math.max(500, 130 * [...name].length),
+      })
+      setLabelT(sid, 0)
+    }
+
     remember()
     syncMinimap()
 
-    if (lineAnimRef.current.size > 0) runRaf()
+    if (lineAnimRef.current.size > 0 || labelAnimRef.current.size > 0) runRaf()
     else if (newClosingLines.length === 0) {
       // 動かすものが何もない → すぐ完了を知らせる
-      queueMicrotask(() => { if (lineAnimRef.current.size === 0) onDoneRef.current?.() })
+      queueMicrotask(() => { if (lineAnimRef.current.size === 0 && labelAnimRef.current.size === 0) onDoneRef.current?.() })
     }
   }, [mapState, animated])
 
@@ -879,12 +953,12 @@ export default function MapView({
                 <StationDot x={station.x} y={station.y} transfer={false} color={stationColor(station.id)} style={st} />
                 {transfer && (
                   <g data-transfer>
-                    <StationDot x={station.x} y={station.y} transfer color={stationColor(station.id)} style={st} />
+                    <StationDot x={station.x} y={station.y} transfer color={stationColor(station.id)} colors={roles.colors(station.id)} style={st} />
                   </g>
                 )}
               </g>
               <g data-label>
-                <StationLabel x={station.x} y={station.y} name={station.name} reading={station.reading} transfer={transfer} style={st} />
+                <StationLabel x={station.x} y={station.y} name={station.name} reading={station.reading} transfer={transfer} style={st} shift={station.labelOffset} />
               </g>
             </g>
           )

@@ -1,0 +1,195 @@
+'use client'
+
+import { useRef, useState } from 'react'
+import type { RailwayData } from '@/lib/types'
+import { computeFullMapState, stationsAt } from '@/lib/engine'
+import { buildLinePoints, lineRuns } from '@/lib/geometry'
+import { usePanZoom } from '@/lib/usePanZoom'
+import { getMapStyle, stationRoles } from '@/lib/mapStyle'
+import { StationDot, StationLabel, LineStroke, labelBox } from '@/components/StationMarks'
+import BackgroundImages from '@/components/BackgroundImages'
+
+const VB_W = 800
+const VB_H = 550
+
+const CANVAS_BG     = '#ffffff'
+const OUTSIDE_BG    = '#0f172a'   // キャンバス描画範囲の外側
+const SELECT_COLOR  = '#3B82F6'
+const DRAG_START_PX = 5           // これ以上動いたらドラッグとみなす(画面px)
+
+interface Drag {
+  id: string
+  startP: { x: number; y: number }
+  startOffset: { dx: number; dy: number }
+}
+
+interface Props {
+  data: RailwayData
+  selectedId: string | null
+  onSelect: (id: string | null) => void
+  onUpdate: (data: RailwayData) => void
+}
+
+// 駅タブの地図: 駅名をクリック・タップで選び、ドラッグして位置を動かす
+export default function StationLabelEditor({ data, selectedId, onSelect, onUpdate }: Props) {
+  const svgRef = useRef<SVGSVGElement>(null)
+  const [drag, setDrag] = useState<Drag | null>(null)
+  const dragStartRef = useRef({ x: 0, y: 0 })   // ドラッグ開始時のポインタ位置(画面px)
+  const dragMovedRef = useRef(false)
+  const dragEndAtRef = useRef(-1000)            // 最後にドラッグを終えた時刻(event.timeStamp)
+
+  // 廃止済みも含む全路線・全駅を、最新の駅名で描く
+  const mapState = computeFullMapState(data.lines, data.events)
+  const stations = stationsAt(data.stations, data.events)
+  const stationMap = new Map(stations.map(s => [s.id, s]))
+  const st = getMapStyle(data.styleScale)
+  const roles = stationRoles(mapState.activeLines)
+  const activeStations = stations.filter(s => mapState.activeStationIds.has(s.id))
+
+  const vbX = -(data.canvas?.left ?? 0)
+  const vbY = -(data.canvas?.top ?? 0)
+  const vbW = VB_W + (data.canvas?.left ?? 0) + (data.canvas?.right ?? 0)
+  const vbH = VB_H + (data.canvas?.top ?? 0) + (data.canvas?.bottom ?? 0)
+
+  const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, {
+    wheelPan: 'always',
+    storeKey: 'admin',
+    onGestureStart: () => setDrag(null),
+  })
+  const px = 1 / panZoom.pxPerUnit   // 画面 1px ぶんの SVG 単位
+
+  function toSVGCoords(e: { clientX: number; clientY: number }) {
+    const svg = svgRef.current
+    if (!svg) return { x: 0, y: 0 }
+    const pt = svg.createSVGPoint()
+    pt.x = e.clientX
+    pt.y = e.clientY
+    const p = pt.matrixTransform(svg.getScreenCTM()!.inverse())
+    return { x: p.x, y: p.y }
+  }
+
+  function setOffset(id: string, offset: { dx: number; dy: number } | undefined) {
+    onUpdate({ ...data, stations: data.stations.map(s => (s.id === id ? { ...s, labelOffset: offset } : s)) })
+  }
+
+  function handleLabelPointerDown(e: React.PointerEvent, id: string) {
+    e.preventDefault()
+    e.stopPropagation()
+    if (panZoom.wasGesturing()) return
+    onSelect(id)
+    dragMovedRef.current = false
+    dragStartRef.current = { x: e.clientX, y: e.clientY }
+    const cur = data.stations.find(s => s.id === id)?.labelOffset ?? { dx: 0, dy: 0 }
+    setDrag({ id, startP: toSVGCoords(e), startOffset: cur })
+  }
+
+  function handlePointerMove(e: React.PointerEvent<SVGSVGElement>) {
+    if (!drag) return
+    if (!dragMovedRef.current) {
+      const moved = Math.hypot(e.clientX - dragStartRef.current.x, e.clientY - dragStartRef.current.y)
+      if (moved < DRAG_START_PX) return
+      dragMovedRef.current = true
+    }
+    const p = toSVGCoords(e)
+    // ずらし量は「路線スケール 1 のときの値」で持つ
+    const round = (n: number) => Math.round(n * 10) / 10
+    setOffset(drag.id, {
+      dx: round(drag.startOffset.dx + (p.x - drag.startP.x) / st.scale),
+      dy: round(drag.startOffset.dy + (p.y - drag.startP.y) / st.scale),
+    })
+  }
+
+  function handlePointerUp(e: React.PointerEvent) {
+    if (!drag) return
+    if (dragMovedRef.current) dragEndAtRef.current = e.timeStamp
+    setDrag(null)
+  }
+
+  const selected = activeStations.find(s => s.id === selectedId) ?? null
+
+  return (
+    <div className="h-full relative">
+      <svg
+        ref={svgRef}
+        viewBox={panZoom.viewBox}
+        className="w-full h-full"
+        style={{ background: OUTSIDE_BG, userSelect: 'none', display: 'block', touchAction: 'none' }}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onPointerLeave={handlePointerUp}
+        onClick={e => {
+          // 何もない所をクリック → 選択解除(ドラッグ直後・2本指操作直後は無視)
+          if (!panZoom.wasGesturing() && e.timeStamp - dragEndAtRef.current > 300) onSelect(null)
+        }}
+      >
+        {/* キャンバス描画範囲 */}
+        <rect x={vbX} y={vbY} width={vbW} height={vbH} fill={CANVAS_BG} />
+        <BackgroundImages images={data.backgrounds} />
+
+        <g style={{ pointerEvents: 'none' }}>
+          {mapState.activeLines.map(({ line, stationIds }) => {
+            const geo = data.geometries.find(g => g.lineId === line.id)
+            return (
+              <LineStroke key={line.id} runs={lineRuns(buildLinePoints(stationIds, stationMap, geo), st.scale)}
+                color={line.color} style={st} />
+            )
+          })}
+          {activeStations.map(s => (
+            <StationDot key={s.id} x={s.x} y={s.y} transfer={roles.isTransfer(s.id)}
+              color={roles.color(s.id) ?? '#334155'} colors={roles.colors(s.id)} style={st} />
+          ))}
+        </g>
+
+        {/* 駅名(ドラッグで移動) */}
+        {activeStations.map(s => {
+          const transfer = roles.isTransfer(s.id)
+          const box = labelBox({ x: s.x, y: s.y, name: s.name, reading: s.reading, transfer, style: st, shift: s.labelOffset })
+          const isSel = s.id === selectedId
+          return (
+            <g key={s.id}>
+              {/* 動かした駅名は、どの駅のものか分かるよう駅と細線で結ぶ */}
+              {isSel && s.labelOffset && (
+                <line x1={s.x} y1={s.y} x2={box.x + box.w / 2} y2={box.y + box.h / 2}
+                  stroke={SELECT_COLOR} strokeWidth={1 * px} strokeDasharray={`${4 * px} ${3 * px}`}
+                  style={{ pointerEvents: 'none' }} />
+              )}
+              <StationLabel x={s.x} y={s.y} name={s.name} reading={s.reading} transfer={transfer} style={st} shift={s.labelOffset} />
+              <rect
+                x={box.x} y={box.y} width={box.w} height={box.h} rx={3 * px}
+                fill="transparent"
+                stroke={isSel ? SELECT_COLOR : 'transparent'} strokeWidth={1.5 * px}
+                style={{ cursor: drag?.id === s.id ? 'grabbing' : 'grab' }}
+                onClick={e => e.stopPropagation()}
+                onPointerDown={e => handleLabelPointerDown(e, s.id)}
+              />
+            </g>
+          )
+        })}
+      </svg>
+
+      <div className="absolute top-2 left-2 bg-slate-800/80 text-slate-300 text-xs px-2 py-1 rounded pointer-events-none">
+        駅名をクリック・タップで選択 ／ ドラッグで移動 ／ 2本指: 地図の移動・拡大縮小
+      </div>
+
+      <div className="absolute top-2 right-2 flex gap-2">
+        {selected?.labelOffset && (
+          <button
+            onClick={() => setOffset(selected.id, undefined)}
+            className="text-xs bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-600 px-2.5 py-1 rounded"
+          >
+            「{selected.name}」の位置を元に戻す
+          </button>
+        )}
+        {panZoom.isTransformed && (
+          <button
+            onClick={panZoom.resetView}
+            className="text-xs bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-600 px-2.5 py-1 rounded"
+          >
+            表示をリセット
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}

@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect } from 'react'
 import type { RailwayData, LineSegmentGeometry, LineGeometry, LineStyleKind } from '@/lib/types'
-import { computeFullMapState } from '@/lib/engine'
+import { computeFullMapState, stationsAt } from '@/lib/engine'
 import { buildLinePoints, lineRuns } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle, stationRoles } from '@/lib/mapStyle'
@@ -45,12 +45,13 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
 
   // 廃止済みも含む全路線を描く
   const mapState = computeFullMapState(data.lines, data.events)
-  const stationMap = new Map(data.stations.map(s => [s.id, s]))
+  const stations = stationsAt(data.stations, data.events)   // 最新の駅名で表示
+  const stationMap = new Map(stations.map(s => [s.id, s]))
 
   // 駅・路線の見た目は描画画面と同じ
   const st = getMapStyle(data.styleScale)
   const roles = stationRoles(mapState.activeLines)
-  const activeStations = data.stations.filter(s => mapState.activeStationIds.has(s.id))
+  const activeStations = stations.filter(s => mapState.activeStationIds.has(s.id))
 
   const selectedActiveLine = mapState.activeLines.find(al => al.line.id === lineId)
   const selectedLine = data.lines.find(l => l.id === lineId)
@@ -328,8 +329,8 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
             const transfer = roles.isTransfer(s.id)
             return (
               <g key={s.id} style={{ pointerEvents: 'none' }}>
-                <StationDot x={s.x} y={s.y} transfer={transfer} color={roles.color(s.id) ?? '#334155'} style={st} />
-                <StationLabel x={s.x} y={s.y} name={s.name} reading={s.reading} transfer={transfer} style={st} />
+                <StationDot x={s.x} y={s.y} transfer={transfer} color={roles.color(s.id) ?? '#334155'} colors={roles.colors(s.id)} style={st} />
+                <StationLabel x={s.x} y={s.y} name={s.name} reading={s.reading} transfer={transfer} style={st} shift={s.labelOffset} />
               </g>
             )
           })}

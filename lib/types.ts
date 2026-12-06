@@ -2,6 +2,8 @@ export interface Station {
   id: string
   name: string
   reading?: string   // 駅名の下に小さく出す読み(ローマ字・かな等、任意)
+  // 駅名ラベルを既定の位置(駅の真上)からずらす量。路線スケール 1 のときの値
+  labelOffset?: { dx: number; dy: number }
   x: number
   y: number
 }
@@ -72,6 +74,14 @@ export interface SectionReplaceEvent extends BaseEvent {
   newLines: { lineId: string; stationIds: string[] }[]
 }
 
+// 駅名を変更する(この日以降、駅は新しい名前で表示される)
+export interface StationRenameEvent extends BaseEvent {
+  type: 'station_rename'
+  stationId: string
+  newName: string
+  newReading?: string
+}
+
 // 路線の一部区間(fromStationId〜toStationId)だけを廃止する
 export interface SectionCloseEvent extends BaseEvent {
   type: 'section_close'
@@ -89,6 +99,7 @@ export type RailwayEvent =
   | LineCloseEvent
   | StationCloseEvent
   | SectionCloseEvent
+  | StationRenameEvent
   | SectionReplaceEvent
 
 // 線種: normal = 通常の塗りつぶし線 / cased = 両端に枠がある線(中が白抜き)

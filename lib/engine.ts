@@ -116,6 +116,32 @@ export function computeMapState(
   return { activeLines, activeStationIds }
 }
 
+// その時点での駅名を反映した駅の一覧を返す(駅名変更イベントを適用する)。
+// upToDate を省略すると、すべての駅名変更を適用した最新の名前になる。
+// upToOrderIndex の意味は computeMapState と同じ
+export function stationsAt(
+  stations: Station[],
+  events: RailwayEvent[],
+  upToDate?: string,
+  upToOrderIndex?: number
+): Station[] {
+  const renames = sortEvents(events.filter(e => {
+    if (e.type !== 'station_rename') return false
+    if (upToDate === undefined || e.date < upToDate) return true
+    if (e.date === upToDate) return upToOrderIndex === undefined || e.orderIndex <= upToOrderIndex
+    return false
+  }))
+  if (renames.length === 0) return stations
+  const latest = new Map<string, { name: string; reading?: string }>()
+  for (const e of renames) {
+    if (e.type === 'station_rename') latest.set(e.stationId, { name: e.newName, reading: e.newReading })
+  }
+  return stations.map(s => {
+    const r = latest.get(s.id)
+    return r ? { ...s, name: r.name, reading: r.reading } : s
+  })
+}
+
 export function getEventsForYear(events: RailwayEvent[], year: number): RailwayEvent[] {
   return sortEvents(events.filter(e => e.date.slice(0, 4) === String(year)))
 }

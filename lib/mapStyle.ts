@@ -53,6 +53,8 @@ export function stationRoles(activeLines: { line: { color: string }; stationIds:
   return {
     isTransfer: (sid: string) => (colors.get(sid)?.length ?? 0) >= 2,
     color: (sid: string): string | undefined => colors.get(sid)?.[0],
+    // 駅を通る路線の色(乗換駅の中の塗り分けに使う)
+    colors: (sid: string): string[] => colors.get(sid) ?? [],
   }
 }
 

@@ -4,7 +4,7 @@ import { useState, useCallback, useEffect, useMemo } from 'react'
 import Link from 'next/link'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import { loadData } from '@/lib/store'
-import { computeMapState } from '@/lib/engine'
+import { computeMapState, stationsAt } from '@/lib/engine'
 import type { RailwayData, RailwayEvent, Line } from '@/lib/types'
 import MapView, { type SectionCloseHint } from './MapView'
 import Timeline from './Timeline'
@@ -42,7 +42,8 @@ function buildPlaySteps(events: RailwayEvent[], minYear: number, maxYear: number
       seen.add(key)
       const hasLineAnim = yearEvts.some(
         ev => ev.date === e.date && ev.orderIndex === e.orderIndex
-          && (ev.type === 'line_open' || ev.type === 'line_extend' || ev.type === 'line_close' || ev.type === 'section_close')
+          && (ev.type === 'line_open' || ev.type === 'line_extend' || ev.type === 'line_close' || ev.type === 'section_close'
+            || ev.type === 'station_rename')   // 駅名変更も、駅名のアニメーションが終わるまで待つ
       )
       steps.push({ date: e.date, orderIndex: e.orderIndex, hasLineAnim })
     }
@@ -238,7 +239,7 @@ export default function RailwayApp() {
       <div className="flex flex-1 overflow-hidden">
         <main className="flex-1 overflow-hidden relative" style={{ fontFamily: MAP_FONT }}>
           <MapView
-            stations={data.stations}
+            stations={currentStep ? stationsAt(data.stations, data.events, currentStep.date, currentStep.orderIndex) : data.stations}
             mapState={mapState}
             geometries={data.geometries}
             backgrounds={data.backgrounds}

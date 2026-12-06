@@ -14,6 +14,8 @@ export function eventLineIds(e: RailwayEvent): string[] {
       return [e.oldLineId, ...e.newLines.map(n => n.lineId)]
     case 'station_close':
       return e.lineIds ?? []
+    case 'station_rename':
+      return []
   }
 }
 
@@ -31,13 +33,18 @@ export function eventStationIds(e: RailwayEvent): string[] {
     case 'section_replace':
       return e.newLines.flatMap(n => n.stationIds)
     case 'line_close':
+    case 'station_rename':   // 駅名変更だけでは駅を残さない(路線から外れた駅は消してよい)
       return []
   }
 }
 
 // どのイベントからも使われていない路線・駅・パス設定を取り除く
 // (イベントを消したあとに、見えない駅や空の路線が残らないようにする)
-export function pruneOrphans(data: RailwayData): RailwayData {
+export function pruneOrphans(input: RailwayData): RailwayData {
+  // 無くなった駅に対する駅名変更は、先に取り除く
+  const stationsInUse = new Set(input.events.flatMap(eventStationIds))
+  const keptEvents = input.events.filter(e => e.type !== 'station_rename' || stationsInUse.has(e.stationId))
+  const data = keptEvents.length === input.events.length ? input : { ...input, events: keptEvents }
   const usedLines = new Set(data.events.flatMap(eventLineIds))
   const usedStations = new Set(data.events.flatMap(eventStationIds))
   const lines = data.lines.filter(l => usedLines.has(l.id))
@@ -57,6 +64,8 @@ function targetsLine(e: RailwayEvent, lineIds: Set<string>): boolean {
       return lineIds.has(e.oldLineId)
     case 'station_close':
       return !!e.lineIds && e.lineIds.length > 0 && e.lineIds.every(id => lineIds.has(id))
+    case 'station_rename':
+      return false
   }
 }
 

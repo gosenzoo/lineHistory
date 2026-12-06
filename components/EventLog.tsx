@@ -10,6 +10,7 @@ const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   line_close:      '廃線',
   station_close:   '廃駅',
   section_close:   '区間廃止',
+  station_rename:  '駅名変更',
   section_replace: '区間改編',
 }
 
@@ -20,6 +21,7 @@ const TYPE_COLORS: Record<RailwayEvent['type'], string> = {
   line_close:      'bg-red-800 text-red-100',
   station_close:   'bg-orange-800 text-orange-100',
   section_close:   'bg-red-800 text-red-100',
+  station_rename:  'bg-sky-800 text-sky-100',
   section_replace: 'bg-purple-700 text-purple-100',
 }
 

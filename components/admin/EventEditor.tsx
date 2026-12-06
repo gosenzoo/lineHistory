@@ -3,7 +3,7 @@
 import { useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { RailwayData, RailwayEvent } from '@/lib/types'
-import { computeMapState } from '@/lib/engine'
+import { computeMapState, stationsAt } from '@/lib/engine'
 import MapEditor from './MapEditor'
 
 const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
@@ -13,6 +13,7 @@ const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   line_close:      '廃線',
   station_close:   '廃駅',
   section_close:   '区間廃止',
+  station_rename:  '駅名変更',
   section_replace: '区間改編',
 }
 
@@ -23,6 +24,7 @@ const TYPE_BADGE: Record<RailwayEvent['type'], string> = {
   line_close:      'bg-red-900 text-red-200',
   station_close:   'bg-orange-900 text-orange-200',
   section_close:   'bg-red-900 text-red-200',
+  station_rename:  'bg-sky-900 text-sky-200',
   section_replace: 'bg-purple-800 text-purple-200',
 }
 
@@ -76,6 +78,12 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
   // section_close: 消去アニメーションを始める側
   const [eraseFrom, setEraseFrom] = useState<'start' | 'end'>(event.type === 'section_close' ? event.eraseFrom ?? 'end' : 'end')
   const stName = (id: string) => data.stations.find(s => s.id === id)?.name ?? ''
+
+  // station_rename: 変更後の駅名・読み
+  const [newName, setNewName]       = useState(event.type === 'station_rename' ? event.newName : '')
+  const [newReading, setNewReading] = useState(event.type === 'station_rename' ? event.newReading ?? '' : '')
+  // このイベントの直前の駅名(それまでの駅名変更を反映)
+  const stationsBefore = stationsAt(data.stations, data.events, event.date, event.orderIndex - 1)
 
   // line_open: animation direction (stored in LineGeometry)
   const lineGeo   = event.type === 'line_open' ? data.geometries.find(g => g.lineId === event.lineId) : null
@@ -154,6 +162,10 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
       case 'section_close':
         updatedEvent = { ...event, date, orderIndex, label, eraseFrom }
         break
+      case 'station_rename':
+        if (!newName.trim()) { alert('変更後の駅名を入力してください'); return }
+        updatedEvent = { ...event, date, orderIndex, label, newName: newName.trim(), newReading: newReading.trim() || undefined }
+        break
       default:
         updatedEvent = { ...event, date, orderIndex, label }
     }
@@ -182,8 +194,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
   const lineName    = event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_close' || event.type === 'section_close'
     ? data.lines.find(l => l.id === event.lineId)?.name
     : null
-  const stationName = event.type === 'station_open' || event.type === 'station_close'
-    ? data.stations.find(s => s.id === (event.type === 'station_open' ? event.stationId : event.stationId))?.name
+  const stationName = event.type === 'station_open' || event.type === 'station_close' || event.type === 'station_rename'
+    ? stationsBefore.find(s => s.id === event.stationId)?.name
     : null
 
   // 右側のキャンバス: このイベントの時点の路線図(廃止系は廃止直前の状態)を描き、対象を強調する
@@ -196,7 +208,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
       ? event.lineId
       : event.type === 'section_replace' ? event.oldLineId : undefined
   const highlightStationIds =
-    event.type === 'station_open' || event.type === 'station_close' ? [event.stationId]
+    event.type === 'station_open' || event.type === 'station_close' || event.type === 'station_rename' ? [event.stationId]
       : event.type === 'section_close' ? [event.fromStationId, event.toStationId]
       : []
 
@@ -204,7 +216,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
     <div className="flex flex-col gap-5 text-slate-200">
       {mapHost && createPortal(
         <MapEditor
-          stations={data.stations} pendingStations={[]}
+          stations={event.type === 'station_rename' ? stationsBefore : stationsAt(data.stations, data.events, event.date, event.orderIndex)} pendingStations={[]}
           mapState={mapState} geometries={data.geometries}
           mode="readonly" selectedIds={[]}
           highlightLineId={highlightLineId}
@@ -314,6 +326,26 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost }: 
               { value: 'end',   label: stName(event.toStationId) || '終点側' },
             ]} />
         </div>
+      )}
+
+      {/* station_rename: 変更後の駅名と読み */}
+      {event.type === 'station_rename' && (
+        <>
+          <div>
+            <Label>変更後の駅名</Label>
+            <input
+              type="text" value={newName} onChange={e => setNewName(e.target.value)}
+              className="w-full bg-slate-700 text-white text-sm rounded px-3 py-1.5 border border-slate-600 focus:border-blue-400 outline-none"
+            />
+          </div>
+          <div>
+            <Label>変更後の読み（任意）</Label>
+            <input
+              type="text" value={newReading} onChange={e => setNewReading(e.target.value)}
+              className="w-full bg-slate-700 text-white text-sm rounded px-3 py-1.5 border border-slate-600 focus:border-blue-400 outline-none"
+            />
+          </div>
+        </>
       )}
 
       {/* station_open: insertion position */}

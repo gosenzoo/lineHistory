@@ -2,7 +2,7 @@
 
 import { useRef, useState } from 'react'
 import type { RailwayData, BackgroundImage } from '@/lib/types'
-import { computeFullMapState } from '@/lib/engine'
+import { computeFullMapState, stationsAt } from '@/lib/engine'
 import { buildLinePoints, lineRuns } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle, stationRoles } from '@/lib/mapStyle'
@@ -46,10 +46,11 @@ export default function CanvasEditor({ data, selectedId, onSelect, onUpdate }: P
 
   // 参考表示用の路線(廃止済みも含む全路線)
   const mapState = computeFullMapState(data.lines, data.events)
-  const stationMap = new Map(data.stations.map(s => [s.id, s]))
+  const stations = stationsAt(data.stations, data.events)   // 最新の駅名で表示
+  const stationMap = new Map(stations.map(s => [s.id, s]))
   const st = getMapStyle(data.styleScale)
   const roles = stationRoles(mapState.activeLines)
-  const activeStations = data.stations.filter(s => mapState.activeStationIds.has(s.id))
+  const activeStations = stations.filter(s => mapState.activeStationIds.has(s.id))
 
   const vbX = -(data.canvas?.left ?? 0)
   const vbY = -(data.canvas?.top ?? 0)
@@ -191,8 +192,8 @@ export default function CanvasEditor({ data, selectedId, onSelect, onUpdate }: P
             const transfer = roles.isTransfer(s.id)
             return (
               <g key={s.id}>
-                <StationDot x={s.x} y={s.y} transfer={transfer} color={roles.color(s.id) ?? '#334155'} style={st} />
-                <StationLabel x={s.x} y={s.y} name={s.name} reading={s.reading} transfer={transfer} style={st} />
+                <StationDot x={s.x} y={s.y} transfer={transfer} color={roles.color(s.id) ?? '#334155'} colors={roles.colors(s.id)} style={st} />
+                <StationLabel x={s.x} y={s.y} name={s.name} reading={s.reading} transfer={transfer} style={st} shift={s.labelOffset} />
               </g>
             )
           })}

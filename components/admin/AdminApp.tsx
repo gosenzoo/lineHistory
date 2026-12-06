@@ -5,13 +5,14 @@ import Link from 'next/link'
 import type { RailwayData, RailwayEvent, BackgroundImage } from '@/lib/types'
 import { loadData, saveData, resetData } from '@/lib/store'
 import { deleteEvent, eventsRemovedWith } from '@/lib/cleanup'
-import { computeFullMapState } from '@/lib/engine'
+import { computeFullMapState, stationsAt } from '@/lib/engine'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import EventWizard from './EventWizard'
 import EventEditor from './EventEditor'
 import PathEditor from './PathEditor'
 import CanvasEditor from './CanvasEditor'
 import MapEditor from './MapEditor'
+import StationLabelEditor from './StationLabelEditor'
 import ParamsDialog, { useAnimParams } from '@/components/ParamsDialog'
 
 const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
@@ -21,6 +22,7 @@ const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
   line_close:      { label: '廃線',      cls: 'bg-red-900 text-red-200' },
   station_close:   { label: '廃駅',      cls: 'bg-orange-900 text-orange-200' },
   section_close:   { label: '区間廃止',  cls: 'bg-red-900 text-red-200' },
+  station_rename:  { label: '駅名変更',  cls: 'bg-sky-900 text-sky-200' },
   section_replace: { label: '区間改編',  cls: 'bg-purple-800 text-purple-200' },
 }
 
@@ -44,6 +46,7 @@ export default function AdminApp() {
   const [editingLineId, setEditingLineId] = useState('')
   const [editingEvent,  setEditingEvent]  = useState<RailwayEvent | null>(null)
   const [selectedBgId,  setSelectedBgId]  = useState<string | null>(null)
+  const [selectedStationId, setSelectedStationId] = useState<string | null>(null)   // 駅タブで選択中の駅(駅名の移動)
   const [saveFailed,    setSaveFailed]    = useState(false)
   // アニメーションの調整値(ヘッダーの「設定」で編集。再生画面と共通)
   const [animParams, setAnimParams] = useAnimParams()
@@ -546,7 +549,7 @@ export default function AdminApp() {
             </div>
           )}
 
-          {/* 駅タブ: 駅名と読み(駅名の下に小さく出る)の編集 */}
+          {/* 駅タブ: 駅名と読み(駅名の下に小さく出る)の編集。駅名の位置は右の地図でドラッグして動かす */}
           {leftTab === 'stations' && (
             <div className="flex-1 overflow-y-auto divide-y divide-slate-700/50">
               {data.stations.length === 0 ? (
@@ -557,7 +560,11 @@ export default function AdminApp() {
                     handleDataUpdate({ ...data, stations: data.stations.map(x => (x.id === s.id ? { ...x, ...patch } : x)) })
                   const inputCls = 'w-full bg-slate-700 text-white text-sm rounded px-2 py-1 border border-slate-600 focus:border-blue-400 outline-none'
                   return (
-                    <div key={s.id} className="px-4 py-2 flex gap-2">
+                    <div
+                      key={s.id}
+                      onClick={() => setSelectedStationId(s.id)}
+                      className={`px-4 py-2 flex gap-2 ${selectedStationId === s.id ? 'bg-slate-700/60' : ''}`}
+                    >
                       <input
                         type="text" value={s.name} aria-label="駅名" placeholder="駅名"
                         onChange={e => update({ name: e.target.value })}
@@ -585,10 +592,20 @@ export default function AdminApp() {
           {/* イベントの追加・編集中は、フォーム側がここに地図(その日付時点の路線)を描く */}
           <div ref={setMapHost} className={leftTab === 'events' && eventsMode !== 'list' ? 'h-full' : 'hidden'} />
 
-          {/* イベントタブ(一覧)・駅タブ: 廃止済みも含む全路線 */}
-          {((leftTab === 'events' && eventsMode === 'list') || leftTab === 'stations') && (
+          {/* 駅タブ: 駅名をドラッグして位置を動かす */}
+          {leftTab === 'stations' && (
+            <StationLabelEditor
+              data={data}
+              selectedId={selectedStationId}
+              onSelect={setSelectedStationId}
+              onUpdate={handleDataUpdate}
+            />
+          )}
+
+          {/* イベントタブ(一覧): 廃止済みも含む全路線(駅名は最新のもの) */}
+          {leftTab === 'events' && eventsMode === 'list' && (
             <MapEditor
-              stations={data.stations} pendingStations={[]}
+              stations={stationsAt(data.stations, data.events)} pendingStations={[]}
               mapState={computeFullMapState(data.lines, data.events)}
               geometries={data.geometries}
               mode="readonly" selectedIds={[]}
