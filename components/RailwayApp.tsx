@@ -123,8 +123,16 @@ export default function RailwayApp() {
   }, [playSteps])
 
   const handlePlayPause = useCallback(() => {
+    if (!isPlaying && stepIdx >= playSteps.length - 1) {
+      // 右端で再生 → 最初に戻してから再生する。
+      // 先に（アニメーションなしで）最初の状態を描画させ、その後に再生を始める
+      // （同時に切り替えると全路線の廃止アニメーションが走ってしまうため）
+      setStepIdx(0)
+      setTimeout(() => setIsPlaying(true), 0)
+      return
+    }
     setIsPlaying(prev => !prev)
-  }, [])
+  }, [isPlaying, stepIdx, playSteps])
 
   if (year === 0) return null
 

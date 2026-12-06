@@ -8,8 +8,18 @@ import params from '@/paramSettings'
 // ── animation constants ───────────────────────────────────────────────────────
 
 const ANIM_MS           = params.animDurationMs
+const ANIM_RAMP_MS      = params.animRampMs
 const STATION_APPEAR_MS = params.stationAppearMs
 const STATION_ARRIVE_MS = params.stationArriveMs
+
+// appearance constants
+const MAP_BG             = '#ffffff'
+const LINE_WIDTH         = 7.5
+const SINGLE_STATION_R   = LINE_WIDTH / 2   // 単独駅: 直径 = 路線の太さ
+const SINGLE_STATION_GAP = 3                // 単独駅の透明な縁取りの幅
+const TRANSFER_STATION_R = 12               // 乗換駅の半径
+const TRANSFER_STROKE    = 3                // 乗換駅の縁取りの幅
+const LABEL_COLOR        = '#0f172a'
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -17,8 +27,16 @@ function easeOut(t: number): number {
   return 1 - (1 - t) ** 3
 }
 
-function easeInOut(t: number): number {
-  return t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2
+// 台形の速度プロファイル: 開始 rampMs で加速 → 等速 → 終了 rampMs で減速。戻り値は進捗 0→1
+function trapezoidProgress(elapsedMs: number, totalMs: number, rampMs: number): number {
+  if (elapsedMs <= 0) return 0
+  if (elapsedMs >= totalMs) return 1
+  const r = Math.min(rampMs, totalMs / 2)        // 全体が短い場合は加減速を半分ずつに詰める
+  if (r <= 0) return elapsedMs / totalMs
+  const v = 1 / (totalMs - r)                    // 等速区間の速度
+  if (elapsedMs < r) return v * elapsedMs ** 2 / (2 * r)
+  if (elapsedMs > totalMs - r) return 1 - v * (totalMs - elapsedMs) ** 2 / (2 * r)
+  return v * (elapsedMs - r / 2)
 }
 
 function findDistOnPath(path: SVGPathElement, x: number, y: number): number {
@@ -100,6 +118,12 @@ export default function MapView({ stations, mapState, geometries, background, ca
   const pathRefs         = useRef<Map<string, SVGPathElement>>(new Map())
   const closingPathRefs  = useRef<Map<string, SVGPathElement>>(new Map())
   const stationRefs      = useRef<Map<string, SVGGElement>>(new Map())
+  // 単独駅の周囲で路線をくり抜くマスク用の円（駅アイコンと同じアニメーションを適用する）
+  const stationMaskRefs  = useRef<Map<string, SVGCircleElement>>(new Map())
+
+  function stationEls(sid: string): SVGElement[] {
+    return [stationRefs.current.get(sid), stationMaskRefs.current.get(sid)].filter((el): el is SVGGElement | SVGCircleElement => !!el)
+  }
 
   const lineAnimRef            = useRef<Map<string, LineAnim>>(new Map())
   const prevLineIdsRef         = useRef<Set<string>>(new Set())
@@ -120,12 +144,13 @@ export default function MapView({ stations, mapState, geometries, background, ca
     if (rafRef.current !== null) return
 
     function setStationScale(sid: string, scale: number, pos: Map<string, StationPos>) {
-      const el = stationRefs.current.get(sid)
       const p  = pos.get(sid)
-      if (!el || !p) return
+      if (!p) return
       const tr = scaleTransform(p.x, p.y, scale)
-      if (tr) el.setAttribute('transform', tr)
-      else    el.removeAttribute('transform')
+      for (const el of stationEls(sid)) {
+        if (tr) el.setAttribute('transform', tr)
+        else    el.removeAttribute('transform')
+      }
     }
 
     function frame() {
@@ -150,8 +175,7 @@ export default function MapView({ stations, mapState, geometries, background, ca
 
         // ── Line animation ─────────────────────────────────────────────────────
         const lineElapsed = Math.max(0, elapsed - anim.phaseAMs)
-        const lineT       = Math.min(1, lineElapsed / ANIM_MS)
-        const progress    = easeInOut(lineT)  // 0→1
+        const progress    = trapezoidProgress(lineElapsed, ANIM_MS, ANIM_RAMP_MS)  // 0→1
 
         if (pathEl) {
           if (anim.kind === 'close') {
@@ -238,8 +262,7 @@ export default function MapView({ stations, mapState, geometries, background, ca
             // remove ghost; hide disappearing stations
             setClosingLines(prev => prev.filter(cl => cl.animId !== elemId))
             for (const sid of anim.affectedStationIds) {
-              const el = stationRefs.current.get(sid)
-              if (el) { el.removeAttribute('transform'); el.style.visibility = 'hidden' }
+              for (const el of stationEls(sid)) { el.removeAttribute('transform'); el.style.visibility = 'hidden' }
             }
           } else {
             for (const sid of anim.affectedStationIds) {
@@ -313,12 +336,9 @@ export default function MapView({ stations, mapState, geometries, background, ca
           p.style.strokeDashoffset = ''
         }
         for (const sid of anim.affectedStationIds) {
-          const el = stationRefs.current.get(sid)
-          if (!el) continue
-          if (anim.kind === 'close') {
-            el.removeAttribute('transform'); el.style.visibility = 'hidden'
-          } else {
-            el.removeAttribute('transform'); el.style.visibility = 'visible'
+          for (const el of stationEls(sid)) {
+            el.removeAttribute('transform')
+            el.style.visibility = anim.kind === 'close' ? 'hidden' : 'visible'
           }
         }
       }
@@ -373,9 +393,9 @@ export default function MapView({ stations, mapState, geometries, background, ca
       const phaseAMs = lineNewStations.has(startStationId) ? STATION_APPEAR_MS : 0
 
       for (const sid of lineNewStations) {
-        const el = stationRefs.current.get(sid)
         const pos = stationPositions.get(sid)
-        if (el && pos) {
+        if (!pos) continue
+        for (const el of stationEls(sid)) {
           el.style.visibility = 'visible'
           el.setAttribute('transform', scaleTransform(pos.x, pos.y, 0))
         }
@@ -462,9 +482,9 @@ export default function MapView({ stations, mapState, geometries, background, ca
       const phaseAMs = lineNewSts.has(startStationId) ? STATION_APPEAR_MS : 0
 
       for (const sid of lineNewSts) {
-        const el = stationRefs.current.get(sid)
         const pos = stationPositions.get(sid)
-        if (el && pos) {
+        if (!pos) continue
+        for (const el of stationEls(sid)) {
           el.style.visibility = 'visible'
           el.setAttribute('transform', scaleTransform(pos.x, pos.y, 0))
         }
@@ -553,8 +573,7 @@ export default function MapView({ stations, mapState, geometries, background, ca
           stationPositions.set(sid, { x: st.x, y: st.y })
           stationDistances.set(sid, findDistOnPath(pathEl, st.x, st.y))
           // start at scale 1
-          const el = stationRefs.current.get(sid)
-          if (el) { el.removeAttribute('transform'); el.style.visibility = 'visible' }
+          for (const el of stationEls(sid)) { el.removeAttribute('transform'); el.style.visibility = 'visible' }
         }
       }
 
@@ -582,11 +601,26 @@ export default function MapView({ stations, mapState, geometries, background, ca
   const vbH = 550 + (canvas?.top ?? 0) + (canvas?.bottom ?? 0)
   vbParamsRef.current = { vbX, vbY, vbW, vbH }
 
+  // 乗換駅 = 2路線以上が通る駅。それ以外は単独駅として路線色の小さな丸で描く
+  const stationLines = new Map<string, string[]>()   // stationId → 通る路線の色
+  for (const { line, stationIds } of mapState.activeLines) {
+    for (const sid of new Set(stationIds)) {
+      const arr = stationLines.get(sid)
+      if (arr) arr.push(line.color); else stationLines.set(sid, [line.color])
+    }
+  }
+  const isTransfer = (sid: string) => (stationLines.get(sid)?.length ?? 0) >= 2
+  const stationColor = (sid: string) =>
+    stationLines.get(sid)?.[0]
+    ?? closingLines.find(cl => cl.stationIds.includes(sid))?.color
+    ?? '#334155'
+  const visibleStations = stations.filter(s => mapState.activeStationIds.has(s.id))
+
   return (
     <svg
       viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
       className="w-full h-full"
-      style={{ background: '#0f172a' }}
+      style={{ background: MAP_BG }}
     >
       {/* Camera-tracked content */}
       <g ref={cameraGroupRef}>
@@ -598,38 +632,56 @@ export default function MapView({ stations, mapState, geometries, background, ca
             opacity={background.opacity} preserveAspectRatio="none" />
         )}
 
-        {/* Active lines */}
-        {mapState.activeLines.map(({ line, stationIds }) => {
-          const geo = geometries.find(g => g.lineId === line.id)
-          const pts = buildLinePoints(stationIds, stationMap, geo)
-          return (
-            <path key={line.id}
-              ref={el => { el ? pathRefs.current.set(line.id, el) : pathRefs.current.delete(line.id) }}
-              d={catmullRomPath(pts)} fill="none"
-              stroke={line.color} strokeWidth={5}
-              strokeLinecap="round" strokeLinejoin="round" />
-          )
-        })}
+        {/* 単独駅の透明な縁取り: 路線をくり抜くマスク */}
+        <mask id="station-gap-mask" maskUnits="userSpaceOnUse"
+          x={vbX - 5000} y={vbY - 5000} width={vbW + 10000} height={vbH + 10000}>
+          <rect x={vbX - 5000} y={vbY - 5000} width={vbW + 10000} height={vbH + 10000} fill="white" />
+          {visibleStations.filter(s => !isTransfer(s.id)).map(station => (
+            <circle key={station.id}
+              ref={el => { el ? stationMaskRefs.current.set(station.id, el) : stationMaskRefs.current.delete(station.id) }}
+              cx={station.x} cy={station.y} r={SINGLE_STATION_R + SINGLE_STATION_GAP} fill="black" />
+          ))}
+        </mask>
 
-        {/* Closing line ghosts */}
-        {closingLines.map(cl => (
-          <path key={cl.animId}
-            ref={el => { el ? closingPathRefs.current.set(cl.animId, el) : closingPathRefs.current.delete(cl.animId) }}
-            d={cl.pathD} fill="none"
-            stroke={cl.color} strokeWidth={5}
-            strokeLinecap="round" strokeLinejoin="round" />
-        ))}
+        <g mask="url(#station-gap-mask)">
+          {/* Active lines */}
+          {mapState.activeLines.map(({ line, stationIds }) => {
+            const geo = geometries.find(g => g.lineId === line.id)
+            const pts = buildLinePoints(stationIds, stationMap, geo)
+            return (
+              <path key={line.id}
+                ref={el => { el ? pathRefs.current.set(line.id, el) : pathRefs.current.delete(line.id) }}
+                d={catmullRomPath(pts)} fill="none"
+                stroke={line.color} strokeWidth={LINE_WIDTH}
+                strokeLinecap="round" strokeLinejoin="round" />
+            )
+          })}
+
+          {/* Closing line ghosts */}
+          {closingLines.map(cl => (
+            <path key={cl.animId}
+              ref={el => { el ? closingPathRefs.current.set(cl.animId, el) : closingPathRefs.current.delete(cl.animId) }}
+              d={cl.pathD} fill="none"
+              stroke={cl.color} strokeWidth={LINE_WIDTH}
+              strokeLinecap="round" strokeLinejoin="round" />
+          ))}
+        </g>
 
         {/* Stations */}
-        {stations.filter(s => mapState.activeStationIds.has(s.id)).map(station => (
-          <g key={station.id}
-            ref={el => { el ? stationRefs.current.set(station.id, el) : stationRefs.current.delete(station.id) }}>
-            <circle cx={station.x} cy={station.y} r={8} fill="white" stroke="#334155" strokeWidth={2} />
-            <text x={station.x} y={station.y - 14} textAnchor="middle" fontSize={13} fill="white" fontFamily="sans-serif">
-              {station.name}
-            </text>
-          </g>
-        ))}
+        {visibleStations.map(station => {
+          const transfer = isTransfer(station.id)
+          return (
+            <g key={station.id}
+              ref={el => { el ? stationRefs.current.set(station.id, el) : stationRefs.current.delete(station.id) }}>
+              {transfer
+                ? <circle cx={station.x} cy={station.y} r={TRANSFER_STATION_R} fill="white" stroke="#334155" strokeWidth={TRANSFER_STROKE} />
+                : <circle cx={station.x} cy={station.y} r={SINGLE_STATION_R} fill={stationColor(station.id)} />}
+              <text x={station.x} y={station.y - (transfer ? 19 : 12)} textAnchor="middle" fontSize={13} fill={LABEL_COLOR} fontFamily="sans-serif">
+                {station.name}
+              </text>
+            </g>
+          )
+        })}
       </g>
 
       {/* Legend — fixed to viewport (not camera-tracked) */}
