@@ -142,10 +142,12 @@ interface Props {
   animated?: boolean
   // この mapState への変化に伴うアニメーションがすべて終わったとき(何もなければすぐ)に呼ばれる
   onAnimationsDone?: () => void
+  // 右上に路線網全体のミニマップを出す(線は本体の描画に合わせて伸び縮みする)
+  showMinimap?: boolean
 }
 
 export default function MapView({
-  stations, mapState, geometries, backgrounds, canvas, styleScale, animated = false, onAnimationsDone,
+  stations, mapState, geometries, backgrounds, canvas, styleScale, animated = false, onAnimationsDone, showMinimap = false,
 }: Props) {
   const st = getMapStyle(styleScale)
   const stationMap = new Map(stations.map(s => [s.id, s]))
@@ -155,6 +157,8 @@ export default function MapView({
   const closingPathRefs  = useRef<Map<string, SVGPathElement>>(new Map())
   const closingRunRefs   = useRef<Map<string, Map<number, SVGPathElement>>>(new Map())
   const stationRefs      = useRef<Map<string, SVGGElement>>(new Map())
+  const miniRefs         = useRef<Map<string, SVGPathElement>>(new Map())   // ミニマップの線(lineId →)
+  const miniClosingRefs  = useRef<Map<string, SVGPathElement>>(new Map())   // 同 消えていく線(animId →)
 
   const lineAnimRef   = useRef<Map<string, LineAnim>>(new Map())
   // 直前の状態(路線ごとの色と駅の並び)。廃線時はここから消える線を作る
@@ -283,6 +287,20 @@ export default function MapView({
     }
   }
 
+  // ── ミニマップ: 本体の線と同じ形・同じ描画範囲にそろえる ─────────────────────
+
+  function syncMinimap() {
+    const copy = (from: SVGPathElement, to: SVGPathElement | undefined) => {
+      if (!to) return
+      const d = from.getAttribute('d') ?? ''
+      if (to.getAttribute('d') !== d) to.setAttribute('d', d)
+      to.style.strokeDasharray  = from.style.strokeDasharray
+      to.style.strokeDashoffset = from.style.strokeDashoffset
+    }
+    for (const [id, el] of pathRefs.current) copy(el, miniRefs.current.get(id))
+    for (const [id, el] of closingPathRefs.current) copy(el, miniClosingRefs.current.get(id))
+  }
+
   // ── RAF ──────────────────────────────────────────────────────────────────────
 
   function runRaf() {
@@ -398,6 +416,8 @@ export default function MapView({
         applyCamera()
       }
 
+      syncMinimap()
+
       if (anyActive) {
         rafRef.current = requestAnimationFrame(frame)
       } else {
@@ -446,6 +466,7 @@ export default function MapView({
       lineAnimRef.current = new Map()
       setClosingLines([])
       remember()
+      syncMinimap()
       return
     }
 
@@ -592,6 +613,7 @@ export default function MapView({
     if (newClosingLines.length > 0) setClosingLines(prev => [...prev, ...newClosingLines])
 
     remember()
+    syncMinimap()
 
     if (lineAnimRef.current.size > 0) runRaf()
     else if (newClosingLines.length === 0) {
@@ -638,6 +660,7 @@ export default function MapView({
       applyLine(pathEl, anim, 0)
       lineAnimRef.current.set(cl.animId, anim)
     }
+    syncMinimap()
 
     if (closingLines.length > 0) runRaf()
   }, [closingLines, animated])
@@ -661,7 +684,10 @@ export default function MapView({
   const closingStationIds = new Set(closingLines.flatMap(cl => cl.stationIds))
   const visibleStations = stations.filter(s => mapState.activeStationIds.has(s.id) || closingStationIds.has(s.id))
 
+  const miniStroke = vbW / 55
+
   return (
+    <>
     <svg
       viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
       className="w-full h-full"
@@ -730,5 +756,31 @@ export default function MapView({
         })}
       </g>
     </svg>
+
+    {/* ミニマップ(右上): 路線網の全体。線の描画範囲は syncMinimap で本体にそろえる */}
+    {showMinimap && (mapState.activeLines.length > 0 || closingLines.length > 0) && (
+      <div className="absolute top-3 right-3 w-44 bg-white/85 backdrop-blur-sm rounded-xl shadow-md p-1.5 pointer-events-none">
+        <svg viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`} className="w-full block">
+          {mapState.activeLines.map(({ line, stationIds }) => {
+            const geo = geometries.find(g => g.lineId === line.id)
+            return (
+              <path key={line.id}
+                ref={el => setRef(miniRefs.current, line.id, el)}
+                d={linePath(buildLinePoints(stationIds, stationMap, geo), st.scale)}
+                fill="none" stroke={line.color} strokeWidth={miniStroke}
+                strokeLinecap="round" strokeLinejoin="round" />
+            )
+          })}
+          {closingLines.map(cl => (
+            <path key={cl.animId}
+              ref={el => setRef(miniClosingRefs.current, cl.animId, el)}
+              d={cl.pathD}
+              fill="none" stroke={cl.color} strokeWidth={miniStroke}
+              strokeLinecap="round" strokeLinejoin="round" />
+          ))}
+        </svg>
+      </div>
+    )}
+    </>
   )
 }

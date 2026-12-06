@@ -2,7 +2,7 @@
 
 import { useState, useRef } from 'react'
 import type { Station, MapState, LineGeometry, CanvasExpansion, BackgroundImage } from '@/lib/types'
-import { buildLinePoints, lineRuns } from '@/lib/geometry'
+import { buildLinePoints, lineRuns, linePath } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle, stationRoles } from '@/lib/mapStyle'
 import { StationDot, StationLabel, LineStroke } from '@/components/StationMarks'
@@ -18,6 +18,13 @@ export interface PendingStation {
 
 export type MapEditorMode = 'readonly' | 'multi-select' | 'single-select'
 
+// 路線上の1区間(隣り合う2駅の間)
+export interface SegmentRef {
+  lineId: string
+  fromStationId: string
+  toStationId: string
+}
+
 interface Props {
   stations: Station[]
   pendingStations: PendingStation[]
@@ -26,7 +33,11 @@ interface Props {
   mode: MapEditorMode
   selectedIds: string[]
   onStationClick?: (id: string) => void
-  onPlace?: (name: string, x: number, y: number, reading?: string) => void
+  // seg: 路線の途中(区間)をクリックして配置した場合、その区間
+  onPlace?: (name: string, x: number, y: number, reading?: string, seg?: SegmentRef) => void
+  // 区間をクリックしたときの動作: 'place' = その位置に新駅を配置 / 'select' = onSegmentClick を呼ぶ
+  segmentMode?: 'place' | 'select'
+  onSegmentClick?: (seg: SegmentRef) => void
   highlightStationIds?: string[]
   highlightLineId?: string  // この路線をフルカラー表示、他は暗く
   canvas?: CanvasExpansion
@@ -47,6 +58,8 @@ export default function MapEditor({
   selectedIds,
   onStationClick,
   onPlace,
+  segmentMode,
+  onSegmentClick,
   highlightStationIds = [],
   highlightLineId,
   canvas,
@@ -58,15 +71,16 @@ export default function MapEditor({
   const st = getMapStyle(styleScale)
   const roles = stationRoles(mapState.activeLines)
   const svgRef = useRef<SVGSVGElement>(null)
-  const [placingAt, setPlacingAt] = useState<{ x: number; y: number; name: string; reading: string } | null>(null)
+  const [placingAt, setPlacingAt] = useState<{ x: number; y: number; name: string; reading: string; seg?: SegmentRef } | null>(null)
 
   const stationMap = new Map([
     ...stations.map(s => [s.id, s] as const),
     ...pendingStations.map(s => [s.id, s] as const),
   ])
 
-  function toSVGCoords(e: React.MouseEvent<SVGSVGElement>) {
-    const svg = e.currentTarget
+  function toSVGCoords(e: React.MouseEvent) {
+    const svg = svgRef.current
+    if (!svg) return { x: 0, y: 0 }
     const pt = svg.createSVGPoint()
     pt.x = e.clientX
     pt.y = e.clientY
@@ -89,6 +103,13 @@ export default function MapEditor({
     setPlacingAt({ ...coords, name: '', reading: '' })
   }
 
+  function handleSegmentClick(e: React.MouseEvent, seg: SegmentRef) {
+    e.stopPropagation()
+    if (panZoom.wasGesturing()) return
+    if (segmentMode === 'place' && onPlace) setPlacingAt({ ...toSVGCoords(e), name: '', reading: '', seg })
+    else if (segmentMode === 'select') onSegmentClick?.(seg)
+  }
+
   function handleStationClick(e: React.MouseEvent, id: string) {
     e.stopPropagation()
     if (mode === 'readonly') return
@@ -98,7 +119,7 @@ export default function MapEditor({
 
   function commitPlace() {
     if (!placingAt || !placingAt.name.trim()) return
-    onPlace?.(placingAt.name.trim(), placingAt.x, placingAt.y, placingAt.reading.trim() || undefined)
+    onPlace?.(placingAt.name.trim(), placingAt.x, placingAt.y, placingAt.reading.trim() || undefined, placingAt.seg)
     setPlacingAt(null)
   }
 
@@ -132,6 +153,24 @@ export default function MapEditor({
               <LineStroke key={line.id} runs={lineRuns(buildLinePoints(stationIds, stationMap, geo), st.scale)}
                 color={line.color} style={st} opacity={isHL ? 1 : 0.2} />
             )
+          })}
+
+          {/* 区間の当たり判定(透明な太い線)。路線の途中をクリックして駅を置く・路線を選ぶ */}
+          {segmentMode && mapState.activeLines.map(({ line, stationIds }) => {
+            const geo = geometries.find(g => g.lineId === line.id)
+            return stationIds.slice(0, -1).map((fromStationId, i) => {
+              const toStationId = stationIds[i + 1]
+              return (
+                <path key={`${line.id}-${i}`}
+                  d={linePath(buildLinePoints([fromStationId, toStationId], stationMap, geo), st.scale)}
+                  fill="none" stroke="transparent"
+                  strokeWidth={Math.max(18 / panZoom.pxPerUnit, st.lineWidth + 6 * s)}
+                  strokeLinecap="round"
+                  style={{ cursor: segmentMode === 'place' ? 'copy' : 'pointer' }}
+                  onClick={e => handleSegmentClick(e, { lineId: line.id, fromStationId, toStationId })}
+                />
+              )
+            })
           })}
 
           {/* Selected station path preview (straight lines as placeholder) */}

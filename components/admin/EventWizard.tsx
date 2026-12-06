@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { RailwayData, RailwayEvent, Line } from '@/lib/types'
 import { computeMapState } from '@/lib/engine'
-import MapEditor, { type PendingStation, type MapEditorMode } from './MapEditor'
+import MapEditor, { type PendingStation, type MapEditorMode, type SegmentRef } from './MapEditor'
 
 // ── Helpers ────────────────────────────────────────────────────
 
@@ -18,16 +18,15 @@ function prevDay(dateStr: string): string {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`
 }
 
-// line_open は wizard UI からは使わないが、保存時に emit する
 const EVENT_TYPES: RailwayEvent['type'][] = [
-  'line_extend', 'station_open',
+  'line_open', 'line_extend', 'station_open',
   'line_close', 'station_close', 'section_replace',
 ]
 
 const EVENT_TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   line_open:       '路線開業',
   station_open:    '駅開業',
-  line_extend:     '路線開業/延伸',
+  line_extend:     '路線延伸',
   line_close:      '廃線',
   station_close:   '廃駅',
   section_replace: '区間改編',
@@ -205,29 +204,43 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
   const mapState = computeMapState(allStations, data.lines, data.events, previewDate)
   const activeStationsOnLine = (lineId: string) =>
     mapState.activeLines.find(al => al.line.id === lineId)?.stationIds ?? []
+  // その日付の時点で存在する路線(延伸・駅開業・廃線などの対象になる)
+  const activeLines = mapState.activeLines.map(al => al.line)
+  // 駅 id を端(始点か終点)に持つ路線
+  const linesEndingAt = (stationId: string) =>
+    mapState.activeLines
+      .filter(al => al.stationIds[0] === stationId || al.stationIds[al.stationIds.length - 1] === stationId)
+      .map(al => al.line.id)
+
+  const toggleLineStation = (id: string) =>
+    patch({ lineStationIds: w.lineStationIds.includes(id)
+      ? w.lineStationIds.filter(x => x !== id)
+      : [...w.lineStationIds, id] })
+
+  // 区間改編: 対象路線を選ぶ(全駅をひとまず区間1に割り当てる)
+  function selectOldLine(lineId: string) {
+    const stIds = activeStationsOnLine(lineId)
+    const defaultAssign: Record<string, string> = {}
+    stIds.forEach(sid => { defaultAssign[sid] = w.srSections[0]?.sectionId ?? '' })
+    patch({ srOldLineId: lineId, srAssignments: defaultAssign })
+  }
 
   // ── Map interactions ──
 
   function handleStationClick(id: string) {
     switch (w.type) {
+      case 'line_open':
+        // 新規路線: 駅を順番に選択
+        toggleLineStation(id)
+        break
       case 'line_extend': {
-        const isExtend = !!w.lineExistingId
-        if (isExtend) {
-          // 延伸モード: まず端駅を選択、次に新駅を追加
-          const lineIds = activeStationsOnLine(w.lineExistingId)
-          const endpoints = [lineIds[0], lineIds[lineIds.length - 1]].filter(Boolean)
-          if (!w.lineJunctionId && endpoints.includes(id)) {
-            patch({ lineJunctionId: id })
-          } else if (w.lineJunctionId) {
-            patch({ lineStationIds: w.lineStationIds.includes(id)
-              ? w.lineStationIds.filter(x => x !== id)
-              : [...w.lineStationIds, id] })
-          }
-        } else {
-          // 新規路線モード: 駅を順番に選択
-          patch({ lineStationIds: w.lineStationIds.includes(id)
-            ? w.lineStationIds.filter(x => x !== id)
-            : [...w.lineStationIds, id] })
+        if (!w.lineJunctionId) {
+          // まず端駅をクリック → 延伸する路線と起点が決まる
+          const cands = linesEndingAt(id).filter(lid => !w.lineExistingId || lid === w.lineExistingId)
+          if (cands.length > 0) patch({ lineExistingId: cands[0], lineJunctionId: id, lineStationIds: [] })
+        } else if (id !== w.lineJunctionId) {
+          // 次に、延伸先の駅を順番に選択
+          toggleLineStation(id)
         }
         break
       }
@@ -237,17 +250,42 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
       case 'station_close':
         patch({ scStationId: id })
         break
+      case 'section_replace': {
+        // 改編する路線の駅をクリック → 割り当て先の区間を順に切り替える
+        if (!w.srOldLineId || !activeStationsOnLine(w.srOldLineId).includes(id)) break
+        const secIds = w.srSections.map(sec => sec.sectionId)
+        const next = secIds[(secIds.indexOf(w.srAssignments[id] ?? '') + 1) % secIds.length]
+        patch({ srAssignments: { ...w.srAssignments, [id]: next } })
+        break
+      }
     }
   }
 
-  function handlePlace(name: string, x: number, y: number, reading?: string) {
+  // 路線の途中(区間)をクリックしたとき
+  function handleSegmentClick(seg: SegmentRef) {
+    switch (w.type) {
+      case 'line_close':
+        patch({ clLineId: seg.lineId })
+        break
+      case 'section_replace':
+        selectOldLine(seg.lineId)
+        break
+    }
+  }
+
+  function handlePlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef) {
     const s: PendingStation = { id: genId(), name, x, y, reading }
     switch (w.type) {
+      case 'line_open':
       case 'line_extend':
         setW(prev => ({ ...prev, pendingStations: [...prev.pendingStations, s], lineStationIds: [...prev.lineStationIds, s.id] }))
         break
       case 'station_open':
-        setW(prev => ({ ...prev, pendingStations: [...prev.pendingStations, s], soStationId: s.id }))
+        // 路線の途中をクリックして置いた場合は、路線と挿入位置もその区間から決まる
+        setW(prev => ({
+          ...prev, pendingStations: [...prev.pendingStations, s], soStationId: s.id,
+          ...(seg ? { soLineId: seg.lineId, soAfterStationId: seg.fromStationId } : {}),
+        }))
         break
     }
   }
@@ -258,11 +296,13 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     if (!w.date || !/^\d{4}-\d{2}-\d{2}$/.test(w.date)) return '日付を正しく入力してください'
     if (!w.type) return 'イベント種別を選択してください'
     switch (w.type) {
+      case 'line_open':
+        if (!w.lineNewName.trim()) return '路線名を入力してください'
+        if (w.lineStationIds.length < 2) return '新規路線は駅を2つ以上選択してください'
+        break
       case 'line_extend':
-        if (!w.lineExistingId && !w.lineNewName.trim()) return '路線を選択するか、路線名を入力してください'
-        if (w.lineExistingId && !w.lineJunctionId) return '延伸の起点となる端駅を選択してください'
-        if (w.lineStationIds.length === 0) return '駅を選択してください'
-        if (!w.lineExistingId && w.lineStationIds.length < 2) return '新規路線は駅を2つ以上選択してください'
+        if (!w.lineExistingId || !w.lineJunctionId) return '延伸の起点となる端駅を地図で選択してください'
+        if (w.lineStationIds.length === 0) return '延伸先の駅を選択してください'
         break
       case 'station_open':
         if (!w.soLineId) return '路線を選択してください'
@@ -308,9 +348,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
 
     const autoLabel = (): string => {
       switch (w.type) {
-        case 'line_extend':
-          if (w.lineExistingId) return `${data.lines.find(l => l.id === w.lineExistingId)?.name} 延伸`
-          return `${w.lineNewName} 開業`
+        case 'line_open':   return `${w.lineNewName} 開業`
+        case 'line_extend': return `${data.lines.find(l => l.id === w.lineExistingId)?.name} 延伸`
         case 'station_open': return `${allStations.find(s => s.id === w.soStationId)?.name} 開業`
         case 'line_close':   return `${data.lines.find(l => l.id === w.clLineId)?.name} 廃線`
         case 'station_close': return `${allStations.find(s => s.id === w.scStationId)?.name} 廃駅`
@@ -323,20 +362,21 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     let event: RailwayEvent
 
     switch (w.type) {
+      case 'line_open': {
+        // 新規路線を開業
+        const lineId = genId()
+        newLines = [...newLines, { id: lineId, name: w.lineNewName.trim(), color: w.lineNewColor }]
+        event = { id: genId(), date, orderIndex, type: 'line_open', lineId, stationIds: w.lineStationIds, label }
+        updateGeo(lineId, { animDirection: w.lineAnimDir })
+        break
+      }
       case 'line_extend': {
-        if (w.lineExistingId) {
-          // 既存路線を延伸
-          const lineIds = activeStationsOnLine(w.lineExistingId)
-          const direction = w.lineJunctionId === lineIds[0] ? 'start' : 'end'
-          event = { id: genId(), date, orderIndex, type: 'line_extend', lineId: w.lineExistingId, stationIds: w.lineStationIds, direction, label }
-          updateGeo(w.lineExistingId, { extAnimFrom: w.lineExtAnimFrom })
-        } else {
-          // 新規路線を開業
-          const lineId = genId()
-          newLines = [...newLines, { id: lineId, name: w.lineNewName.trim(), color: w.lineNewColor }]
-          event = { id: genId(), date, orderIndex, type: 'line_open', lineId, stationIds: w.lineStationIds, label }
-          updateGeo(lineId, { animDirection: w.lineAnimDir })
-        }
+        // 既存路線を延伸。駅は起点から近い順に選んでいるので、始点側への延伸では並びを逆にする
+        const lineIds = activeStationsOnLine(w.lineExistingId)
+        const direction = w.lineJunctionId === lineIds[0] ? 'start' : 'end'
+        const stationIds = direction === 'start' ? [...w.lineStationIds].reverse() : w.lineStationIds
+        event = { id: genId(), date, orderIndex, type: 'line_extend', lineId: w.lineExistingId, stationIds, direction, label }
+        updateGeo(w.lineExistingId, { extAnimFrom: w.lineExtAnimFrom })
         break
       }
       case 'station_open':
@@ -376,9 +416,14 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
 
   // ── Map (右側のキャンバスに描く) ──
 
-  const isExtend = w.type === 'line_extend' && !!w.lineExistingId
-  const extLineIds = isExtend ? activeStationsOnLine(w.lineExistingId) : []
-  const extEndpoints = [extLineIds[0], extLineIds[extLineIds.length - 1]].filter(Boolean)
+  const isExtend = w.type === 'line_extend'
+  // 延伸の起点にできる端駅(路線を先に選んだ場合はその路線の両端、未選択なら全路線の両端)
+  const extEndpoints = isExtend
+    ? [...new Set(mapState.activeLines
+        .filter(al => !w.lineExistingId || al.line.id === w.lineExistingId)
+        .flatMap(al => [al.stationIds[0], al.stationIds[al.stationIds.length - 1]])
+        .filter(Boolean))]
+    : []
 
   const map: {
     mode: MapEditorMode
@@ -386,29 +431,35 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     highlightStationIds?: string[]
     highlightLineId?: string
     canPlace?: boolean
+    segmentMode?: 'place' | 'select'
     hint?: string
   } = (() => {
     switch (w.type) {
+      case 'line_open':
+        return { mode: 'multi-select', selectedIds: w.lineStationIds, canPlace: true,
+          hint: '駅をクリックして順番に選択 / 空白をクリックして新駅を配置' }
       case 'line_extend':
-        if (isExtend && !w.lineJunctionId) {
+        if (!w.lineJunctionId) {
           return { mode: 'single-select', selectedIds: [], highlightStationIds: extEndpoints,
-            highlightLineId: w.lineExistingId, hint: '紫色の端駅をクリックして延伸の起点を選択' }
+            highlightLineId: w.lineExistingId || undefined, hint: '紫色の端駅をクリックして、延伸する路線と起点を選択' }
         }
         return { mode: 'multi-select', selectedIds: w.lineStationIds,
-          highlightStationIds: w.lineJunctionId ? [w.lineJunctionId] : [],
+          highlightStationIds: [w.lineJunctionId],
           highlightLineId: w.lineExistingId || undefined, canPlace: true,
-          hint: '駅をクリックして順番に選択 / 空白をクリックして新駅を配置' }
+          hint: '延伸先の駅を起点から近い順にクリック / 空白をクリックして新駅を配置' }
       case 'station_open':
         return { mode: 'single-select', selectedIds: w.soStationId ? [w.soStationId] : [],
-          highlightLineId: w.soLineId || undefined, canPlace: true,
-          hint: '開業する駅をクリックして選択 / 空白をクリックして新駅を配置' }
+          highlightLineId: w.soLineId || undefined, canPlace: true, segmentMode: 'place',
+          hint: '路線の途中をクリックして、その位置に新駅を配置' }
       case 'station_close':
         return { mode: 'single-select', selectedIds: w.scStationId ? [w.scStationId] : [],
           hint: '廃駅にする駅をクリックして選択' }
       case 'line_close':
-        return { mode: 'readonly', selectedIds: [], highlightLineId: w.clLineId || undefined }
+        return { mode: 'readonly', selectedIds: [], highlightLineId: w.clLineId || undefined, segmentMode: 'select',
+          hint: '廃線にする路線をクリックして選択' }
       case 'section_replace':
-        return { mode: 'readonly', selectedIds: [], highlightLineId: w.srOldLineId || undefined }
+        return { mode: 'single-select', selectedIds: [], highlightLineId: w.srOldLineId || undefined, segmentMode: 'select',
+          hint: w.srOldLineId ? '駅をクリックすると割り当て先の区間が切り替わります' : '改編する路線をクリックして選択' }
       default:
         return { mode: 'readonly', selectedIds: [] }
     }
@@ -427,6 +478,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           highlightLineId={map.highlightLineId}
           onStationClick={handleStationClick}
           onPlace={map.canPlace ? handlePlace : undefined}
+          segmentMode={map.segmentMode}
+          onSegmentClick={handleSegmentClick}
           hint={map.hint}
           canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
         />,
@@ -440,7 +493,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           {EVENT_TYPES.map(t => (
             <button
               key={t}
-              onClick={() => patch({ type: t })}
+              // 種別を変えたら、地図での選択や置きかけの新駅は破棄する(日付と説明は残す)
+              onClick={() => setW(prev => ({ ...initState(), date: prev.date, label: prev.label, type: t }))}
               className={`text-left px-3 py-2 text-sm rounded-lg border transition-colors
                 ${w.type === t ? 'bg-blue-600 border-blue-500 text-white font-medium' : 'border-slate-600 text-slate-300 hover:bg-slate-700'}`}
             >
@@ -472,8 +526,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           <p className="text-slate-500 text-sm">イベント種別を選択してください。右の地図には、入力した日付の時点の路線が表示されます。</p>
         )}
 
-        {/* ──── line_extend (統合: 新規開業 or 延伸) ──── */}
-        {w.type === 'line_extend' && (() => {
+        {/* ──── line_open (新規開業) / line_extend (延伸) ──── */}
+        {(w.type === 'line_open' || w.type === 'line_extend') && (() => {
           const junctionName = allStations.find(s => s.id === w.lineJunctionId)?.name ?? ''
           const tipId = w.lineStationIds[w.lineStationIds.length - 1]
           const tipName = allStations.find(s => s.id === tipId)?.name ?? '新端駅'
@@ -482,20 +536,23 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
 
           return (
             <>
-              {/* 既存路線 or 新規路線 */}
-              <Field label="既存路線（延伸する場合）">
-                <LineSelector
-                  lines={data.lines}
-                  value={w.lineExistingId}
-                  onChange={v => patch({ lineExistingId: v, lineJunctionId: null, lineStationIds: [] })}
-                  placeholder="選択しない（新規）"
-                />
-              </Field>
-              <div className={isExtend ? 'opacity-30 pointer-events-none' : ''}>
+              {/* 延伸: 対象の路線(地図で端駅をクリックすれば自動で入る) */}
+              {isExtend && (
+                <Field label="延伸する路線">
+                  <LineSelector
+                    lines={activeLines}
+                    value={w.lineExistingId}
+                    onChange={v => patch({ lineExistingId: v, lineJunctionId: null, lineStationIds: [] })}
+                    placeholder="地図で端駅をクリック（または選択）"
+                  />
+                </Field>
+              )}
+              {/* 新規開業: 路線名と色 */}
+              <div className={isExtend ? 'hidden' : ''}>
                 <Field label="新規路線名 + 色">
                   <div className="flex gap-2">
                     <div className="flex-1">
-                      <Inp value={w.lineNewName} onChange={v => patch({ lineNewName: v, lineExistingId: '' })} placeholder="路線名" />
+                      <Inp value={w.lineNewName} onChange={v => patch({ lineNewName: v })} placeholder="路線名" />
                     </div>
                     <input type="color" value={w.lineNewColor} onChange={e => patch({ lineNewColor: e.target.value })}
                       className="w-10 h-9 rounded cursor-pointer bg-transparent border border-slate-600" />
@@ -506,7 +563,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
               {/* 延伸モード: 端駅を選択 */}
               {isExtend && !w.lineJunctionId && (
                 <Field label="延伸の起点">
-                  <p className="text-xs text-slate-400">右の地図で、紫色の端駅をクリックして起点を選択してください</p>
+                  <p className="text-xs text-slate-400">右の地図で、紫色の端駅をクリックしてください。延伸する路線と起点が決まります</p>
                 </Field>
               )}
 
@@ -514,14 +571,14 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-slate-400">延伸起点:</span>
                   <span className="text-sm text-white bg-purple-800 px-2 py-0.5 rounded">{junctionName}</span>
-                  <button onClick={() => patch({ lineJunctionId: null, lineStationIds: [] })}
+                  <button onClick={() => patch({ lineExistingId: '', lineJunctionId: null, lineStationIds: [] })}
                     className="text-xs text-slate-400 hover:text-white">変更</button>
                 </div>
               )}
 
               {/* 駅選択 */}
               {(!isExtend || w.lineJunctionId) && (
-                <Field label={isExtend ? '追加する駅（右の地図をクリック）' : '経由駅（右の地図で順番にクリック）'}>
+                <Field label={isExtend ? '延伸先の駅（右の地図で、起点から近い順にクリック）' : '経由駅（右の地図で順番にクリック）'}>
                   <StationOrderList stationIds={w.lineStationIds} allStations={data.stations} pendingStations={w.pendingStations}
                     onReorder={ids => patch({ lineStationIds: ids })}
                     onRemove={id => patch({ lineStationIds: w.lineStationIds.filter(x => x !== id) })} />
@@ -560,8 +617,9 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         {/* ──── station_open ──── */}
         {w.type === 'station_open' && (
           <>
+            <p className="text-xs text-slate-400">右の地図で路線の途中をクリックすると、その位置に新駅を置き、路線と挿入位置も自動で入ります</p>
             <Field label="追加する路線">
-              <LineSelector lines={data.lines} value={w.soLineId} onChange={v => patch({ soLineId: v, soAfterStationId: null })} />
+              <LineSelector lines={activeLines} value={w.soLineId} onChange={v => patch({ soLineId: v, soAfterStationId: null })} />
             </Field>
             {w.soLineId && (
               <Field label="挿入位置（直前の駅）">
@@ -585,8 +643,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         {/* ──── line_close ──── */}
         {w.type === 'line_close' && (
           <>
-            <Field label="廃線にする路線">
-              <LineSelector lines={data.lines} value={w.clLineId} onChange={v => patch({ clLineId: v })} />
+            <Field label="廃線にする路線（右の地図で路線をクリック）">
+              <LineSelector lines={activeLines} value={w.clLineId} onChange={v => patch({ clLineId: v })} />
             </Field>
             {w.clLineId && (() => {
               const ids   = activeStationsOnLine(w.clLineId)
@@ -639,21 +697,12 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         {/* ──── section_replace ──── */}
         {w.type === 'section_replace' && (
           <>
-            <Field label="改編する路線">
-              <LineSelector
-                lines={data.lines}
-                value={w.srOldLineId}
-                onChange={v => {
-                  const stIds = mapState.activeLines.find(al => al.line.id === v)?.stationIds ?? []
-                  const defaultAssign: Record<string, string> = {}
-                  stIds.forEach(sid => { defaultAssign[sid] = w.srSections[0]?.sectionId ?? '' })
-                  patch({ srOldLineId: v, srAssignments: defaultAssign })
-                }}
-              />
+            <Field label="改編する路線（右の地図で路線をクリック）">
+              <LineSelector lines={activeLines} value={w.srOldLineId} onChange={selectOldLine} />
             </Field>
             {w.srOldLineId && (
               <>
-                <Field label="駅を各区間に割り当て">
+                <Field label="駅を各区間に割り当て（地図の駅クリックでも切り替え可）">
                   <div className="space-y-1">
                     {activeStationsOnLine(w.srOldLineId).map((sid, i) => {
                       const st = allStations.find(s => s.id === sid)

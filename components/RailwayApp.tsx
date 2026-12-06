@@ -10,8 +10,7 @@ import MapView from './MapView'
 import Timeline from './Timeline'
 import EventLog from './EventLog'
 import params from '@/paramSettings'
-import { buildLinePoints, linePath } from '@/lib/geometry'
-import { getMapStyle, lineBadge, MAP_FONT } from '@/lib/mapStyle'
+import { lineBadge, MAP_FONT } from '@/lib/mapStyle'
 
 // ── Play steps ────────────────────────────────────────────────────────────────
 // A "step" is one event group (same date + orderIndex) or a year-end marker.
@@ -195,16 +194,6 @@ export default function RailwayApp() {
       .sort((a, b) => (firstSeen.get(a.id) ?? 0) - (firstSeen.get(b.id) ?? 0))
   })()
 
-  // ミニマップ: キャンバス全体の路線
-  const mapStyle = getMapStyle(data.styleScale)
-  const stationMap = new Map(data.stations.map(s => [s.id, s]))
-  const vb = {
-    x: -(data.canvas?.left ?? 0),
-    y: -(data.canvas?.top ?? 0),
-    w: 800 + (data.canvas?.left ?? 0) + (data.canvas?.right ?? 0),
-    h: 550 + (data.canvas?.top ?? 0) + (data.canvas?.bottom ?? 0),
-  }
-
   if (year === 0) return null
 
   return (
@@ -230,6 +219,7 @@ export default function RailwayApp() {
             styleScale={data.styleScale}
             animated={isPlaying}
             onAnimationsDone={handleAnimationsDone}
+            showMinimap
           />
 
           {/* タイトルバー(左上): 直近のイベント */}
@@ -249,23 +239,6 @@ export default function RailwayApp() {
                   </div>
                 )
               })}
-            </div>
-          )}
-
-          {/* ミニマップ(右上): 路線網の全体 */}
-          {mapState.activeLines.length > 0 && (
-            <div className="absolute top-3 right-3 w-44 bg-white/85 backdrop-blur-sm rounded-xl shadow-md p-1.5 pointer-events-none">
-              <svg viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`} className="w-full block">
-                {mapState.activeLines.map(({ line, stationIds }) => {
-                  const geo = data.geometries.find(g => g.lineId === line.id)
-                  return (
-                    <path key={line.id}
-                      d={linePath(buildLinePoints(stationIds, stationMap, geo), mapStyle.scale)}
-                      fill="none" stroke={line.color} strokeWidth={vb.w / 55}
-                      strokeLinecap="round" strokeLinejoin="round" />
-                  )
-                })}
-              </svg>
             </div>
           )}
 
