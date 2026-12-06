@@ -2,12 +2,13 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react'
 import Link from 'next/link'
-import type { RailwayData, RailwayEvent } from '@/lib/types'
+import type { RailwayData, RailwayEvent, BackgroundImage } from '@/lib/types'
 import { loadData, saveData, resetData } from '@/lib/store'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import EventWizard from './EventWizard'
 import EventEditor from './EventEditor'
 import PathEditor from './PathEditor'
+import CanvasEditor from './CanvasEditor'
 
 const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
   line_open:       { label: '路線開業',  cls: 'bg-green-800 text-green-200' },
@@ -18,8 +19,8 @@ const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
   section_replace: { label: '区間改編',  cls: 'bg-purple-800 text-purple-200' },
 }
 
-type LeftTab    = 'events' | 'lines' | 'bg' | 'canvas'
-type RightPanel = 'wizard' | 'event-editor' | 'path-editor' | null
+type LeftTab    = 'events' | 'lines' | 'canvas'
+type RightPanel = 'wizard' | 'event-editor' | 'path-editor' | 'canvas-editor' | null
 
 const HISTORY_LIMIT    = 100
 const HISTORY_MERGE_MS = 500   // この間隔以内に続いた変更(ドラッグ・スライダー)は undo 1回分にまとめる
@@ -35,6 +36,8 @@ export default function AdminApp() {
   const [rightPanel,    setRightPanel]    = useState<RightPanel>(null)
   const [editingLineId, setEditingLineId] = useState('')
   const [editingEvent,  setEditingEvent]  = useState<RailwayEvent | null>(null)
+  const [selectedBgId,  setSelectedBgId]  = useState<string | null>(null)
+  const [saveFailed,    setSaveFailed]    = useState(false)
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   // ── undo / redo ───────────────────────────────────────────────────────────
@@ -55,8 +58,8 @@ export default function AdminApp() {
 
   const persist = useCallback((d: RailwayData, immediate: boolean) => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
-    if (immediate) { saveTimerRef.current = null; saveData(d) }
-    else saveTimerRef.current = setTimeout(() => saveData(d), 400)
+    if (immediate) { saveTimerRef.current = null; setSaveFailed(!saveData(d)) }
+    else saveTimerRef.current = setTimeout(() => setSaveFailed(!saveData(d)), 400)
   }, [])
 
   // データの変更はすべてここを通し、変更前の状態を履歴に積む
@@ -141,6 +144,46 @@ export default function AdminApp() {
     setEditingEvent(null)
   }
 
+  // タブ切り替え。キャンバスタブでは右側にキャンバス編集画面を出す
+  function selectTab(tab: LeftTab) {
+    setLeftTab(tab)
+    if (tab === 'canvas') {
+      setRightPanel('canvas-editor')
+      setEditingEvent(null)
+    } else {
+      setRightPanel(p => (p === 'canvas-editor' ? null : p))
+    }
+  }
+
+  // 背景画像を追加(複数ファイル可)。読み込みは非同期なので、追加時点の最新データに足す
+  function addBackgroundFiles(files: File[]) {
+    for (const file of files) {
+      const reader = new FileReader()
+      reader.onload = ev => {
+        const dataUrl = ev.target?.result as string
+        const img = new window.Image()
+        img.onload = () => {
+          const scale = Math.min(800 / img.naturalWidth, 550 / img.naturalHeight)
+          const bg: BackgroundImage = {
+            id: `bg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            dataUrl,
+            naturalWidth: img.naturalWidth,
+            naturalHeight: img.naturalHeight,
+            scale,
+            offsetX: Math.round((800 - img.naturalWidth * scale) / 2),
+            offsetY: Math.round((550 - img.naturalHeight * scale) / 2),
+            opacity: 0.5,
+          }
+          const cur = dataRef.current
+          commit({ ...cur, backgrounds: [...(cur.backgrounds ?? []), bg] })
+          setSelectedBgId(bg.id)
+        }
+        img.src = dataUrl
+      }
+      reader.readAsDataURL(file)
+    }
+  }
+
   function openPathEditor(lineId: string) {
     setEditingLineId(lineId)
     setRightPanel('path-editor')
@@ -174,6 +217,11 @@ export default function AdminApp() {
             ↷ やり直す
           </button>
         </div>
+        {saveFailed && (
+          <span className="text-xs text-red-300 bg-red-900/60 px-2 py-1 rounded" title="ブラウザの保存容量を超えています。画像を減らすか、小さい画像にしてください">
+            ⚠ 保存できませんでした(容量超過)
+          </span>
+        )}
         <button onClick={handleReset} className="text-xs text-slate-500 hover:text-slate-300">リセット</button>
       </header>
 
@@ -182,14 +230,14 @@ export default function AdminApp() {
         <aside className="w-72 bg-slate-900 border-r border-slate-700 flex flex-col shrink-0">
           {/* Tabs */}
           <div className="flex border-b border-slate-700 shrink-0">
-            {(['events', 'lines', 'bg', 'canvas'] as LeftTab[]).map(tab => (
+            {(['events', 'lines', 'canvas'] as LeftTab[]).map(tab => (
               <button
                 key={tab}
-                onClick={() => setLeftTab(tab)}
+                onClick={() => selectTab(tab)}
                 className={`flex-1 py-2.5 text-xs font-medium transition-colors
                   ${leftTab === tab ? 'text-white border-b-2 border-blue-500' : 'text-slate-400 hover:text-slate-200'}`}
               >
-                {tab === 'events' ? `イベント` : tab === 'lines' ? `路線` : tab === 'bg' ? '背景' : 'キャンバス'}
+                {tab === 'events' ? `イベント` : tab === 'lines' ? `路線` : 'キャンバス'}
               </button>
             ))}
           </div>
@@ -206,6 +254,9 @@ export default function AdminApp() {
               if (!Number.isFinite(v) || v <= 0) return
               handleDataUpdate({ ...data, styleScale: Math.min(10, Math.max(0.05, v)) })
             }
+            const backgrounds = data.backgrounds ?? []
+            const updateBg = (id: string, patch: Partial<BackgroundImage>) =>
+              handleDataUpdate({ ...data, backgrounds: backgrounds.map(b => (b.id === id ? { ...b, ...patch } : b)) })
             const dirs = [
               { key: 'top',    label: '上方向' },
               { key: 'bottom', label: '下方向' },
@@ -214,6 +265,72 @@ export default function AdminApp() {
             ] as const
             return (
               <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-5">
+                {/* 背景画像 */}
+                <div>
+                  <div className="flex items-center justify-between mb-3">
+                    <p className="text-xs font-medium text-slate-400 uppercase tracking-wider">背景画像</p>
+                    <label className="text-xs bg-blue-600 hover:bg-blue-500 text-white px-3 py-1 rounded-lg cursor-pointer">
+                      + 画像を追加
+                      <input
+                        type="file" accept="image/*" multiple className="hidden"
+                        onChange={e => {
+                          const files = Array.from(e.target.files ?? [])
+                          e.target.value = ''
+                          addBackgroundFiles(files)
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {backgrounds.length === 0 ? (
+                    <p className="text-xs text-slate-500">画像がありません</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {backgrounds.map((bg, i) => {
+                        const isSel = bg.id === selectedBgId
+                        return (
+                          <div
+                            key={bg.id}
+                            onClick={() => setSelectedBgId(bg.id)}
+                            className={`rounded-lg border p-2 cursor-pointer transition-colors
+                              ${isSel ? 'border-blue-500 bg-slate-800' : 'border-slate-700 hover:border-slate-500'}`}
+                          >
+                            <div className="flex items-center gap-2">
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img src={bg.dataUrl} alt={`背景画像 ${i + 1}`} className="w-14 h-10 object-cover rounded border border-slate-600 shrink-0" />
+                              <div className="flex-1 min-w-0">
+                                <p className="text-xs text-slate-300">画像 {i + 1}</p>
+                                <p className="text-xs text-slate-500 font-mono">{bg.scale.toFixed(2)}x</p>
+                              </div>
+                              <button
+                                onClick={e => {
+                                  e.stopPropagation()
+                                  if (isSel) setSelectedBgId(null)
+                                  handleDataUpdate({ ...data, backgrounds: backgrounds.filter(b => b.id !== bg.id) })
+                                }}
+                                className="text-xs px-2 py-0.5 rounded bg-red-900/60 hover:bg-red-800 text-red-300 shrink-0"
+                              >
+                                削除
+                              </button>
+                            </div>
+                            <div className="flex items-center gap-2 mt-2" onClick={e => e.stopPropagation()}>
+                              <span className="text-xs text-slate-500 shrink-0">不透明度</span>
+                              <input
+                                type="range" min="0.05" max="1" step="0.01"
+                                value={bg.opacity}
+                                onChange={e => updateBg(bg.id, { opacity: parseFloat(e.target.value) })}
+                                className="flex-1 min-w-0 accent-blue-400"
+                              />
+                              <span className="text-xs font-mono text-slate-300 w-9 text-right">{Math.round(bg.opacity * 100)}%</span>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                  <p className="text-xs text-slate-600 leading-relaxed mt-2">
+                    右の地図で画像をクリック・タップして選択すると、四隅で拡大縮小、ふちで移動できます
+                  </p>
+                </div>
                 <div>
                   <p className="text-xs font-medium text-slate-400 uppercase tracking-wider mb-3">路線スケール</p>
                   <div className="flex justify-between text-xs text-slate-400 mb-1">
@@ -377,125 +494,13 @@ export default function AdminApp() {
             </div>
           )}
 
-          {/* Background tab */}
-          {leftTab === 'bg' && (
-            <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
-              {!data.background ? (
-                <label className="flex flex-col items-center justify-center gap-2 border-2 border-dashed border-slate-600 rounded-lg py-8 cursor-pointer hover:border-slate-400 transition-colors">
-                  <span className="text-slate-400 text-sm">画像を選択</span>
-                  <span className="text-slate-600 text-xs">PNG / JPG など</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={e => {
-                      const file = e.target.files?.[0]
-                      if (!file) return
-                      const reader = new FileReader()
-                      reader.onload = ev => {
-                        const dataUrl = ev.target?.result as string
-                        const img = new window.Image()
-                        img.onload = () => {
-                          const scale = Math.min(800 / img.naturalWidth, 550 / img.naturalHeight)
-                          const w = img.naturalWidth * scale
-                          const h = img.naturalHeight * scale
-                          handleDataUpdate({
-                            ...data,
-                            background: {
-                              dataUrl,
-                              naturalWidth: img.naturalWidth,
-                              naturalHeight: img.naturalHeight,
-                              scale,
-                              offsetX: Math.round((800 - w) / 2),
-                              offsetY: Math.round((550 - h) / 2),
-                              opacity: 0.5,
-                            },
-                          })
-                        }
-                        img.src = dataUrl
-                      }
-                      reader.readAsDataURL(file)
-                      e.target.value = ''
-                    }}
-                  />
-                </label>
-              ) : (
-                <>
-                  {/* Preview */}
-                  <img
-                    src={data.background.dataUrl}
-                    alt="背景プレビュー"
-                    className="w-full rounded border border-slate-600 object-contain max-h-32"
-                  />
-
-                  {/* Scale */}
-                  <div>
-                    <div className="flex justify-between text-xs text-slate-400 mb-1">
-                      <span>スケール</span>
-                      <span className="font-mono text-slate-300">{data.background.scale.toFixed(2)}x</span>
-                    </div>
-                    <input
-                      type="range" min="0.05" max="5" step="0.01"
-                      value={data.background.scale}
-                      onChange={e => handleDataUpdate({ ...data, background: { ...data.background!, scale: parseFloat(e.target.value) } })}
-                      className="w-full accent-blue-400"
-                    />
-                  </div>
-
-                  {/* Opacity */}
-                  <div>
-                    <div className="flex justify-between text-xs text-slate-400 mb-1">
-                      <span>不透明度</span>
-                      <span className="font-mono text-slate-300">{Math.round(data.background.opacity * 100)}%</span>
-                    </div>
-                    <input
-                      type="range" min="0.05" max="1" step="0.01"
-                      value={data.background.opacity}
-                      onChange={e => handleDataUpdate({ ...data, background: { ...data.background!, opacity: parseFloat(e.target.value) } })}
-                      className="w-full accent-blue-400"
-                    />
-                  </div>
-
-                  {/* Actions */}
-                  <div className="flex gap-2">
-                    <button
-                      onClick={() => {
-                        const bg = data.background!
-                        const w = bg.naturalWidth * bg.scale
-                        const h = bg.naturalHeight * bg.scale
-                        handleDataUpdate({ ...data, background: {
-                          ...bg,
-                          offsetX: Math.round((800 - w) / 2),
-                          offsetY: Math.round((550 - h) / 2),
-                        }})
-                      }}
-                      className="flex-1 text-xs bg-slate-700 hover:bg-slate-600 rounded py-1.5"
-                    >
-                      中央に配置
-                    </button>
-                    <button
-                      onClick={() => handleDataUpdate({ ...data, background: undefined })}
-                      className="flex-1 text-xs bg-red-900/60 hover:bg-red-800 text-red-300 rounded py-1.5"
-                    >
-                      削除
-                    </button>
-                  </div>
-
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    位置はパス編集画面で背景をドラッグして調整できます
-                  </p>
-                </>
-              )}
-            </div>
-          )}
-
           <div className="px-4 py-3 border-t border-slate-700 text-xs text-slate-500 shrink-0">
             <p>駅: {data.stations.length}件 ／ ジオメトリ: {data.geometries.length}路線</p>
           </div>
         </aside>
 
         {/* Right panel */}
-        <main className={`flex-1 ${rightPanel === 'path-editor' ? 'overflow-hidden' : 'overflow-y-auto'}`}>
+        <main className={`flex-1 ${rightPanel === 'path-editor' || rightPanel === 'canvas-editor' ? 'overflow-hidden' : 'overflow-y-auto'}`}>
           {rightPanel === 'wizard' && (
             <div className="max-w-4xl mx-auto px-6 py-6">
               <div className="flex items-center justify-between mb-5">
@@ -532,6 +537,15 @@ export default function AdminApp() {
             </div>
           )}
 
+          {rightPanel === 'canvas-editor' && (
+            <CanvasEditor
+              data={data}
+              selectedId={selectedBgId}
+              onSelect={setSelectedBgId}
+              onUpdate={handleDataUpdate}
+            />
+          )}
+
           {rightPanel === null && (
             <div className="flex flex-col items-center justify-center h-full text-slate-500 gap-4">
               <p className="text-4xl">🗺</p>
@@ -543,7 +557,7 @@ export default function AdminApp() {
                   + イベントを追加
                 </button>
                 <button
-                  onClick={() => setLeftTab('lines')}
+                  onClick={() => selectTab('lines')}
                   className="text-sm bg-slate-700 hover:bg-slate-600 text-slate-300 px-4 py-2 rounded-lg"
                 >
                   パスを編集

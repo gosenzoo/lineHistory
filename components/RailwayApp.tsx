@@ -154,7 +154,7 @@ export default function RailwayApp() {
             stations={data.stations}
             mapState={mapState}
             geometries={data.geometries}
-            background={data.background}
+            backgrounds={data.backgrounds}
             canvas={data.canvas}
             styleScale={data.styleScale}
             animated={isPlaying}

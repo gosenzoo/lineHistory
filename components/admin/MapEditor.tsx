@@ -1,11 +1,12 @@
 'use client'
 
 import { useState, useRef, useId } from 'react'
-import type { Station, MapState, LineGeometry, CanvasExpansion } from '@/lib/types'
+import type { Station, MapState, LineGeometry, CanvasExpansion, BackgroundImage } from '@/lib/types'
 import { buildLinePoints, linePath } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle, stationRoles, LABEL_COLOR } from '@/lib/mapStyle'
 import { StationGapMask, StationDot } from '@/components/StationMarks'
+import BackgroundImages from '@/components/BackgroundImages'
 
 export interface PendingStation {
   id: string
@@ -29,6 +30,7 @@ interface Props {
   highlightLineId?: string  // この路線をフルカラー表示、他は暗く
   canvas?: CanvasExpansion
   styleScale?: number
+  backgrounds?: BackgroundImage[]
 }
 
 const VB_W = 800
@@ -47,6 +49,7 @@ export default function MapEditor({
   highlightLineId,
   canvas,
   styleScale,
+  backgrounds,
 }: Props) {
   // 駅・路線の見た目は描画画面と同じ
   const st = getMapStyle(styleScale)
@@ -117,6 +120,7 @@ export default function MapEditor({
         >
           {/* キャンバス描画範囲 */}
           <rect x={vbX} y={vbY} width={vbW} height={vbH} fill="#ffffff" />
+          <BackgroundImages images={backgrounds} />
 
           <StationGapMask id={maskId}
             stations={allDisplayStations.filter(s => !roles.isTransfer(s.id) && !isSpecial(s.id))} style={st} />

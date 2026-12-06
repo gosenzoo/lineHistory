@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import type { MapState, Station, LineGeometry, BackgroundImage, CanvasExpansion } from '@/lib/types'
 import { buildLinePoints, linePath } from '@/lib/geometry'
 import params from '@/paramSettings'
+import BackgroundImages from './BackgroundImages'
 import { getMapStyle, stationRoles, LABEL_COLOR, TRANSFER_FILL, TRANSFER_STROKE } from '@/lib/mapStyle'
 
 // ── animation constants ───────────────────────────────────────────────────────
@@ -102,13 +103,13 @@ interface Props {
   stations: Station[]
   mapState: MapState
   geometries: LineGeometry[]
-  background?: BackgroundImage
+  backgrounds?: BackgroundImage[]
   canvas?: CanvasExpansion
   styleScale?: number
   animated?: boolean
 }
 
-export default function MapView({ stations, mapState, geometries, background, canvas, styleScale, animated = false }: Props) {
+export default function MapView({ stations, mapState, geometries, backgrounds, canvas, styleScale, animated = false }: Props) {
   const st = getMapStyle(styleScale)
   const stationMap = new Map(stations.map(s => [s.id, s]))
 
@@ -614,13 +615,7 @@ export default function MapView({ stations, mapState, geometries, background, ca
     >
       {/* Camera-tracked content */}
       <g ref={cameraGroupRef}>
-        {background && (
-          <image href={background.dataUrl}
-            x={background.offsetX} y={background.offsetY}
-            width={background.naturalWidth * background.scale}
-            height={background.naturalHeight * background.scale}
-            opacity={background.opacity} preserveAspectRatio="none" />
-        )}
+        <BackgroundImages images={backgrounds} />
 
         {/* 単独駅の透明な縁取り: 路線をくり抜くマスク */}
         <mask id="station-gap-mask" maskUnits="userSpaceOnUse"

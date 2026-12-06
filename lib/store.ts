@@ -1,4 +1,4 @@
-import type { RailwayData, RailwayEvent } from './types'
+import type { RailwayData, RailwayEvent, BackgroundImage } from './types'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from './data'
 
 const STORAGE_KEY = 'railway-data-v1'
@@ -39,13 +39,15 @@ export function loadData(): RailwayData {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<RailwayData>
+      // background: 画像が1枚だった頃の旧形式
+      const parsed = JSON.parse(raw) as Partial<RailwayData> & { background?: Omit<BackgroundImage, 'id'> }
       return {
         stations:   parsed.stations   ?? defaultData().stations,
         lines:      parsed.lines      ?? defaultData().lines,
         events:     parsed.events     ? migrateEvents(parsed.events as RailwayEvent[]) : defaultData().events,
         geometries: parsed.geometries ?? [],
-        background: parsed.background,
+        backgrounds: parsed.backgrounds
+          ?? (parsed.background ? [{ ...parsed.background, id: 'bg-legacy' }] : []),
         canvas:     parsed.canvas,
         styleScale: parsed.styleScale,
       }
@@ -54,8 +56,14 @@ export function loadData(): RailwayData {
   return defaultData()
 }
 
-export function saveData(data: RailwayData): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+// 保存できたら true。容量超過(画像が大きすぎる等)で保存できなかったら false
+export function saveData(data: RailwayData): boolean {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function resetData(): void {

@@ -7,6 +7,7 @@ import { buildLinePoints, linePath } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle, stationRoles, LABEL_COLOR } from '@/lib/mapStyle'
 import { StationGapMask, StationDot } from '@/components/StationMarks'
+import BackgroundImages from '@/components/BackgroundImages'
 
 const VB_W = 800
 const VB_H = 550
@@ -19,11 +20,6 @@ const DRAG_START_PX = 5         // これ以上動いたらドラッグとみな
 interface DragState {
   segmentIdx: number
   waypointIdx: number
-}
-
-interface BgDrag {
-  startMouse: { x: number; y: number }
-  startOffset: { x: number; y: number }
 }
 
 interface SelectedWP {
@@ -41,7 +37,6 @@ interface Props {
 export default function PathEditor({ data, initialLineId = '', onUpdate, onClose }: Props) {
   const [lineId, setLineId] = useState(initialLineId)
   const [dragState, setDragState] = useState<DragState | null>(null)
-  const [bgDrag, setBgDrag] = useState<BgDrag | null>(null)
   const [selectedWP, setSelectedWP] = useState<SelectedWP | null>(null)
   const svgRef = useRef<SVGSVGElement>(null)
   const dragMovedRef = useRef(false)
@@ -119,25 +114,12 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
   }
 
   function handleSVGPointerMove(e: React.PointerEvent<SVGSVGElement>) {
-    if (!bgDrag && !dragState) return
+    if (!dragState) return
     // 少し動くまではドラッグ扱いにしない(タップでの選択や、2本指操作の1本目の指で動かないように)
     if (!dragMovedRef.current) {
       const moved = Math.hypot(e.clientX - dragStartRef.current.x, e.clientY - dragStartRef.current.y)
       if (moved < DRAG_START_PX) return
     }
-    if (bgDrag && data.background) {
-      dragMovedRef.current = true
-      const mouse = toSVGCoords(e)
-      const dx = mouse.x - bgDrag.startMouse.x
-      const dy = mouse.y - bgDrag.startMouse.y
-      onUpdate({ ...data, background: {
-        ...data.background,
-        offsetX: bgDrag.startOffset.x + dx,
-        offsetY: bgDrag.startOffset.y + dy,
-      }})
-      return
-    }
-    if (!dragState) return
     dragMovedRef.current = true
     const coords = toSVGCoords(e)
     const segs = getSegments()
@@ -150,7 +132,6 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
   }
 
   function handleSVGPointerUp() {
-    if (bgDrag) { setBgDrag(null); return }
     if (dragState && !dragMovedRef.current) {
       const { segmentIdx, waypointIdx } = dragState
       setSelectedWP(prev =>
@@ -207,7 +188,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
   // 2本指での移動・拡大縮小。始まったら進行中のドラッグは取り消す
   const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, {
     wheelPan: 'always',
-    onGestureStart: () => { setDragState(null); setBgDrag(null) },
+    onGestureStart: () => setDragState(null),
   })
   const wpHitR = WP_HIT_PX / panZoom.pxPerUnit
 
@@ -291,29 +272,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
           {/* キャンバス描画範囲 */}
           <rect x={vbX} y={vbY} width={vbW} height={vbH} fill={CANVAS_BG} />
 
-          {/* Background image */}
-          {data.background && (
-            <image
-              href={data.background.dataUrl}
-              x={data.background.offsetX}
-              y={data.background.offsetY}
-              width={data.background.naturalWidth * data.background.scale}
-              height={data.background.naturalHeight * data.background.scale}
-              opacity={data.background.opacity}
-              preserveAspectRatio="none"
-              style={{ cursor: bgDrag ? 'grabbing' : 'grab' }}
-              onPointerDown={e => {
-                e.stopPropagation()
-                if (panZoom.wasGesturing()) return
-                dragMovedRef.current = false
-                dragStartRef.current = { x: e.clientX, y: e.clientY }
-                setBgDrag({
-                  startMouse: toSVGCoords(e),
-                  startOffset: { x: data.background!.offsetX, y: data.background!.offsetY },
-                })
-              }}
-            />
-          )}
+          <BackgroundImages images={data.backgrounds} />
 
           <StationGapMask id={maskId} stations={activeStations.filter(s => !roles.isTransfer(s.id))} style={st} />
 

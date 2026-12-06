@@ -103,6 +103,7 @@ export interface CanvasExpansion {
 }
 
 export interface BackgroundImage {
+  id: string
   dataUrl: string
   naturalWidth: number
   naturalHeight: number
@@ -117,7 +118,7 @@ export interface RailwayData {
   lines: Line[]
   events: RailwayEvent[]
   geometries: LineGeometry[]
-  background?: BackgroundImage
+  backgrounds?: BackgroundImage[]   // キャンバスに置いた背景画像(後ろほど手前)
   canvas?: CanvasExpansion
   styleScale?: number   // 路線全体のスケール(線の太さ・駅・文字の大きさ)。未指定 = 1
 }
