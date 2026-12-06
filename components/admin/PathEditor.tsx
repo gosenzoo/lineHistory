@@ -1,17 +1,18 @@
 'use client'
 
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useId } from 'react'
 import type { RailwayData, LineSegmentGeometry, LineGeometry } from '@/lib/types'
 import { computeMapState } from '@/lib/engine'
 import { buildLinePoints, linePath } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
+import { getMapStyle, stationRoles, LABEL_COLOR } from '@/lib/mapStyle'
+import { StationGapMask, StationDot } from '@/components/StationMarks'
 
 const VB_W = 800
 const VB_H = 550
 
 const CANVAS_BG   = '#ffffff'
 const OUTSIDE_BG  = '#0f172a'   // キャンバス描画範囲の外側
-const LABEL_COLOR = '#0f172a'
 const WP_HIT_PX   = 16          // 中間点の当たり判定の半径(画面px)
 const DRAG_START_PX = 5         // これ以上動いたらドラッグとみなす(画面px)
 
@@ -51,6 +52,12 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
     : 9999
   const mapState = computeMapState(data.stations, data.lines, data.events, `${maxYear}-12-31`)
   const stationMap = new Map(data.stations.map(s => [s.id, s]))
+
+  // 駅・路線の見た目は描画画面と同じ
+  const st = getMapStyle(data.styleScale)
+  const roles = stationRoles(mapState.activeLines)
+  const activeStations = data.stations.filter(s => mapState.activeStationIds.has(s.id))
+  const maskId = `station-gap-${useId().replace(/[^a-zA-Z0-9]/g, '')}`
 
   const selectedActiveLine = mapState.activeLines.find(al => al.line.id === lineId)
   const selectedLine = data.lines.find(l => l.id === lineId)
@@ -308,6 +315,9 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
             />
           )}
 
+          <StationGapMask id={maskId} stations={activeStations.filter(s => !roles.isTransfer(s.id))} style={st} />
+
+          <g mask={`url(#${maskId})`}>
           {/* Other lines (dimmed) */}
           {mapState.activeLines.map(({ line, stationIds }) => {
             if (line.id === lineId) return null
@@ -319,8 +329,9 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
                 d={linePath(pts)}
                 fill="none"
                 stroke={line.color}
-                strokeWidth={3}
+                strokeWidth={st.lineWidth}
                 strokeLinecap="round"
+                strokeLinejoin="round"
                 opacity={0.2}
               />
             )
@@ -334,23 +345,27 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
                 d={linePath(pts)}
                 fill="none"
                 stroke={selectedLine?.color ?? '#60A5FA'}
-                strokeWidth={5}
+                strokeWidth={st.lineWidth}
                 strokeLinecap="round"
+                strokeLinejoin="round"
               />
             )
           })()}
+          </g>
 
           {/* All active stations */}
-          {data.stations
-            .filter(s => mapState.activeStationIds.has(s.id))
-            .map(s => (
-              <g key={s.id}>
-                <circle cx={s.x} cy={s.y} r={7} fill="white" stroke="#334155" strokeWidth={1.5} />
-                <text x={s.x} y={s.y - 11} textAnchor="middle" fontSize={11} fill={LABEL_COLOR} fontFamily="sans-serif">
+          {activeStations.map(s => {
+            const transfer = roles.isTransfer(s.id)
+            return (
+              <g key={s.id} style={{ pointerEvents: 'none' }}>
+                <StationDot x={s.x} y={s.y} transfer={transfer} color={roles.color(s.id) ?? '#334155'} style={st} />
+                <text x={s.x} y={s.y - (transfer ? st.labelOffsetTransfer : st.labelOffsetSingle)}
+                  textAnchor="middle" fontSize={st.fontSize} fill={LABEL_COLOR} fontFamily="sans-serif">
                   {s.name}
                 </text>
               </g>
-            ))}
+            )
+          })}
 
           {/* Clickable subsegments + waypoint handles */}
           {lineId && segments.map((seg, si) => {
@@ -374,7 +389,7 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
                       x1={p1.x} y1={p1.y}
                       x2={p2.x} y2={p2.y}
                       stroke="transparent"
-                      strokeWidth={18}
+                      strokeWidth={Math.max(18, st.lineWidth + 10)}
                       style={{ cursor: 'copy' }}
                       onClick={e => handleSubsegmentClick(e, si, j)}
                     />
@@ -443,56 +458,67 @@ export default function PathEditor({ data, initialLineId = '', onUpdate, onClose
       {/* ── Bottom bar ──────────────────────────────── */}
       <div className="shrink-0 bg-slate-900 border-t border-slate-700 px-4 py-3 flex flex-col gap-3">
 
-        {/* Tension slider */}
-        {selectedWP && selectedWpData && (
-          <div className="bg-slate-800 border border-slate-600 rounded-lg px-4 py-3">
-            <div className="flex items-center gap-4">
-              <div className="shrink-0">
-                <p className="text-xs text-slate-400 mb-0.5">曲がりの丸み</p>
-                <p className="text-xs text-slate-500">区間 {selectedWP.segIdx + 1} — WP {selectedWP.wpIdx + 1}</p>
-              </div>
-              <div className="flex-1 flex items-center gap-3">
-                <span className="text-xs text-slate-500 w-6">角</span>
-                <input
-                  type="range" min="0" max="3" step="0.1"
-                  value={selectedWpData.tension ?? 1.0}
-                  onChange={e => handleTensionChange(selectedWP.segIdx, selectedWP.wpIdx, parseFloat(e.target.value))}
-                  className="flex-1 accent-cyan-400"
-                />
-                <span className="text-xs text-slate-500 w-8">大きい</span>
-                <span className="text-sm font-mono text-cyan-300 w-8 text-right">
-                  {(selectedWpData.tension ?? 1.0).toFixed(1)}
-                </span>
-              </div>
-              <button
-                onClick={() => handleTensionChange(selectedWP.segIdx, selectedWP.wpIdx, 1.0)}
-                className="text-xs text-slate-400 hover:text-white shrink-0"
-              >
-                リセット
-              </button>
-              <button
-                onClick={() => deleteWaypoint(selectedWP.segIdx, selectedWP.wpIdx)}
-                className="text-xs px-3 py-1.5 rounded bg-red-900/60 hover:bg-red-800 text-red-200 shrink-0"
-              >
-                中間点を削除
-              </button>
-            </div>
-            <div className="mt-2 flex gap-2 flex-wrap">
-              {[0, 0.5, 1.0, 1.5, 2.0, 3.0].map(v => (
+        {/* 中間点の設定(未選択時もグレーアウトして高さを保ち、キャンバスが動かないようにする) */}
+        {(() => {
+          const active = !!(selectedWP && selectedWpData)
+          const tension = selectedWpData?.tension ?? 1.0
+          const setTension = (v: number) => { if (selectedWP) handleTensionChange(selectedWP.segIdx, selectedWP.wpIdx, v) }
+          return (
+            <div className={`bg-slate-800 border border-slate-600 rounded-lg px-4 py-3 transition-opacity ${active ? '' : 'opacity-40'}`}>
+              <div className="flex items-center gap-4">
+                <div className="shrink-0 w-28">
+                  <p className="text-xs text-slate-400 mb-0.5">曲がりの丸み</p>
+                  <p className="text-xs text-slate-500">
+                    {active && selectedWP ? `区間 ${selectedWP.segIdx + 1} — WP ${selectedWP.wpIdx + 1}` : '中間点を未選択'}
+                  </p>
+                </div>
+                <div className="flex-1 flex items-center gap-3">
+                  <span className="text-xs text-slate-500 w-6">角</span>
+                  <input
+                    type="range" min="0" max="3" step="0.1"
+                    value={tension}
+                    disabled={!active}
+                    onChange={e => setTension(parseFloat(e.target.value))}
+                    className="flex-1 accent-cyan-400"
+                  />
+                  <span className="text-xs text-slate-500 w-8">大きい</span>
+                  <span className="text-sm font-mono text-cyan-300 w-8 text-right">
+                    {active ? tension.toFixed(1) : '–'}
+                  </span>
+                </div>
                 <button
-                  key={v}
-                  onClick={() => handleTensionChange(selectedWP.segIdx, selectedWP.wpIdx, v)}
-                  className={`text-xs px-2 py-0.5 rounded transition-colors
-                    ${(selectedWpData.tension ?? 1.0) === v
-                      ? 'bg-cyan-600 text-white'
-                      : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}
+                  disabled={!active}
+                  onClick={() => setTension(1.0)}
+                  className="text-xs text-slate-400 enabled:hover:text-white shrink-0"
                 >
-                  {v === 1.0 ? '1.0 (標準)' : v.toFixed(1)}
+                  リセット
                 </button>
-              ))}
+                <button
+                  disabled={!active}
+                  onClick={() => { if (selectedWP) deleteWaypoint(selectedWP.segIdx, selectedWP.wpIdx) }}
+                  className="text-xs px-3 py-1.5 rounded bg-red-900/60 enabled:hover:bg-red-800 text-red-200 shrink-0"
+                >
+                  中間点を削除
+                </button>
+              </div>
+              <div className="mt-2 flex gap-2 flex-wrap">
+                {[0, 0.5, 1.0, 1.5, 2.0, 3.0].map(v => (
+                  <button
+                    key={v}
+                    disabled={!active}
+                    onClick={() => setTension(v)}
+                    className={`text-xs px-2 py-0.5 rounded transition-colors
+                      ${active && tension === v
+                        ? 'bg-cyan-600 text-white'
+                        : 'bg-slate-700 text-slate-300 enabled:hover:bg-slate-600'}`}
+                  >
+                    {v === 1.0 ? '1.0 (標準)' : v.toFixed(1)}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
-        )}
+          )
+        })()}
 
         {/* Operation hints + WP count */}
         <div className="flex items-center justify-between gap-4">

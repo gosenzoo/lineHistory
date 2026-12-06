@@ -47,6 +47,7 @@ export function loadData(): RailwayData {
         geometries: parsed.geometries ?? [],
         background: parsed.background,
         canvas:     parsed.canvas,
+        styleScale: parsed.styleScale,
       }
     }
   } catch {}

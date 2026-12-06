@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import type { MapState, Station, LineGeometry, BackgroundImage, CanvasExpansion } from '@/lib/types'
 import { buildLinePoints, linePath } from '@/lib/geometry'
 import params from '@/paramSettings'
+import { getMapStyle, stationRoles, LABEL_COLOR, TRANSFER_FILL, TRANSFER_STROKE } from '@/lib/mapStyle'
 
 // ── animation constants ───────────────────────────────────────────────────────
 
@@ -14,12 +15,6 @@ const STATION_ARRIVE_MS = params.stationArriveMs
 
 // appearance constants
 const MAP_BG             = '#ffffff'
-const LINE_WIDTH         = 7.5
-const SINGLE_STATION_R   = LINE_WIDTH / 2   // 単独駅: 直径 = 路線の太さ
-const SINGLE_STATION_GAP = 3                // 単独駅の透明な縁取りの幅
-const TRANSFER_STATION_R = 12               // 乗換駅の半径
-const TRANSFER_STROKE    = 3                // 乗換駅の縁取りの幅
-const LABEL_COLOR        = '#0f172a'
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -109,10 +104,12 @@ interface Props {
   geometries: LineGeometry[]
   background?: BackgroundImage
   canvas?: CanvasExpansion
+  styleScale?: number
   animated?: boolean
 }
 
-export default function MapView({ stations, mapState, geometries, background, canvas, animated = false }: Props) {
+export default function MapView({ stations, mapState, geometries, background, canvas, styleScale, animated = false }: Props) {
+  const st = getMapStyle(styleScale)
   const stationMap = new Map(stations.map(s => [s.id, s]))
 
   const pathRefs         = useRef<Map<string, SVGPathElement>>(new Map())
@@ -601,17 +598,10 @@ export default function MapView({ stations, mapState, geometries, background, ca
   const vbH = 550 + (canvas?.top ?? 0) + (canvas?.bottom ?? 0)
   vbParamsRef.current = { vbX, vbY, vbW, vbH }
 
-  // 乗換駅 = 2路線以上が通る駅。それ以外は単独駅として路線色の小さな丸で描く
-  const stationLines = new Map<string, string[]>()   // stationId → 通る路線の色
-  for (const { line, stationIds } of mapState.activeLines) {
-    for (const sid of new Set(stationIds)) {
-      const arr = stationLines.get(sid)
-      if (arr) arr.push(line.color); else stationLines.set(sid, [line.color])
-    }
-  }
-  const isTransfer = (sid: string) => (stationLines.get(sid)?.length ?? 0) >= 2
+  const roles = stationRoles(mapState.activeLines)
+  const isTransfer = roles.isTransfer
   const stationColor = (sid: string) =>
-    stationLines.get(sid)?.[0]
+    roles.color(sid)
     ?? closingLines.find(cl => cl.stationIds.includes(sid))?.color
     ?? '#334155'
   const visibleStations = stations.filter(s => mapState.activeStationIds.has(s.id))
@@ -639,7 +629,7 @@ export default function MapView({ stations, mapState, geometries, background, ca
           {visibleStations.filter(s => !isTransfer(s.id)).map(station => (
             <circle key={station.id}
               ref={el => { el ? stationMaskRefs.current.set(station.id, el) : stationMaskRefs.current.delete(station.id) }}
-              cx={station.x} cy={station.y} r={SINGLE_STATION_R + SINGLE_STATION_GAP} fill="black" />
+              cx={station.x} cy={station.y} r={st.singleR + st.singleGap} fill="black" />
           ))}
         </mask>
 
@@ -652,7 +642,7 @@ export default function MapView({ stations, mapState, geometries, background, ca
               <path key={line.id}
                 ref={el => { el ? pathRefs.current.set(line.id, el) : pathRefs.current.delete(line.id) }}
                 d={linePath(pts)} fill="none"
-                stroke={line.color} strokeWidth={LINE_WIDTH}
+                stroke={line.color} strokeWidth={st.lineWidth}
                 strokeLinecap="round" strokeLinejoin="round" />
             )
           })}
@@ -662,7 +652,7 @@ export default function MapView({ stations, mapState, geometries, background, ca
             <path key={cl.animId}
               ref={el => { el ? closingPathRefs.current.set(cl.animId, el) : closingPathRefs.current.delete(cl.animId) }}
               d={cl.pathD} fill="none"
-              stroke={cl.color} strokeWidth={LINE_WIDTH}
+              stroke={cl.color} strokeWidth={st.lineWidth}
               strokeLinecap="round" strokeLinejoin="round" />
           ))}
         </g>
@@ -674,9 +664,9 @@ export default function MapView({ stations, mapState, geometries, background, ca
             <g key={station.id}
               ref={el => { el ? stationRefs.current.set(station.id, el) : stationRefs.current.delete(station.id) }}>
               {transfer
-                ? <circle cx={station.x} cy={station.y} r={TRANSFER_STATION_R} fill="white" stroke="#334155" strokeWidth={TRANSFER_STROKE} />
-                : <circle cx={station.x} cy={station.y} r={SINGLE_STATION_R} fill={stationColor(station.id)} />}
-              <text x={station.x} y={station.y - (transfer ? 19 : 12)} textAnchor="middle" fontSize={13} fill={LABEL_COLOR} fontFamily="sans-serif">
+                ? <circle cx={station.x} cy={station.y} r={st.transferR} fill={TRANSFER_FILL} stroke={TRANSFER_STROKE} strokeWidth={st.transferStroke} />
+                : <circle cx={station.x} cy={station.y} r={st.singleR} fill={stationColor(station.id)} />}
+              <text x={station.x} y={station.y - (transfer ? st.labelOffsetTransfer : st.labelOffsetSingle)} textAnchor="middle" fontSize={st.fontSize} fill={LABEL_COLOR} fontFamily="sans-serif">
                 {station.name}
               </text>
             </g>

@@ -201,6 +201,11 @@ export default function AdminApp() {
             const effH = 550 + (exp?.top ?? 0) + (exp?.bottom ?? 0)
             const setExp = (dir: keyof NonNullable<typeof exp>, val: number) =>
               handleDataUpdate({ ...data, canvas: { top: 0, bottom: 0, left: 0, right: 0, ...exp, [dir]: Math.max(0, val) } })
+            const styleScale = data.styleScale ?? 1
+            const setStyleScale = (v: number) => {
+              if (!Number.isFinite(v) || v <= 0) return
+              handleDataUpdate({ ...data, styleScale: Math.min(10, Math.max(0.05, v)) })
+            }
             const dirs = [
               { key: 'top',    label: '上方向' },
               { key: 'bottom', label: '下方向' },
@@ -209,6 +214,33 @@ export default function AdminApp() {
             ] as const
             return (
               <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-5">
+                <div>
+                  <p className="text-xs font-medium text-slate-400 uppercase tracking-wider mb-3">路線スケール</p>
+                  <div className="flex justify-between text-xs text-slate-400 mb-1">
+                    <span>線の太さ・駅・文字の大きさ</span>
+                    <span className="font-mono text-slate-300">{styleScale.toFixed(2)}x</span>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="range" min={0.1} max={3} step={0.05}
+                      value={styleScale}
+                      onChange={e => setStyleScale(parseFloat(e.target.value))}
+                      className="flex-1 accent-blue-400"
+                    />
+                    <input
+                      type="number" min={0.05} max={10} step={0.05}
+                      value={styleScale}
+                      onChange={e => setStyleScale(parseFloat(e.target.value))}
+                      className="w-20 bg-slate-700 text-white text-sm rounded px-2 py-1 border border-slate-600 focus:border-blue-400 outline-none"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between mt-2">
+                    <p className="text-xs text-slate-600 leading-relaxed">背景の地図の縮尺に合わせて調整します</p>
+                    {styleScale !== 1 && (
+                      <button onClick={() => setStyleScale(1)} className="text-xs text-slate-400 hover:text-white shrink-0">リセット</button>
+                    )}
+                  </div>
+                </div>
                 <div>
                   <p className="text-xs font-medium text-slate-400 uppercase tracking-wider mb-3">拡張量（SVG座標単位）</p>
                   <div className="space-y-3">

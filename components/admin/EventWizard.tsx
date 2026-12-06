@@ -473,7 +473,7 @@ export default function EventWizard({ data, onSave, onCancel }: Props) {
                     mode="single-select" selectedIds={[]}
                     highlightStationIds={endpoints}
                     onStationClick={handleStationClick}
-                    canvas={data.canvas}
+                    canvas={data.canvas} styleScale={data.styleScale}
                   />
                   <p className="text-xs text-slate-500 mt-1">紫色の端駅をクリックして起点を選択</p>
                 </Field>
@@ -498,7 +498,7 @@ export default function EventWizard({ data, onSave, onCancel }: Props) {
                     mode="multi-select" selectedIds={w.lineStationIds}
                     highlightStationIds={w.lineJunctionId ? [w.lineJunctionId] : []}
                     onStationClick={handleStationClick} onPlace={handlePlace}
-                    canvas={data.canvas}
+                    canvas={data.canvas} styleScale={data.styleScale}
                   />
                   <div className="mt-2">
                     <StationOrderList stationIds={w.lineStationIds} allStations={data.stations} pendingStations={w.pendingStations}
@@ -556,7 +556,7 @@ export default function EventWizard({ data, onSave, onCancel }: Props) {
             )}
             <Field label="開業する駅（地図をクリック）">
               <MapEditor stations={data.stations} pendingStations={w.pendingStations} mapState={mapState} geometries={data.geometries}
-                mode="single-select" selectedIds={selectedIds} onStationClick={handleStationClick} onPlace={handlePlace} canvas={data.canvas} />
+                mode="single-select" selectedIds={selectedIds} onStationClick={handleStationClick} onPlace={handlePlace} canvas={data.canvas} styleScale={data.styleScale} />
               {w.soStationId && <p className="mt-1 text-sm text-blue-300">選択: {allStations.find(s => s.id === w.soStationId)?.name}</p>}
             </Field>
           </>
@@ -593,7 +593,7 @@ export default function EventWizard({ data, onSave, onCancel }: Props) {
           <>
             <Field label="廃駅にする駅（地図をクリック）">
               <MapEditor stations={data.stations} pendingStations={w.pendingStations} mapState={mapState} geometries={data.geometries}
-                mode="single-select" selectedIds={selectedIds} onStationClick={handleStationClick} onPlace={undefined} canvas={data.canvas} />
+                mode="single-select" selectedIds={selectedIds} onStationClick={handleStationClick} onPlace={undefined} canvas={data.canvas} styleScale={data.styleScale} />
               {w.scStationId && <p className="mt-1 text-sm text-blue-300">選択: {data.stations.find(s => s.id === w.scStationId)?.name}</p>}
             </Field>
             <Field label="対象路線">

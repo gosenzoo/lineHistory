@@ -156,6 +156,7 @@ export default function RailwayApp() {
             geometries={data.geometries}
             background={data.background}
             canvas={data.canvas}
+            styleScale={data.styleScale}
             animated={isPlaying}
           />
         </main>

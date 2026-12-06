@@ -119,4 +119,5 @@ export interface RailwayData {
   geometries: LineGeometry[]
   background?: BackgroundImage
   canvas?: CanvasExpansion
+  styleScale?: number   // 路線全体のスケール(線の太さ・駅・文字の大きさ)。未指定 = 1
 }

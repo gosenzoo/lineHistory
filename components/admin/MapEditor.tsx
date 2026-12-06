@@ -1,9 +1,11 @@
 'use client'
 
-import { useState, useRef } from 'react'
+import { useState, useRef, useId } from 'react'
 import type { Station, MapState, LineGeometry, CanvasExpansion } from '@/lib/types'
 import { buildLinePoints, linePath } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
+import { getMapStyle, stationRoles, LABEL_COLOR } from '@/lib/mapStyle'
+import { StationGapMask, StationDot } from '@/components/StationMarks'
 
 export interface PendingStation {
   id: string
@@ -26,6 +28,7 @@ interface Props {
   highlightStationIds?: string[]
   highlightLineId?: string  // この路線をフルカラー表示、他は暗く
   canvas?: CanvasExpansion
+  styleScale?: number
 }
 
 const VB_W = 800
@@ -43,7 +46,12 @@ export default function MapEditor({
   highlightStationIds = [],
   highlightLineId,
   canvas,
+  styleScale,
 }: Props) {
+  // 駅・路線の見た目は描画画面と同じ
+  const st = getMapStyle(styleScale)
+  const roles = stationRoles(mapState.activeLines)
+  const maskId = `station-gap-${useId().replace(/[^a-zA-Z0-9]/g, '')}`
   const svgRef = useRef<SVGSVGElement>(null)
   const [placingAt, setPlacingAt] = useState<{ x: number; y: number; name: string } | null>(null)
 
@@ -88,6 +96,10 @@ export default function MapEditor({
     setPlacingAt(null)
   }
 
+  // 新規・選択中・ハイライト中の駅は、状態が分かるよう編集用のマーカーで描く
+  const isSpecial = (id: string) =>
+    pendingStations.some(p => p.id === id) || selectedIds.includes(id) || highlightStationIds.includes(id)
+
   const allDisplayStations = [
     ...stations.filter(s => mapState.activeStationIds.has(s.id) || highlightStationIds.includes(s.id)),
     ...pendingStations,
@@ -106,6 +118,10 @@ export default function MapEditor({
           {/* キャンバス描画範囲 */}
           <rect x={vbX} y={vbY} width={vbW} height={vbH} fill="#ffffff" />
 
+          <StationGapMask id={maskId}
+            stations={allDisplayStations.filter(s => !roles.isTransfer(s.id) && !isSpecial(s.id))} style={st} />
+
+          <g mask={`url(#${maskId})`}>
           {/* Active lines with curves */}
           {mapState.activeLines.map(({ line, stationIds }) => {
             const geo = geometries.find(g => g.lineId === line.id)
@@ -117,13 +133,14 @@ export default function MapEditor({
                 d={linePath(pts)}
                 fill="none"
                 stroke={line.color}
-                strokeWidth={isHL ? 5 : 3}
+                strokeWidth={st.lineWidth}
                 strokeLinecap="round"
                 strokeLinejoin="round"
-                opacity={isHL ? 0.9 : 0.2}
+                opacity={isHL ? 1 : 0.2}
               />
             )
           })}
+          </g>
 
           {/* Selected station path preview (straight lines as placeholder) */}
           {selectedIds.length > 1 && (
@@ -148,6 +165,11 @@ export default function MapEditor({
             const isSelected = selIdx !== -1
             const isHighlighted = highlightStationIds.includes(station.id)
 
+            const special = isPending || isSelected || isHighlighted
+            const transfer = roles.isTransfer(station.id)
+            const labelOffset = special
+              ? Math.max(12, st.labelOffsetSingle)
+              : transfer ? st.labelOffsetTransfer : st.labelOffsetSingle
             const fill = isPending ? '#FBBF24' : isSelected ? '#3B82F6' : isHighlighted ? '#A78BFA' : 'white'
 
             return (
@@ -156,15 +178,17 @@ export default function MapEditor({
                 onClick={e => handleStationClick(e, station.id)}
                 style={{ cursor: mode !== 'readonly' ? 'pointer' : 'default' }}
               >
-                <circle cx={station.x} cy={station.y} r={10} fill="transparent" />
-                <circle cx={station.x} cy={station.y} r={7} fill={fill} stroke="#334155" strokeWidth={1.5} />
+                <circle cx={station.x} cy={station.y} r={Math.max(10, st.transferR)} fill="transparent" />
+                {special
+                  ? <circle cx={station.x} cy={station.y} r={7} fill={fill} stroke="#334155" strokeWidth={1.5} />
+                  : <StationDot x={station.x} y={station.y} transfer={transfer} color={roles.color(station.id) ?? '#334155'} style={st} />}
                 {isSelected && (
                   <text x={station.x} y={station.y + 4} textAnchor="middle" fontSize={9} fill="white" fontWeight="bold">
                     {selIdx + 1}
                   </text>
                 )}
-                <text x={station.x} y={station.y - 12} textAnchor="middle" fontSize={11}
-                  fill={isPending ? '#B45309' : '#0f172a'} fontFamily="sans-serif">
+                <text x={station.x} y={station.y - labelOffset} textAnchor="middle" fontSize={st.fontSize}
+                  fill={isPending ? '#B45309' : LABEL_COLOR} fontFamily="sans-serif">
                   {station.name}
                 </text>
               </g>
