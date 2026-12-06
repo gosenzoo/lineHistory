@@ -30,6 +30,9 @@ const paramSettings = {
   // 次の描画開始地点までカメラが移動するのを待つ最大時間 (ms)。これを超えたら着く前に描き始める
   cameraTravelMaxMs: 6000,
 
+  // カメラが描画開始地点に着いてから、アニメーションを始めるまでの間 (ms)
+  eventStartDelayMs: 400,
+
   // イベント間の待ち時間 ── アニメーション完了後、次に進むまで (ms)
   pauseAfterAnimMs: 1200,
 

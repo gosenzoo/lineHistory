@@ -108,7 +108,9 @@ interface RunMetric {
 interface LineAnim {
   kind: AnimKind
   lineId: string
-  started: boolean           // カメラが開始地点に着いて描画が始まったか
+  started: boolean           // カメラが開始地点に着いて(一拍置いて)アニメーションが始まったか
+  arrivedAt?: number         // カメラが開始地点に着いた時刻
+  upgradeStationIds: Set<string>   // この線が届くことで通常駅 → 乗換駅に変わる駅
   createdAt: number
   startTime: number          // 描画を始めた時刻(started 後に有効)
   totalLength: number
@@ -222,6 +224,14 @@ export default function MapView({
     const tt = Math.max(0, t)
     dot?.setAttribute('transform', scaleTransform(pos.x, pos.y, Math.max(0, easeOutBack(tt))))   // 丸は「ポン」と出る
     if (label) label.style.opacity = String(tt)                                                   // 駅名はフェードイン
+  }
+
+  // 乗換駅の印(黒縁の丸)だけを出し入れする。下には通常駅の丸があるので、t = 0 なら通常駅に見える
+  function setTransferT(sid: string, t: number, pos: Pos | undefined) {
+    const mark = stationRefs.current.get(sid)?.querySelector<SVGGElement>('[data-transfer]')
+    if (!mark) return
+    if (t >= 1 || !pos) mark.removeAttribute('transform')
+    else mark.setAttribute('transform', scaleTransform(pos.x, pos.y, Math.max(0, easeOutBack(Math.max(0, t)))))
   }
 
   // ── camera ───────────────────────────────────────────────────────────────────
@@ -351,7 +361,11 @@ export default function MapView({
         if (!anim.started) {
           const dist = Math.hypot(cam.x - anim.startPoint.x, cam.y - anim.startPoint.y)
           const arrived = dist < 0.04 * (vbW / cam.z) && Math.abs(cam.z - P.cameraZoom) < 0.08 * P.cameraZoom
-          if (arrived || now - anim.createdAt > P.cameraTravelMaxMs) {
+          if (anim.arrivedAt === undefined && (arrived || now - anim.createdAt > P.cameraTravelMaxMs)) {
+            anim.arrivedAt = now
+          }
+          // 着いてから一拍置いてアニメーションを始める
+          if (anim.arrivedAt !== undefined && now - anim.arrivedAt >= P.eventStartDelayMs) {
             anim.started = true
             anim.startTime = now
           } else {
@@ -406,6 +420,13 @@ export default function MapView({
           }
         }
 
+        // ── 通常駅 → 乗換駅: 線の先端が届く瞬間に変わり終わる(駅の出現と同じタイミング) ──
+        for (const sid of anim.upgradeStationIds) {
+          const at = anim.stationArriveAt.get(sid)
+          if (at === undefined) continue
+          setTransferT(sid, 1 - (at - lineElapsedRaw) / Math.max(1, P.stationArriveMs), anim.stationPositions.get(sid))
+        }
+
         // ── Completion ────────────────────────────────────────────────────────
         if (elapsed >= TOTAL_MS) {
           if (pathEl) {
@@ -420,6 +441,7 @@ export default function MapView({
           } else {
             for (const sid of anim.affectedStationIds) setStationT(sid, 1, undefined)
           }
+          for (const sid of anim.upgradeStationIds) setTransferT(sid, 1, undefined)
           lineAnimRef.current.delete(elemId)
         } else {
           anyActive = true
@@ -507,6 +529,7 @@ export default function MapView({
         }
         clearRuns(anim.kind === 'close' ? closingRunRefs.current.get(elemId) : runRefs.current.get(elemId))
         for (const sid of anim.affectedStationIds) setStationT(sid, 1, undefined)
+        for (const sid of anim.upgradeStationIds) setTransferT(sid, 1, undefined)
       }
       lineAnimRef.current = new Map()
       setClosingLines([])
@@ -517,6 +540,17 @@ export default function MapView({
 
     const newStationIds = new Set([...currentStationIds].filter(id => !prevStationIdsRef.current.has(id)))
     const now = performance.now()
+
+    // 直前は1路線だけが通っていて、今回2路線以上になる駅(通常駅 → 乗換駅)
+    const lineCount = (lines: Iterable<{ stationIds: string[] }>) => {
+      const m = new Map<string, number>()
+      for (const l of lines) for (const sid of new Set(l.stationIds)) m.set(sid, (m.get(sid) ?? 0) + 1)
+      return m
+    }
+    const prevCount = lineCount(prevLinesRef.current.values())
+    const nowCount  = lineCount(currentLines.values())
+    const upgradesOn = (ids: Iterable<string>) =>
+      new Set([...ids].filter(sid => prevCount.get(sid) === 1 && (nowCount.get(sid) ?? 0) >= 2))
 
     const hideStations = (ids: Iterable<string>, positions: Map<string, Pos>) => {
       for (const sid of ids) setStationT(sid, 0, positions.get(sid))
@@ -561,14 +595,15 @@ export default function MapView({
       }
 
       const lineNewStations  = new Set(al.stationIds.filter(id => newStationIds.has(id)))
-      const stationPositions = positionsOf(lineNewStations)
+      const upgradeStationIds = upgradesOn(al.stationIds)
+      const stationPositions = positionsOf([...lineNewStations, ...upgradeStationIds])
       const ids = al.stationIds
       const startStationId = animDirection === 'end' ? ids[ids.length - 1] : ids[0]
       const start = pathEl.getPointAtLength(0)
 
       const durationMs = drawDurationMs(totalLength)
       const anim: LineAnim = {
-        kind: 'open', lineId, started: false, createdAt: now, startTime: 0,
+        kind: 'open', lineId, started: false, createdAt: now, startTime: 0, upgradeStationIds,
         totalLength, durationMs, forwardPathD, reversed,
         existingLen: 0, extAnimFrom: 'junction', startStationId,
         ...leadFor(lineNewStations.has(startStationId)),
@@ -581,6 +616,7 @@ export default function MapView({
       applyLine(pathEl, anim, 0)
       applyRuns(anim, runRefs.current.get(lineId), visibleState(anim, 0).visible)
       hideStations(lineNewStations, stationPositions)
+      for (const sid of upgradeStationIds) setTransferT(sid, 0, stationPositions.get(sid))
       lineAnimRef.current.set(lineId, anim)
     }
 
@@ -626,13 +662,14 @@ export default function MapView({
       }
 
       const lineNewSts       = new Set(newStIds.filter(id => newStationIds.has(id)))
-      const stationPositions = positionsOf(lineNewSts)
+      const upgradeStationIds = upgradesOn(newStIds)
+      const stationPositions = positionsOf([...lineNewSts, ...upgradeStationIds])
       const startStationId   = animFrom === 'tip' ? tipId : junctionId   // junction is never "new", tip might be
       const start = pathEl.getPointAtLength(animFrom === 'tip' ? totalLength : existingLen)
 
       const durationMs = drawDurationMs(totalLength - existingLen)
       const anim: LineAnim = {
-        kind: 'extend', lineId, started: false, createdAt: now, startTime: 0,
+        kind: 'extend', lineId, started: false, createdAt: now, startTime: 0, upgradeStationIds,
         totalLength, durationMs, forwardPathD, reversed,
         existingLen, extAnimFrom: animFrom, startStationId,
         ...leadFor(lineNewSts.has(startStationId)),
@@ -645,6 +682,7 @@ export default function MapView({
       applyLine(pathEl, anim, 0)
       applyRuns(anim, runRefs.current.get(lineId), visibleState(anim, 0).visible)
       hideStations(lineNewSts, stationPositions)
+      for (const sid of upgradeStationIds) setTransferT(sid, 0, stationPositions.get(sid))
       lineAnimRef.current.set(lineId, anim)
     }
 
@@ -736,7 +774,7 @@ export default function MapView({
       const start = pathEl.getPointAtLength(totalLength)
 
       const anim: LineAnim = {
-        kind: 'close', lineId: cl.lineId, started: false, createdAt: now, startTime: 0,
+        kind: 'close', lineId: cl.lineId, started: false, createdAt: now, startTime: 0, upgradeStationIds: new Set(),
         totalLength, durationMs: drawDurationMs(totalLength),
         forwardPathD: cl.pathD, reversed: false,
         existingLen: 0, extAnimFrom: 'junction',
@@ -837,7 +875,13 @@ export default function MapView({
             <g key={station.id}
               ref={el => { if (el) stationRefs.current.set(station.id, el); else stationRefs.current.delete(station.id) }}>
               <g data-dot>
-                <StationDot x={station.x} y={station.y} transfer={transfer} color={stationColor(station.id)} style={st} />
+                {/* 通常駅の丸。乗換駅ではその上に乗換の印を重ねる(印だけを出し入れできるようにするため) */}
+                <StationDot x={station.x} y={station.y} transfer={false} color={stationColor(station.id)} style={st} />
+                {transfer && (
+                  <g data-transfer>
+                    <StationDot x={station.x} y={station.y} transfer color={stationColor(station.id)} style={st} />
+                  </g>
+                )}
               </g>
               <g data-label>
                 <StationLabel x={station.x} y={station.y} name={station.name} reading={station.reading} transfer={transfer} style={st} />

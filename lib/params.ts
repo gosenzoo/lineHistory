@@ -35,6 +35,8 @@ export const PARAM_FIELDS: ParamField[] = [
     help: '次の描画開始地点へ移動する速さ(1秒あたり画面の横幅の何倍ぶんか)。路線スケールにも比例します' },
   { key: 'cameraTravelMaxMs', label: 'カメラ移動を待つ最大時間', unit: 'ms', min: 0, max: 20000, step: 500,
     help: 'これを超えたら、カメラが着く前でも描き始めます' },
+  { key: 'eventStartDelayMs', label: 'カメラ到着からアニメーション開始までの間', unit: 'ms', min: 0, max: 5000, step: 50,
+    help: '前のイベントからの画面移動が終わってから、アニメーションを始めるまでの一拍' },
   { key: 'pauseAfterAnimMs', label: 'イベント間の待ち時間', unit: 'ms', min: 0, max: 10000, step: 100,
     help: 'アニメーションが終わってから、次のイベントに進むまでの時間' },
   { key: 'yearDurationMs', label: '路線の動きがない年の表示時間', unit: 'ms', min: 50, max: 5000, step: 50,
