@@ -2,7 +2,7 @@
 
 import { useRef, useState } from 'react'
 import type { RailwayData } from '@/lib/types'
-import { computeFullMapState, stationsAt } from '@/lib/engine'
+import { computeFullMapState, stationsAt, geometriesAt } from '@/lib/engine'
 import { buildLinePoints, lineRuns } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle } from '@/lib/mapStyle'
@@ -41,6 +41,7 @@ export default function StationLabelEditor({ data, selectedId, onSelect, onUpdat
 
   // 廃止済みも含む全路線・全駅を、最新の駅名で描く
   const mapState = computeFullMapState(data.lines, data.events)
+  const geometries = geometriesAt(data)   // 路線の形は、すべてのイベントを適用したもの
   const stations = stationsAt(data.stations, data.events)
   const stationMap = new Map(stations.map(s => [s.id, s]))
   const st = getMapStyle(data.styleScale)
@@ -130,7 +131,7 @@ export default function StationLabelEditor({ data, selectedId, onSelect, onUpdat
 
         <g style={{ pointerEvents: 'none' }}>
           {mapState.activeLines.map(({ line, stationIds }) => {
-            const geo = data.geometries.find(g => g.lineId === line.id)
+            const geo = geometries.find(g => g.lineId === line.id)
             return (
               <LineStroke key={line.id} runs={lineRuns(buildLinePoints(stationIds, stationMap, geo), st.scale)}
                 color={line.color} style={st} />

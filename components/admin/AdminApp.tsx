@@ -5,11 +5,10 @@ import Link from 'next/link'
 import type { RailwayData, RailwayEvent, BackgroundImage } from '@/lib/types'
 import { loadData, saveData, resetData } from '@/lib/store'
 import { deleteEvent, eventsRemovedWith } from '@/lib/cleanup'
-import { computeFullMapState, stationsAt } from '@/lib/engine'
+import { computeFullMapState, stationsAt, geometriesAt } from '@/lib/engine'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import EventWizard from './EventWizard'
 import EventEditor from './EventEditor'
-import PathEditor from './PathEditor'
 import CanvasEditor from './CanvasEditor'
 import MapEditor from './MapEditor'
 import StationLabelEditor from './StationLabelEditor'
@@ -22,7 +21,8 @@ const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
   line_close:      { label: '廃線',      cls: 'bg-red-900 text-red-200' },
   station_close:   { label: '廃駅',      cls: 'bg-orange-900 text-orange-200' },
   section_close:   { label: '区間廃止',  cls: 'bg-red-900 text-red-200' },
-  station_rename:  { label: '駅名変更',  cls: 'bg-sky-900 text-sky-200' },
+  station_change:  { label: '駅の変更',  cls: 'bg-sky-900 text-sky-200' },
+  line_style_change: { label: 'タイプ変更', cls: 'bg-amber-900 text-amber-200' },
   section_replace: { label: '区間改編',  cls: 'bg-purple-800 text-purple-200' },
 }
 
@@ -444,6 +444,7 @@ export default function AdminApp() {
                   onSave={handleEditorSave}
                   onCancel={closeEventForm}
                   mapHost={mapHost}
+                  defaultTension={animParams.defaultTension}
                 />
               </div>
             </>
@@ -513,39 +514,49 @@ export default function AdminApp() {
             </>
           )}
 
-          {/* Lines tab */}
+          {/* 路線タブ: 路線名・色・記号の編集(路線の形と路線タイプは、イベントの編集で決める) */}
           {leftTab === 'lines' && (
             <div className="flex-1 overflow-y-auto divide-y divide-slate-700/50">
               {data.lines.length === 0 ? (
                 <p className="text-slate-500 text-sm p-4">路線がありません</p>
               ) : (
                 data.lines.filter(l => !l.parentLineId).map(line => {
-                  const wpCount = data.geometries.find(g => g.lineId === line.id)
-                    ?.segments.reduce((n, s) => n + s.waypoints.length, 0) ?? 0
+                  // 一部廃止で分かれた残り側の路線にも、同じ変更を写す
+                  const update = (patch: { name?: string; color?: string; badge?: string }) =>
+                    handleDataUpdate({
+                      ...data,
+                      lines: data.lines.map(l => (l.id === line.id || l.parentLineId === line.id ? { ...l, ...patch } : l)),
+                    })
+                  const inputCls = 'bg-slate-700 text-white text-sm rounded px-2 py-1 border border-slate-600 focus:border-blue-400 outline-none'
                   return (
                     <div
                       key={line.id}
-                      onClick={() => setEditingLineId(id => (id === line.id ? '' : line.id))}
-                      className={`px-4 py-3 flex items-center gap-3 cursor-pointer transition-colors
-                        ${editingLineId === line.id ? 'bg-slate-700/60' : 'hover:bg-slate-800/50'}`}
+                      onClick={() => setEditingLineId(line.id)}
+                      className={`px-4 py-2 flex items-center gap-2 ${editingLineId === line.id ? 'bg-slate-700/60' : ''}`}
                     >
-                      <span className="w-4 h-4 rounded-full shrink-0" style={{ background: line.color }} />
-                      <div className="flex-1 min-w-0">
-                        <p className="text-sm text-white truncate">{line.name}</p>
-                        <p className="text-xs text-slate-500">WP: {wpCount}個</p>
-                      </div>
-                      <span
-                        className={`text-xs px-2 py-1 rounded shrink-0 transition-colors
-                          ${editingLineId === line.id
-                            ? 'bg-blue-600 text-white'
-                            : 'bg-slate-700 text-slate-300'}`}
-                      >
-                        {editingLineId === line.id ? '編集中' : 'パス編集'}
-                      </span>
+                      <input
+                        type="color" value={line.color} aria-label="路線色"
+                        onChange={e => update({ color: e.target.value })}
+                        className="w-8 h-8 rounded cursor-pointer bg-transparent border border-slate-600 shrink-0"
+                      />
+                      <input
+                        type="text" value={line.name} aria-label="路線名" placeholder="路線名"
+                        onChange={e => update({ name: e.target.value })}
+                        className={`${inputCls} flex-1 min-w-0`}
+                      />
+                      <input
+                        type="text" maxLength={4} value={line.badge ?? ''} aria-label="路線記号"
+                        placeholder={[...line.name][0] ?? '記号'} title="路線記号(凡例・タイトルのバッジに出る)"
+                        onChange={e => update({ badge: e.target.value || undefined })}
+                        className={`${inputCls} w-14 shrink-0`}
+                      />
                     </div>
                   )
                 })
               )}
+              <p className="text-xs text-slate-500 leading-relaxed p-4">
+                路線の形(曲がり点)と路線タイプは、その区間ができるイベント(開業・延伸など)の「編集」で設定します。
+              </p>
             </div>
           )}
 
@@ -583,7 +594,7 @@ export default function AdminApp() {
           )}
 
           <div className="px-4 py-3 border-t border-slate-700 text-xs text-slate-500 shrink-0">
-            <p>駅: {data.stations.length}件 ／ ジオメトリ: {data.geometries.length}路線</p>
+            <p>駅: {data.stations.length}件 ／ 路線: {data.lines.filter(l => !l.parentLineId).length}件</p>
           </div>
         </aside>
 
@@ -607,20 +618,21 @@ export default function AdminApp() {
             <MapEditor
               stations={stationsAt(data.stations, data.events)} pendingStations={[]}
               mapState={computeFullMapState(data.lines, data.events)}
-              geometries={data.geometries}
+              geometries={geometriesAt(data)}
               mode="readonly" selectedIds={[]}
               canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
             />
           )}
 
-          {/* 路線タブ: パス編集(路線未選択なら全路線を通常色で表示) */}
+          {/* 路線タブ: 全路線を表示し、選択中の路線を強調する */}
           {leftTab === 'lines' && (
-            <PathEditor
-              key={editingLineId}
-              data={data}
-              lineId={editingLineId}
-              onLineChange={setEditingLineId}
-              onUpdate={handleDataUpdate}
+            <MapEditor
+              stations={stationsAt(data.stations, data.events)} pendingStations={[]}
+              mapState={computeFullMapState(data.lines, data.events)}
+              geometries={geometriesAt(data)}
+              mode="readonly" selectedIds={[]}
+              highlightLineId={data.lines.some(l => l.id === editingLineId) ? editingLineId : undefined}
+              canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
             />
           )}
 

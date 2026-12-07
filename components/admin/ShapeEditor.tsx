@@ -1,8 +1,8 @@
 'use client'
 
 import { useState, useRef, useEffect } from 'react'
-import type { RailwayData, LineSegmentGeometry, LineGeometry, LineStyleKind } from '@/lib/types'
-import { computeFullMapState, stationsAt } from '@/lib/engine'
+import type { Station, MapState, LineSegmentGeometry, LineGeometry, LineStyleKind, CanvasExpansion, BackgroundImage } from '@/lib/types'
+import { LINE_STYLE_KINDS, LINE_STYLE_LABELS } from '@/lib/types'
 import { buildLinePoints, lineRuns } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle } from '@/lib/mapStyle'
@@ -28,14 +28,25 @@ interface SelectedWP {
   wpIdx: number
 }
 
+// 編集できる駅間(どの路線のものかを必ず持つ)
+export type EditSegment = LineSegmentGeometry & { lineId: string }
+
 interface Props {
-  data: RailwayData
-  lineId: string                       // 編集中の路線('' = 未選択)
-  onLineChange: (lineId: string) => void
-  onUpdate: (data: RailwayData) => void
+  stations: Station[]            // イベントの時点の駅
+  mapState: MapState             // イベントの時点の路線
+  geometries: LineGeometry[]     // イベントの時点の路線の形(編集中の内容を反映したもの)
+  segments: EditSegment[]        // このイベントで新しくできる駅間(= 形と路線タイプを編集できる駅間)
+  onSegmentChange: (seg: EditSegment) => void
+  defaultTension: number         // 曲がり点を追加したときの丸みの初期値
+  canvas?: CanvasExpansion
+  styleScale?: number
+  backgrounds?: BackgroundImage[]
 }
 
-export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Props) {
+// イベントで新しくできる駅間の形(曲がり点)と路線タイプを編集する地図
+export default function ShapeEditor({
+  stations, mapState, geometries, segments, onSegmentChange, defaultTension, canvas, styleScale, backgrounds,
+}: Props) {
   const [dragState, setDragState] = useState<DragState | null>(null)
   const [selectedWP, setSelectedWP] = useState<SelectedWP | null>(null)
   // 線種を設定するために選択した駅間(その始点側の駅をクリックして選ぶ)
@@ -44,44 +55,18 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
   const dragMovedRef = useRef(false)
   const dragStartRef = useRef({ x: 0, y: 0 })   // ドラッグ開始時のポインタ位置(画面px)
 
-  // 廃止済みも含む全路線を描く
-  const mapState = computeFullMapState(data.lines, data.events)
-  const stations = stationsAt(data.stations, data.events)   // 最新の駅名で表示
   const stationMap = new Map(stations.map(s => [s.id, s]))
 
   // 駅・路線の見た目は描画画面と同じ
-  const st = getMapStyle(data.styleScale)
+  const st = getMapStyle(styleScale)
   const su = stationUnits(stations, mapState.activeLines)   // 乗換駅のまとまり
   const activeStations = stations.filter(s => mapState.activeStationIds.has(s.id))
+  const editLineIds = new Set(segments.map(s => s.lineId))
 
-  const selectedActiveLine = mapState.activeLines.find(al => al.line.id === lineId)
-  const selectedLine = data.lines.find(l => l.id === lineId)
-  const currentGeo = data.geometries.find(g => g.lineId === lineId)
-
-  function getSegments(): LineSegmentGeometry[] {
-    if (!selectedActiveLine) return []
-    const ids = selectedActiveLine.stationIds
-    return ids.slice(0, -1).map((fromId, i) => {
-      const toId = ids[i + 1]
-      return currentGeo?.segments.find(s => s.fromStationId === fromId && s.toStationId === toId)
-        ?? { fromStationId: fromId, toStationId: toId, waypoints: [] }
-    })
-  }
-
-  function saveGeo(partial: Partial<Omit<LineGeometry, 'lineId'>>) {
-    const geo: LineGeometry = { ...currentGeo, lineId, segments: currentGeo?.segments ?? [], ...partial }
-    // 一部廃止で分かれた残り側の路線にも、同じパス設定を写す
-    const childIds = data.lines.filter(l => l.parentLineId === lineId).map(l => l.id)
-    const newGeos: LineGeometry[] = [
-      ...data.geometries.filter(g => g.lineId !== lineId && !childIds.includes(g.lineId)),
-      geo,
-      ...childIds.map(id => ({ ...geo, lineId: id })),
-    ]
-    onUpdate({ ...data, geometries: newGeos })
-  }
-
-  function saveSegments(segments: LineSegmentGeometry[]) {
-    saveGeo({ segments })
+  // 駅間 segIdx を書き換える
+  function updateSeg(segIdx: number, fn: (seg: EditSegment) => EditSegment) {
+    const seg = segments[segIdx]
+    if (seg) onSegmentChange(fn(seg))
   }
 
   function toSVGCoords(e: { clientX: number; clientY: number }): { x: number; y: number } {
@@ -98,14 +83,13 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
     e.stopPropagation()
     if (panZoom.wasGesturing()) return
     const coords = toSVGCoords(e)
-    const segs = getSegments()
-    setSelectedWP(null)
-    saveSegments(segs.map((seg, si) => {
-      if (si !== segIdx) return seg
+    setSelectedSeg(null)
+    setSelectedWP({ segIdx, wpIdx: insertIdx })   // 追加した曲がり点を選択しておく(すぐ丸みを調整できる)
+    updateSeg(segIdx, seg => {
       const wps = [...seg.waypoints]
-      wps.splice(insertIdx, 0, { ...coords, tension: 1.0 })
+      wps.splice(insertIdx, 0, { ...coords, tension: defaultTension })
       return { ...seg, waypoints: wps }
-    }))
+    })
   }
 
   function handleWpPointerDown(e: React.PointerEvent, segIdx: number, wpIdx: number) {
@@ -126,13 +110,11 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
     }
     dragMovedRef.current = true
     const coords = toSVGCoords(e)
-    const segs = getSegments()
-    saveSegments(segs.map((seg, si) => {
-      if (si !== dragState.segmentIdx) return seg
+    updateSeg(dragState.segmentIdx, seg => {
       const wps = [...seg.waypoints]
       wps[dragState.waypointIdx] = { ...wps[dragState.waypointIdx], ...coords }
       return { ...seg, waypoints: wps }
-    }))
+    })
   }
 
   function handleSVGPointerUp() {
@@ -155,55 +137,31 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
 
   function deleteWaypoint(segIdx: number, wpIdx: number) {
     setSelectedWP(null)
-    const segs = getSegments()
-    saveSegments(segs.map((seg, si) => {
-      if (si !== segIdx) return seg
-      return { ...seg, waypoints: seg.waypoints.filter((_, i) => i !== wpIdx) }
-    }))
+    updateSeg(segIdx, seg => ({ ...seg, waypoints: seg.waypoints.filter((_, i) => i !== wpIdx) }))
   }
 
   // 中間点から先の線種(undefined = 手前から継続)
   function setWpStyle(segIdx: number, wpIdx: number, style: LineStyleKind | undefined) {
-    const segs = getSegments()
-    saveSegments(segs.map((seg, si) => {
-      if (si !== segIdx) return seg
-      return { ...seg, waypoints: seg.waypoints.map((wp, wi) => (wi === wpIdx ? { ...wp, style } : wp)) }
-    }))
+    updateSeg(segIdx, seg => ({ ...seg, waypoints: seg.waypoints.map((wp, wi) => (wi === wpIdx ? { ...wp, style } : wp)) }))
   }
 
   // 駅間の始点側の線種
   function setSegStyle(segIdx: number, style: LineStyleKind) {
-    const segs = getSegments()
-    saveSegments(segs.map((seg, si) => (si === segIdx ? { ...seg, style } : seg)))
+    updateSeg(segIdx, seg => ({ ...seg, style }))
   }
 
   function handleTensionChange(segIdx: number, wpIdx: number, tension: number) {
-    const segs = getSegments()
-    saveSegments(segs.map((seg, si) => {
-      if (si !== segIdx) return seg
-      return {
-        ...seg,
-        waypoints: seg.waypoints.map((wp, wi) =>
-          wi === wpIdx ? { ...wp, tension } : wp
-        ),
-      }
-    }))
+    updateSeg(segIdx, seg => ({ ...seg, waypoints: seg.waypoints.map((wp, wi) => (wi === wpIdx ? { ...wp, tension } : wp)) }))
   }
 
-  const segments = getSegments()
   const selectedWpData = selectedWP
     ? segments[selectedWP.segIdx]?.waypoints[selectedWP.wpIdx] ?? null
     : null
 
-  const ids        = selectedActiveLine?.stationIds ?? []
-  const startStName = stationMap.get(ids[0])?.name ?? '始点'
-  const endStName   = stationMap.get(ids[ids.length - 1])?.name ?? '終点'
-  const currentDir  = currentGeo?.animDirection ?? 'start'
-
-  const vbX = -(data.canvas?.left ?? 0)
-  const vbY = -(data.canvas?.top ?? 0)
-  const vbW = VB_W + (data.canvas?.left ?? 0) + (data.canvas?.right ?? 0)
-  const vbH = VB_H + (data.canvas?.top ?? 0) + (data.canvas?.bottom ?? 0)
+  const vbX = -(canvas?.left ?? 0)
+  const vbY = -(canvas?.top ?? 0)
+  const vbW = VB_W + (canvas?.left ?? 0) + (canvas?.right ?? 0)
+  const vbH = VB_H + (canvas?.top ?? 0) + (canvas?.bottom ?? 0)
 
   // 2本指での移動・拡大縮小。始まったら進行中のドラッグは取り消す
   const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, {
@@ -232,59 +190,6 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
   return (
     <div className="h-full flex flex-col text-slate-200">
 
-      {/* ── Top bar ─────────────────────────────────── */}
-      <div className="shrink-0 bg-slate-900 border-b border-slate-700 px-4 py-3 flex flex-col gap-2">
-        <div className="flex items-center gap-3">
-          {/* Line selector */}
-          <select
-            value={lineId}
-            onChange={e => onLineChange(e.target.value)}
-            className="flex-1 bg-slate-700 text-white text-sm rounded px-3 py-1.5 border border-slate-600 focus:border-blue-400 outline-none"
-          >
-            <option value="">路線を選択...</option>
-            {data.lines.filter(l => !l.parentLineId).map(l => (
-              <option key={l.id} value={l.id}>{l.name}</option>
-            ))}
-          </select>
-
-          {/* 路線記号(凡例・タイトルのバッジに出る) */}
-          {selectedLine && (
-            <label className="flex items-center gap-1.5 shrink-0 text-xs text-slate-400">
-              記号
-              <input
-                type="text" maxLength={4}
-                value={selectedLine.badge ?? ''}
-                placeholder={[...selectedLine.name][0] ?? ''}
-                onChange={e => onUpdate({
-                  ...data,
-                  lines: data.lines.map(l => (l.id === selectedLine.id || l.parentLineId === selectedLine.id ? { ...l, badge: e.target.value || undefined } : l)),
-                })}
-                className="w-14 bg-slate-700 text-white text-sm rounded px-2 py-1 border border-slate-600 focus:border-blue-400 outline-none"
-              />
-            </label>
-          )}
-
-          {/* Animation direction (shown when line is selected) */}
-          {lineId && (
-            <div className="flex gap-1 shrink-0">
-              {(['start', 'end'] as const).map(dir => (
-                <button
-                  key={dir}
-                  onClick={() => saveGeo({ animDirection: dir })}
-                  title={`アニメーション開始: ${dir === 'start' ? startStName : endStName}`}
-                  className={`text-xs px-2.5 py-1.5 rounded transition-colors
-                    ${currentDir === dir
-                      ? 'bg-blue-600 text-white'
-                      : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}
-                >
-                  {dir === 'start' ? startStName : endStName}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
       {/* ── Map (fills remaining height) ────────────── */}
       <div className="flex-1 min-h-0 relative">
         <svg
@@ -306,24 +211,17 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
           {/* キャンバス描画範囲 */}
           <rect x={vbX} y={vbY} width={vbW} height={vbH} fill={CANVAS_BG} />
 
-          <BackgroundImages images={data.backgrounds} />
+          <BackgroundImages images={backgrounds} />
 
-          {/* Other lines (dimmed) */}
+          {/* 路線(このイベントで形を編集できる路線以外は薄く) */}
           {mapState.activeLines.map(({ line, stationIds }) => {
-            if (line.id === lineId) return null
-            const geo = data.geometries.find(g => g.lineId === line.id)
+            const geo = geometries.find(g => g.lineId === line.id)
             const pts = buildLinePoints(stationIds, stationMap, geo)
             return (
               <LineStroke key={line.id} runs={lineRuns(pts, st.scale)} color={line.color} style={st}
-                opacity={lineId ? 0.2 : 1} />
+                opacity={editLineIds.size === 0 || editLineIds.has(line.id) ? 1 : 0.2} />
             )
           })}
-
-          {/* Selected line */}
-          {selectedActiveLine && (() => {
-            const pts = buildLinePoints(selectedActiveLine.stationIds, stationMap, currentGeo)
-            return <LineStroke runs={lineRuns(pts, st.scale)} color={selectedLine?.color ?? '#60A5FA'} style={st} />
-          })()}
 
           {/* All active stations */}
           <TransferMarks units={su.units} stationMap={stationMap} style={st} />
@@ -331,16 +229,16 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
             const transfer = su.isTransfer(s.id)
             return (
               <g key={s.id} style={{ pointerEvents: 'none' }}>
-                {!transfer && <StationDot x={s.x} y={s.y} color={su.color(s.id) ?? '#334155'} style={st} />}
+                {!transfer && <StationDot x={s.x} y={s.y} color={su.color(s.id) ?? '#334155'} style={st} suspended={s.suspended} />}
                 {su.showsLabel(s.id) && (
-                  <StationLabel x={s.x} y={s.y} name={s.name} reading={s.reading} transfer={transfer} style={st} shift={s.labelOffset} />
+                  <StationLabel x={s.x} y={s.y} name={s.name} reading={s.reading} transfer={transfer} style={st} shift={s.labelOffset} suspended={s.suspended} />
                 )}
               </g>
             )
           })}
 
           {/* Clickable subsegments + waypoint handles */}
-          {lineId && segments.map((seg, si) => {
+          {segments.map((seg, si) => {
             const fromPos = stationMap.get(seg.fromStationId)
             const toPos = stationMap.get(seg.toStationId)
             if (!fromPos || !toPos) return null
@@ -417,7 +315,7 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
           })}
 
           {/* 選択中の路線の駅: クリックで「この駅から先の線種」を設定する */}
-          {lineId && segments.map((seg, si) => {
+          {segments.map((seg, si) => {
             const from = stationMap.get(seg.fromStationId)
             if (!from) return null
             const isSel = selectedSeg === si
@@ -469,8 +367,7 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
           }
           const styleOptions: { value: LineStyleKind | undefined; label: string; wpOnly?: boolean }[] = [
             { value: undefined, label: '手前から継続', wpOnly: true },
-            { value: 'normal',  label: '通常の線' },
-            { value: 'cased',   label: '枠線(中が白)' },
+            ...LINE_STYLE_KINDS.map(k => ({ value: k, label: LINE_STYLE_LABELS[k] })),
           ]
           const setTension = (v: number) => { if (selectedWP) handleTensionChange(selectedWP.segIdx, selectedWP.wpIdx, v) }
           return (
@@ -478,7 +375,7 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
               {/* 線種(ここから先) */}
               <div className={`flex items-center gap-4 pb-2 mb-2 border-b border-slate-700 transition-opacity ${styleTarget ? '' : 'opacity-40'}`}>
                 <div className="shrink-0 w-28">
-                  <p className="text-xs text-slate-400 mb-0.5">ここから先の線種</p>
+                  <p className="text-xs text-slate-400 mb-0.5">ここから先の路線タイプ</p>
                   <p className="text-xs text-slate-500 truncate">
                     {styleTarget === 'wp' ? '選択中の中間点から'
                       : styleTarget === 'seg' && seg ? `${stationMap.get(seg.fromStationId)?.name ?? '駅'} から`
@@ -528,7 +425,8 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
                 </div>
                 <button
                   disabled={!active}
-                  onClick={() => setTension(1.0)}
+                  onClick={() => setTension(defaultTension)}
+                  title={`デフォルト曲率 (${defaultTension.toFixed(1)}) に戻す`}
                   className="text-xs text-slate-400 enabled:hover:text-white shrink-0"
                 >
                   リセット
@@ -552,7 +450,7 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
                         ? 'bg-cyan-600 text-white'
                         : 'bg-slate-700 text-slate-300 enabled:hover:bg-slate-600'}`}
                   >
-                    {v === 1.0 ? '1.0 (標準)' : v.toFixed(1)}
+                    {v.toFixed(1)}
                   </button>
                 ))}
               </div>
@@ -564,13 +462,13 @@ export default function PathEditor({ data, lineId, onLineChange, onUpdate }: Pro
         {/* Operation hints + WP count */}
         <div className="flex items-center justify-between gap-4">
           <p className="text-xs text-slate-500 leading-relaxed">
-            路線上クリック: 中間点追加　／　中間点クリック: 選択(丸み・線種・削除)　／　駅クリック: その駅から先の線種　／　ドラッグ: 移動
+            {segments.length === 0
+              ? 'このイベントで新しくできる駅間はありません'
+              : '路線上クリック: 曲がり点を追加　／　曲がり点クリック: 選択(丸み・路線タイプ・削除)　／　駅クリック: その駅から先の路線タイプ　／　ドラッグ: 移動'}
           </p>
-          {lineId && (
-            <p className="text-xs text-slate-500 shrink-0">
-              WP: {segments.reduce((n, s) => n + s.waypoints.length, 0)}個
-            </p>
-          )}
+          <p className="text-xs text-slate-500 shrink-0">
+            曲がり点: {segments.reduce((n, s) => n + s.waypoints.length, 0)}個
+          </p>
         </div>
       </div>
     </div>

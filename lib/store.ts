@@ -1,6 +1,7 @@
 import type { RailwayData, RailwayEvent, BackgroundImage } from './types'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from './data'
 import { cleanupLoadedData } from './cleanup'
+import { migrateData } from './migrate'
 
 const STORAGE_KEY = 'railway-data-v1'
 
@@ -42,7 +43,7 @@ export function loadData(): RailwayData {
     if (raw) {
       // background: 画像が1枚だった頃の旧形式
       const parsed = JSON.parse(raw) as Partial<RailwayData> & { background?: Omit<BackgroundImage, 'id'> }
-      return cleanupLoadedData({
+      return cleanupLoadedData(migrateData({
         stations:   parsed.stations   ?? defaultData().stations,
         lines:      parsed.lines      ?? defaultData().lines,
         events:     parsed.events     ? migrateEvents(parsed.events as RailwayEvent[]) : defaultData().events,
@@ -51,7 +52,7 @@ export function loadData(): RailwayData {
           ?? (parsed.background ? [{ ...parsed.background, id: 'bg-legacy' }] : []),
         canvas:     parsed.canvas,
         styleScale: parsed.styleScale,
-      })
+      }))
     }
   } catch {}
   return defaultData()

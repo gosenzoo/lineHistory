@@ -1,11 +1,14 @@
 // 路線図の見た目(描画画面・編集画面で共通)
+import type { LineRun } from './geometry'
+
+export const LINE_WIDTH_BASE = 7.5   // 路線スケール 1 のときの路線の太さ
 
 export interface MapStyle {
   scale: number            // 路線全体のスケール(操作用の印や丸みの基準にも掛ける)
   lineWidth: number        // 路線の太さ
   casedInnerWidth: number  // 枠線(cased)の白抜き部分の太さ
-  stationR: number         // 通常駅の半径(線の幅の内側に収まる白丸)
-  stationStroke: number    // 通常駅の縁取り(路線色)の太さ
+  stationR: number         // 通常駅の丸(路線色)の半径。直径が路線の太さ
+  stationStroke: number    // 通常駅の白枠の太さ(丸の外側に付く)
   transferR: number        // 乗換駅の半径
   transferStroke: number   // 乗換駅の縁取りの幅
   fontSize: number         // 駅名の文字サイズ
@@ -19,25 +22,57 @@ export const TRANSFER_STROKE = '#111827'
 export const LABEL_COLOR     = '#111827'
 export const READING_COLOR   = '#374151'
 export const CASED_INNER     = 'white'
+export const SUSPENDED_COLOR = '#9ca3af'   // 休止線・休止駅の灰色
 // 駅名などの書体: 英数字は DIN 系、日本語は太めのゴシック (app/layout.tsx で読み込み)
 export const MAP_FONT = 'var(--font-barlow), var(--font-noto-jp), "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif'
 
 // scale: 路線全体のスケール(RailwayData.styleScale)。線・駅・文字をまとめて拡大縮小する
 export function getMapStyle(scale?: number): MapStyle {
   const s = scale && scale > 0 ? scale : 1
-  const lineWidth = 7.5 * s
+  const lineWidth = LINE_WIDTH_BASE * s
   return {
     scale: s,
     lineWidth,
     casedInnerWidth: lineWidth * 0.5,
-    stationR: lineWidth * 0.3,
-    stationStroke: lineWidth * 0.12,
+    stationR: lineWidth * 0.5,
+    stationStroke: lineWidth * 0.18,
     transferR: lineWidth * 0.72,
     transferStroke: lineWidth * 0.3,
     fontSize: 13 * s,
     readingSize: 7.5 * s,
-    labelOffsetSingle: 8 * s,
+    labelOffsetSingle: 9 * s,
     labelOffsetTransfer: 10.5 * s,
+  }
+}
+
+// 線1本ぶんの描画(重ねる順)。路線タイプごとの見た目はここで決める
+export interface StrokeLayer {
+  d: string
+  stroke: string
+  width: number
+  cap: 'round' | 'butt'
+}
+
+export function runLayers(run: LineRun, color: string, st: MapStyle): StrokeLayer[] {
+  const w = st.lineWidth
+  switch (run.style) {
+    case 'cased':
+      return [
+        { d: run.d, stroke: color, width: w, cap: 'round' },
+        { d: run.d, stroke: CASED_INNER, width: st.casedInnerWidth, cap: 'butt' },
+      ]
+    case 'thin':
+      return [{ d: run.d, stroke: color, width: w / 2, cap: 'round' }]
+    case 'suspended':
+      return [{ d: run.d, stroke: SUSPENDED_COLOR, width: w, cap: 'round' }]
+    case 'partial':
+      // 中心軸を境に、片側が休止線の灰色・もう片側が路線色(灰色の線の上に、半分の太さの路線色を片側へ寄せて重ねる)
+      return [
+        { d: run.d, stroke: SUSPENDED_COLOR, width: w, cap: 'round' },
+        { d: run.side ?? run.d, stroke: color, width: w / 2, cap: 'butt' },
+      ]
+    default:
+      return [{ d: run.d, stroke: color, width: w, cap: 'round' }]
   }
 }
 

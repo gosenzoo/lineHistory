@@ -31,12 +31,12 @@ export default function ParamsDialog({ params, onChange, onClose }: Props) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
       <div
-        role="dialog" aria-modal="true" aria-label="アニメーション設定"
+        role="dialog" aria-modal="true" aria-label="パラメータ設定"
         className="w-full max-w-xl max-h-full flex flex-col bg-slate-900 text-slate-200 border border-slate-700 rounded-xl shadow-2xl"
         onClick={e => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-5 py-3 border-b border-slate-700 shrink-0">
-          <h2 className="font-bold">アニメーション設定</h2>
+          <h2 className="font-bold">パラメータ設定</h2>
           <button onClick={onClose} aria-label="閉じる" className="text-slate-400 hover:text-white text-sm">✕</button>
         </div>
 
@@ -86,7 +86,7 @@ export default function ParamsDialog({ params, onChange, onClose }: Props) {
           >
             すべて既定値に戻す
           </button>
-          <p className="text-xs text-slate-500">変更はすぐ保存され、次のアニメーションから反映されます</p>
+          <p className="text-xs text-slate-500">変更はすぐ保存されます</p>
           <button onClick={onClose} className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white">閉じる</button>
         </div>
       </div>

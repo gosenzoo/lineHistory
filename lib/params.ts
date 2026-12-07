@@ -30,7 +30,7 @@ export const PARAM_FIELDS: ParamField[] = [
   { key: 'stationArriveMs', label: '途中・終点駅が出現する時間', unit: 'ms', min: 0, max: 2000, step: 50,
     help: '線の先端が駅に届いた瞬間に、ちょうど出現し終わります' },
   { key: 'cameraZoom', label: 'カメラの拡大率', unit: '倍', min: 1, max: 20, step: 0.1,
-    help: '再生中の拡大率(1 = キャンバス全体)。描画中の線の先端を追いかけます' },
+    help: '路線スケール 1 のときの再生中の拡大率(1 = キャンバス全体)。実際の拡大率は「この値 ÷ 路線スケール」になり、描画中の線の先端を追いかけます' },
   { key: 'cameraTravelSpeed', label: 'イベント切り替え時のカメラ移動の速さ', unit: '画面幅/秒', min: 0.1, max: 10, step: 0.1,
     help: '次の描画開始地点へ移動する速さ(1秒あたり画面の横幅の何倍ぶんか)。路線スケールにも比例します' },
   { key: 'cameraTravelMaxMs', label: 'カメラ移動を待つ最大時間', unit: 'ms', min: 0, max: 20000, step: 500,
@@ -41,6 +41,8 @@ export const PARAM_FIELDS: ParamField[] = [
     help: 'アニメーションが終わってから、次のイベントに進むまでの時間' },
   { key: 'yearDurationMs', label: '路線の動きがない年の表示時間', unit: 'ms', min: 50, max: 5000, step: 50,
     help: '開業・廃止などがない年を表示しておく時間' },
+  { key: 'defaultTension', label: '曲がり点のデフォルト曲率', unit: '', min: 0, max: 3, step: 0.1,
+    help: 'イベント編集で曲がり点を追加したときに入る、曲がりの丸みの初期値(0 = 角、大きいほど丸い)' },
 ]
 
 export function loadParams(): AnimParams {

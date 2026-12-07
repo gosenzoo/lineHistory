@@ -4,9 +4,9 @@ import { useState, useCallback, useEffect, useMemo } from 'react'
 import Link from 'next/link'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import { loadData } from '@/lib/store'
-import { computeMapState, stationsAt } from '@/lib/engine'
+import { computeMapState, stationsAt, geometriesAt } from '@/lib/engine'
 import type { RailwayData, RailwayEvent, Line } from '@/lib/types'
-import MapView, { type SectionCloseHint } from './MapView'
+import MapView, { type SectionCloseHint, type StyleChangeHint } from './MapView'
 import Timeline from './Timeline'
 import EventLog from './EventLog'
 import ParamsDialog, { useAnimParams } from './ParamsDialog'
@@ -43,7 +43,8 @@ function buildPlaySteps(events: RailwayEvent[], minYear: number, maxYear: number
       const hasLineAnim = yearEvts.some(
         ev => ev.date === e.date && ev.orderIndex === e.orderIndex
           && (ev.type === 'line_open' || ev.type === 'line_extend' || ev.type === 'line_close' || ev.type === 'section_close'
-            || ev.type === 'station_rename')   // 駅名変更も、駅名のアニメーションが終わるまで待つ
+            || ev.type === 'line_style_change'
+            || ev.type === 'station_change')   // 駅の変更も、駅名・状態のアニメーションが終わるまで待つ
       )
       steps.push({ date: e.date, orderIndex: e.orderIndex, hasLineAnim })
     }
@@ -76,7 +77,8 @@ function LineBadge({ line, size = 28 }: { line: Line; size?: number }) {
 // イベントが対象とする路線
 function eventLineId(e: RailwayEvent): string | undefined {
   switch (e.type) {
-    case 'line_open': case 'line_extend': case 'line_close': case 'station_open': case 'section_close': return e.lineId
+    case 'line_open': case 'line_extend': case 'line_close': case 'station_open': case 'section_close':
+    case 'line_style_change': return e.lineId
     case 'section_replace': return e.oldLineId
     default: return undefined
   }
@@ -193,6 +195,17 @@ export default function RailwayApp() {
           : [])
     : []
 
+  // 今のステップで起きる「路線タイプの変更」(塗り替えアニメーションの区間を地図に伝える)
+  const styleChanges: StyleChangeHint[] = currentStep && currentStep.orderIndex !== undefined
+    ? data.events.flatMap(e =>
+        e.type === 'line_style_change' && e.date === currentStep.date && e.orderIndex === currentStep.orderIndex
+          ? [{ lineId: e.lineId, fromStationId: e.fromStationId, toStationId: e.toStationId }]
+          : [])
+    : []
+
+  // その時点の路線の形・路線タイプ(イベントから求める)
+  const geometries = currentStep ? geometriesAt(data, currentStep.date, currentStep.orderIndex) : data.geometries
+
   // 凡例: 現在ある路線を、最初に登場した順に並べる
   const legendLines = (() => {
     const firstSeen = new Map<string, number>()
@@ -241,7 +254,7 @@ export default function RailwayApp() {
           <MapView
             stations={currentStep ? stationsAt(data.stations, data.events, currentStep.date, currentStep.orderIndex) : data.stations}
             mapState={mapState}
-            geometries={data.geometries}
+            geometries={geometries}
             backgrounds={data.backgrounds}
             canvas={data.canvas}
             styleScale={data.styleScale}
@@ -249,6 +262,7 @@ export default function RailwayApp() {
             onAnimationsDone={handleAnimationsDone}
             showMinimap
             sectionCloses={sectionCloses}
+            styleChanges={styleChanges}
             animParams={params}
           />
 

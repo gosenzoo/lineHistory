@@ -7,6 +7,8 @@ export interface Station {
   // 別の座標にある駅と「同じ駅」として扱う場合の、相手の駅 ID。
   // 路線ごとに乗り入れる座標が違う乗換駅になり、両方の座標をつないだ大きな乗換駅アイコンで描く
   linkedTo?: string
+  // 休止中か。保存はせず、その時点までの「駅の変更」イベントから求める(stationsAt)
+  suspended?: boolean
   x: number
   y: number
 }
@@ -36,6 +38,9 @@ interface BaseEvent {
   date: string       // YYYY-MM-DD
   orderIndex: number // 同日内の順番 (0始まり)
   label: string
+  // このイベントで新しくできる駅間の形(中間点)と路線タイプ。
+  // 未指定の駅間は、直線(駅の追加・廃止でできた駅間は、元の駅間の形を引き継ぐ)
+  segments?: LineSegmentGeometry[]
 }
 
 export interface LineOpenEvent extends BaseEvent {
@@ -77,12 +82,24 @@ export interface SectionReplaceEvent extends BaseEvent {
   newLines: { lineId: string; stationIds: string[] }[]
 }
 
-// 駅名を変更する(この日以降、駅は新しい名前で表示される)
-export interface StationRenameEvent extends BaseEvent {
-  type: 'station_rename'
+export type StationStateKind = 'active' | 'suspended'   // 営業中 / 休止中
+
+// 駅の変更: 駅名の変更と、駅の状態(営業・休止)の変更。どちらか一方だけでもよい
+export interface StationChangeEvent extends BaseEvent {
+  type: 'station_change'
   stationId: string
-  newName: string
-  newReading?: string
+  newName?: string                 // 指定すると、この日以降は新しい駅名で表示される
+  newReading?: string              // newName を指定したときの読み
+  newState?: StationStateKind      // 指定すると、この日以降の駅の状態が変わる
+}
+
+// 路線の一部区間(fromStationId〜toStationId)の路線タイプを変更する
+export interface LineStyleChangeEvent extends BaseEvent {
+  type: 'line_style_change'
+  lineId: string
+  fromStationId: string
+  toStationId: string
+  style: LineStyleKind
 }
 
 // 路線の一部区間(fromStationId〜toStationId)だけを廃止する
@@ -102,11 +119,26 @@ export type RailwayEvent =
   | LineCloseEvent
   | StationCloseEvent
   | SectionCloseEvent
-  | StationRenameEvent
+  | StationChangeEvent
+  | LineStyleChangeEvent
   | SectionReplaceEvent
 
-// 線種: normal = 通常の塗りつぶし線 / cased = 両端に枠がある線(中が白抜き)
-export type LineStyleKind = 'normal' | 'cased'
+// 路線タイプ:
+//   normal    = 通常の塗りつぶし線
+//   cased     = 両端に枠がある線(中が白抜き)
+//   thin      = 細線(通常の半分の太さ。路線の中心軸に描く)
+//   suspended = 休止線(灰色)
+//   partial   = 部分開業線(中心軸を境に、片側が休止線の灰色・もう片側が路線色)
+export type LineStyleKind = 'normal' | 'cased' | 'thin' | 'suspended' | 'partial'
+
+export const LINE_STYLE_LABELS: Record<LineStyleKind, string> = {
+  normal:    '通常',
+  cased:     '枠線(中が白)',
+  thin:      '細線',
+  suspended: '休止線',
+  partial:   '部分開業線',
+}
+export const LINE_STYLE_KINDS = Object.keys(LINE_STYLE_LABELS) as LineStyleKind[]
 
 export interface Waypoint {
   x: number
@@ -116,12 +148,15 @@ export interface Waypoint {
 }
 
 export interface LineSegmentGeometry {
+  lineId?: string         // イベントに持たせるとき、どの路線の駅間か(省略時はイベントの対象路線)
   fromStationId: string
   toStationId: string
   waypoints: Waypoint[]
   style?: LineStyleKind   // この駅間の始点側の線種(未指定 = normal)
 }
 
+// 路線ごとの描画設定。segments(駅間の形)はイベントから求めたもの(geometriesAt)が入る。
+// 保存データ(RailwayData.geometries)にはアニメーションの向きだけを持ち、segments は空
 export interface LineGeometry {
   lineId: string
   segments: LineSegmentGeometry[]

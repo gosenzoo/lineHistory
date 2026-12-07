@@ -1,28 +1,36 @@
 import { useId } from 'react'
 import {
-  type MapStyle, STATION_FILL, TRANSFER_STROKE, LABEL_COLOR, READING_COLOR, CASED_INNER, MAP_FONT,
+  type MapStyle, STATION_FILL, TRANSFER_STROKE, LABEL_COLOR, READING_COLOR, SUSPENDED_COLOR, MAP_FONT, runLayers,
 } from '@/lib/mapStyle'
 import type { LineRun } from '@/lib/geometry'
 import { type StationUnit, transferShape, roundedRectPath } from '@/lib/stationGroups'
 
-// 通常駅のアイコン: 線の内側に収まる白丸 + 路線色の縁
-export function StationDot({ x, y, color, style }: { x: number; y: number; color: string; style: MapStyle }) {
-  return <circle cx={x} cy={y} r={style.stationR} fill={STATION_FILL} stroke={color} strokeWidth={style.stationStroke} />
+// 色の切り替え(営業 ⇄ 休止)をなめらかにする
+const COLOR_FADE = { transition: 'fill 0.4s' } as const
+
+// 通常駅のアイコン: 路線色の丸(直径 = 路線の太さ)に白枠。休止駅は灰色
+export function StationDot({ x, y, color, style, suspended = false }: {
+  x: number; y: number; color: string; style: MapStyle; suspended?: boolean
+}) {
+  // 白枠は丸の外側に付ける(線の中心が丸のふちに来るので、半径を枠の半分だけ広げる)
+  return <circle cx={x} cy={y} r={style.stationR + style.stationStroke / 2}
+    fill={suspended ? SUSPENDED_COLOR : color} stroke={STATION_FILL} strokeWidth={style.stationStroke} style={COLOR_FADE} />
 }
 
 // 乗換駅のアイコン: 黒い外枠の角丸四角形。中は通る路線の色を等間隔に置き、その間をなめらかなグラデーションでつなぐ。
 // 路線ごとに座標が違う場合は、それらの座標をつないだ細長い形になる。
 // (data-transfer / data-transfer-fill / data-transfer-ring は、再生画面が出現アニメーションで動かすための目印)
-export function TransferMark({ unit, stationMap, style }: {
+export function TransferMark({ unit, stationMap, style, suspended = false }: {
   unit: StationUnit
   stationMap: Map<string, { id: string; x: number; y: number }>
   style: MapStyle
+  suspended?: boolean   // 休止駅: 中を灰色で塗る
 }) {
   const gradId = `tg${useId().replace(/[^a-zA-Z0-9]/g, '')}`
   const shape = transferShape(unit, stationMap, style.transferR)
   if (!shape) return null
   const d = roundedRectPath(shape.halfLen, shape.halfWid, style.transferR * 0.5)
-  const cs = unit.colors
+  const cs = suspended ? [SUSPENDED_COLOR] : unit.colors
   const n = cs.length
   return (
     <g data-transfer data-members={unit.memberIds.join(' ')}
@@ -43,23 +51,27 @@ export function TransferMark({ unit, stationMap, style }: {
 }
 
 // 乗換駅のアイコンをまとめて描く
-export function TransferMarks({ units, stationMap, style }: {
+export function TransferMarks({ units, stationMap, style, isSuspended }: {
   units: StationUnit[]
-  stationMap: Map<string, { id: string; x: number; y: number }>
+  stationMap: Map<string, { id: string; x: number; y: number; suspended?: boolean }>
   style: MapStyle
+  isSuspended?: (unit: StationUnit) => boolean   // 省略時は、駅名を出す駅の状態で決める
 }) {
+  const suspendedOf = isSuspended ?? ((u: StationUnit) => !!stationMap.get(u.labelStationId)?.suspended)
   return (
     <g style={{ pointerEvents: 'none' }}>
-      {units.filter(u => u.isTransfer).map(u => <TransferMark key={u.key} unit={u} stationMap={stationMap} style={style} />)}
+      {units.filter(u => u.isTransfer).map(u =>
+        <TransferMark key={u.key} unit={u} stationMap={stationMap} style={style} suspended={suspendedOf(u)} />)}
     </g>
   )
 }
 
 // 駅名ラベル(太字の駅名 + その下に小さな読み)。駅の上に置く。
 // 駅名は1文字ずつ <tspan data-ch> に分けてあり、再生画面が1文字目から順にフェードインさせる
-export function StationLabel({ x, y, name, reading, transfer, style, color = LABEL_COLOR, offset, shift }: {
+export function StationLabel({ x, y, name, reading, transfer, style, color, offset, shift, suspended = false }: {
   x: number; y: number; name: string; reading?: string; transfer: boolean; style: MapStyle
   color?: string
+  suspended?: boolean   // 休止駅: 駅名を灰色にする
   offset?: number   // 駅の中心からラベル下端までの距離(省略時は駅の種類に応じた既定値)
   shift?: { dx: number; dy: number }   // 既定の位置からのずらし量(路線スケール 1 のときの値)
 }) {
@@ -71,13 +83,15 @@ export function StationLabel({ x, y, name, reading, transfer, style, color = LAB
   const halo = { paintOrder: 'stroke', stroke: 'white', strokeLinejoin: 'round' } as const
   return (
     <g style={{ fontFamily: MAP_FONT, pointerEvents: 'none' }}>
-      <text x={cx} y={nameY} textAnchor="middle" fontSize={style.fontSize} fontWeight={700} fill={color}
-        style={{ ...halo, strokeWidth: style.fontSize * 0.22 }}>
+      <text x={cx} y={nameY} textAnchor="middle" fontSize={style.fontSize} fontWeight={700}
+        fill={color ?? (suspended ? SUSPENDED_COLOR : LABEL_COLOR)}
+        style={{ ...halo, ...COLOR_FADE, strokeWidth: style.fontSize * 0.22 }}>
         {[...name].map((ch, i) => <tspan key={i} data-ch>{ch}</tspan>)}
       </text>
       {hasReading && (
-        <text data-reading x={cx} y={bottom} textAnchor="middle" fontSize={style.readingSize} fontWeight={500} fill={READING_COLOR}
-          style={{ ...halo, strokeWidth: style.readingSize * 0.25 }}>
+        <text data-reading x={cx} y={bottom} textAnchor="middle" fontSize={style.readingSize} fontWeight={500}
+          fill={suspended ? SUSPENDED_COLOR : READING_COLOR}
+          style={{ ...halo, ...COLOR_FADE, strokeWidth: style.readingSize * 0.25 }}>
           {reading}
         </text>
       )}
@@ -104,13 +118,9 @@ export function LineStroke({ runs, color, style, opacity = 1 }: {
 }) {
   return (
     <g opacity={opacity}>
-      {runs.map((run, i) => (
-        <path key={`c${i}`} d={run.d} fill="none" stroke={color} strokeWidth={style.lineWidth}
-          strokeLinecap="round" strokeLinejoin="round" />
-      ))}
-      {runs.map((run, i) => run.style === 'cased' && (
-        <path key={`w${i}`} d={run.d} fill="none" stroke={CASED_INNER} strokeWidth={style.casedInnerWidth}
-          strokeLinecap="butt" strokeLinejoin="round" />
+      {runs.flatMap(run => runLayers(run, color, style)).map((l, i) => (
+        <path key={i} d={l.d} fill="none" stroke={l.stroke} strokeWidth={l.width}
+          strokeLinecap={l.cap} strokeLinejoin="round" />
       ))}
     </g>
   )

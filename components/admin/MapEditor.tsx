@@ -15,6 +15,7 @@ export interface PendingStation {
   reading?: string
   labelOffset?: { dx: number; dy: number }
   linkedTo?: string   // 同じ駅として扱う既存の駅(座標違いの乗換駅)
+  suspended?: boolean
   x: number
   y: number
 }
@@ -280,7 +281,7 @@ export default function MapEditor({
                 <circle cx={station.x} cy={station.y} r={Math.max(12 / panZoom.pxPerUnit, st.transferR, 10 * s)} fill="transparent" />
                 {special
                   ? <circle cx={station.x} cy={station.y} r={7 * s} fill={fill} stroke="#334155" strokeWidth={1.5 * s} />
-                  : !transfer && <StationDot x={station.x} y={station.y} color={su.color(station.id) ?? '#334155'} style={st} />}
+                  : !transfer && <StationDot x={station.x} y={station.y} color={su.color(station.id) ?? '#334155'} style={st} suspended={station.suspended} />}
                 {isSelected && (
                   <text x={station.x} y={station.y + 3.2 * s} textAnchor="middle" fontSize={9 * s} fill="white" fontWeight="bold" style={{ pointerEvents: 'none' }}>
                     {selIdx + 1}
@@ -289,7 +290,7 @@ export default function MapEditor({
                 {(special || su.showsLabel(station.id)) && (
                   <StationLabel x={station.x} y={station.y} name={station.name} reading={station.reading}
                     shift={special ? undefined : station.labelOffset}
-                    transfer={transfer} style={st} offset={labelOffset} color={isPending ? '#B45309' : undefined} />
+                    transfer={transfer} style={st} offset={labelOffset} color={isPending ? '#B45309' : undefined} suspended={station.suspended} />
                 )}
               </g>
             )

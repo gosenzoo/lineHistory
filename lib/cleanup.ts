@@ -6,7 +6,7 @@ const SAMPLE_LINE_IDS = new Set(['tousen', 'shin-tousen', 'hokusen'])
 // イベントが関わる路線(対象・新設のどちらも)
 export function eventLineIds(e: RailwayEvent): string[] {
   switch (e.type) {
-    case 'line_open': case 'line_extend': case 'line_close': case 'station_open':
+    case 'line_open': case 'line_extend': case 'line_close': case 'station_open': case 'line_style_change':
       return [e.lineId]
     case 'section_close':
       return e.tailLineId ? [e.lineId, e.tailLineId] : [e.lineId]
@@ -14,7 +14,7 @@ export function eventLineIds(e: RailwayEvent): string[] {
       return [e.oldLineId, ...e.newLines.map(n => n.lineId)]
     case 'station_close':
       return e.lineIds ?? []
-    case 'station_rename':
+    case 'station_change':
       return []
   }
 }
@@ -33,7 +33,8 @@ export function eventStationIds(e: RailwayEvent): string[] {
     case 'section_replace':
       return e.newLines.flatMap(n => n.stationIds)
     case 'line_close':
-    case 'station_rename':   // 駅名変更だけでは駅を残さない(路線から外れた駅は消してよい)
+    case 'station_change':     // 駅の変更だけでは駅を残さない(路線から外れた駅は消してよい)
+    case 'line_style_change':  // 区間の両端の駅は、その路線の開業・延伸などが持っている
       return []
   }
 }
@@ -41,9 +42,9 @@ export function eventStationIds(e: RailwayEvent): string[] {
 // どのイベントからも使われていない路線・駅・パス設定を取り除く
 // (イベントを消したあとに、見えない駅や空の路線が残らないようにする)
 export function pruneOrphans(input: RailwayData): RailwayData {
-  // 無くなった駅に対する駅名変更は、先に取り除く
+  // 無くなった駅に対する「駅の変更」は、先に取り除く
   const stationsInUse = new Set(input.events.flatMap(eventStationIds))
-  const keptEvents = input.events.filter(e => e.type !== 'station_rename' || stationsInUse.has(e.stationId))
+  const keptEvents = input.events.filter(e => e.type !== 'station_change' || stationsInUse.has(e.stationId))
   const data = keptEvents.length === input.events.length ? input : { ...input, events: keptEvents }
   const usedLines = new Set(data.events.flatMap(eventLineIds))
   const usedStations = new Set(data.events.flatMap(eventStationIds))
@@ -59,12 +60,13 @@ export function pruneOrphans(input: RailwayData): RailwayData {
 function targetsLine(e: RailwayEvent, lineIds: Set<string>): boolean {
   switch (e.type) {
     case 'line_open': case 'line_extend': case 'line_close': case 'station_open': case 'section_close':
+    case 'line_style_change':
       return lineIds.has(e.lineId)
     case 'section_replace':
       return lineIds.has(e.oldLineId)
     case 'station_close':
       return !!e.lineIds && e.lineIds.length > 0 && e.lineIds.every(id => lineIds.has(id))
-    case 'station_rename':
+    case 'station_change':
       return false
   }
 }
@@ -102,8 +104,22 @@ export function replaceStationOnLine(
   events: RailwayEvent[], lineId: string, oldId: string, newId: string, skipEventId: string,
 ): RailwayEvent[] {
   const swap = (id: string) => (id === oldId ? newId : id)
+  // イベントが持つ駅間の形も、この路線のものは付け替える
+  const swapSegs = <T extends RailwayEvent>(e: T, own: boolean): T => {
+    if (!e.segments?.some(s => (s.lineId ? s.lineId === lineId : own) && (s.fromStationId === oldId || s.toStationId === oldId))) return e
+    return {
+      ...e,
+      segments: e.segments.map(s => ((s.lineId ? s.lineId === lineId : own)
+        ? { ...s, fromStationId: swap(s.fromStationId), toStationId: swap(s.toStationId) }
+        : s)),
+    }
+  }
   return events.map(e => {
     if (e.id === skipEventId) return e
+    return swapSegs(swapIds(e), eventLineIds(e)[0] === lineId)
+  })
+
+  function swapIds(e: RailwayEvent): RailwayEvent {
     switch (e.type) {
       case 'line_open': case 'line_extend':
         return e.lineId === lineId ? { ...e, stationIds: e.stationIds.map(swap) } : e
@@ -111,7 +127,7 @@ export function replaceStationOnLine(
         return e.lineId === lineId
           ? { ...e, stationId: swap(e.stationId), afterStationId: e.afterStationId === null ? null : swap(e.afterStationId) }
           : e
-      case 'section_close':
+      case 'section_close': case 'line_style_change':
         return e.lineId === lineId ? { ...e, fromStationId: swap(e.fromStationId), toStationId: swap(e.toStationId) } : e
       case 'section_replace':
         return e.oldLineId === lineId
@@ -123,5 +139,5 @@ export function replaceStationOnLine(
       default:
         return e
     }
-  })
+  }
 }
