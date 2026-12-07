@@ -83,6 +83,16 @@ function findDistOnPath(path: SVGPathElement, x: number, y: number, from = 0): n
   return (lo + hi) / 2
 }
 
+// 線種ごとの区間(run)が、路線全体のパス上のどこからどこまでに当たるか(長さの積み上げで求める)
+function runSpans(runs: { style: string; d: string }[], totalLength: number): { style: string; a: number; b: number }[] {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+  const lens = runs.map(r => { el.setAttribute('d', r.d); return el.getTotalLength() })
+  const sum = lens.reduce((x, y) => x + y, 0)
+  const k = sum > 0 ? totalLength / sum : 1
+  let at = 0
+  return runs.map((r, i) => { const a = at * k; at += lens[i]; return { style: r.style, a, b: at * k } })
+}
+
 function scaleTransform(x: number, y: number, s: number): string {
   return `translate(${x},${y}) scale(${s}) translate(${-x},${-y})`
 }
@@ -188,7 +198,7 @@ interface ClosingLine {
   pathD: string              // 消去の進む向きに合わせた d(末尾から消える)
   layers: StrokeLayer[]      // 実際に見える線(路線タイプごと)
   stationIds: string[]       // stations that disappear
-  restyle?: { from: Pos; to: Pos }   // 路線タイプ変更で消えていく古い見た目の線(区間の両端の位置)
+  restyle?: { a: number; b: number }   // 路線タイプ変更で消えていく古い見た目の線(塗り替える範囲。路線パス上の距離)
 }
 
 // 駅の表示内容(駅名・読み・休止中か)
@@ -1007,9 +1017,32 @@ export default function MapView({
       const from = sc.fromPoint ?? stationMap.get(sc.fromStationId), to = sc.toPoint ?? stationMap.get(sc.toStationId)
       if (!from || !to) continue
       const totalLength = pathEl.getTotalLength()
-      const a = findDistOnPath(pathEl, from.x, from.y)
-      const b = findDistOnPath(pathEl, to.x, to.y)
-      if (Math.abs(b - a) < 0.01) continue
+      const a0 = findDistOnPath(pathEl, from.x, from.y)
+      const b0 = findDistOnPath(pathEl, to.x, to.y)
+      if (Math.abs(b0 - a0) < 0.01) continue
+      const oldPts = buildLinePoints(prev.stationIds, stationMap, prevGeometries.find(g => g.lineId === sc.lineId))
+      const newPts = buildLinePoints(al.stationIds, stationMap, geometries.find(g => g.lineId === sc.lineId))
+      const oldRuns = lineRuns(oldPts, st.scale), newRuns = lineRuns(newPts, st.scale)
+      // 見た目が変わっていなければ何もしない(同じステップのまま描き直されたときなど)
+      const sig = (runs: typeof oldRuns) => runs.map(r => `${r.style}:${r.d}`).join('|')
+      if (sig(oldRuns) === sig(newRuns)) continue
+      // 区間のすぐ外に部分開業線があると、そこには通常の線へなめらかにつながる境目ができる(または無くなる)。
+      // 境目の部分も塗り替えの範囲に含めて、線の進みに合わせて変わるようにする
+      let lo = Math.min(a0, b0), hi = Math.max(a0, b0)
+      {
+        const taper = 3 * st.lineWidth
+        let extLo = 0, extHi = 0
+        for (const runs of [oldRuns, newRuns]) {
+          for (const r of runSpans(runs, totalLength)) {
+            if (r.style !== 'partial') continue
+            if (Math.abs(r.b - lo) < 1) extLo = Math.max(extLo, Math.min(taper, r.b - r.a))
+            if (Math.abs(r.a - hi) < 1) extHi = Math.max(extHi, Math.min(taper, r.b - r.a))
+          }
+        }
+        lo = Math.max(0, lo - extLo)
+        hi = Math.min(totalLength, hi + extHi)
+      }
+      const [a, b] = a0 <= b0 ? [lo, hi] : [hi, lo]
       const start = pathEl.getPointAtLength(a)
       const anim: LineAnim = {
         kind: 'restyle', lineId: sc.lineId, started: false, createdAt: now, startTime: 0, upgradeStationIds: new Set(),
@@ -1023,11 +1056,6 @@ export default function MapView({
         runs: measureRuns(pathEl, runRefs.current.get(sc.lineId)),
         range: [a, b],
       }
-      const oldPts = buildLinePoints(prev.stationIds, stationMap, prevGeometries.find(g => g.lineId === sc.lineId))
-      const newPts = buildLinePoints(al.stationIds, stationMap, geometries.find(g => g.lineId === sc.lineId))
-      // 見た目が変わっていなければ何もしない(同じステップのまま描き直されたときなど)
-      const sig = (pts: typeof oldPts) => lineRuns(pts, st.scale).map(r => `${r.style}:${r.d}`).join('|')
-      if (sig(oldPts) === sig(newPts)) continue
       applyRuns(anim, runRefs.current.get(sc.lineId), visibleState(anim, 0).visible)
       lineAnimRef.current.set(sc.lineId, anim)
       // その下に、古い見た目の線を置いておく(塗り替えに合わせて消えていく)
@@ -1035,9 +1063,9 @@ export default function MapView({
         animId: `restyle-${sc.lineId}-${Math.round(now)}`,
         lineId: sc.lineId, color: prev.color,
         pathD: linePath(oldPts, st.scale),
-        layers: lineRuns(oldPts, st.scale).flatMap(r => runLayers(r, prev.color, st)),
+        layers: oldRuns.flatMap(r => runLayers(r, prev.color, st)),
         stationIds: [],
-        restyle: { from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y } },
+        restyle: { a, b },
       })
     }
 
@@ -1103,9 +1131,8 @@ export default function MapView({
       }
       if (cl.restyle) {
         // 路線タイプ変更の、古い見た目の線: 区間の始点から終点へ消えていく
-        const { from, to } = cl.restyle
-        const a = findDistOnPath(pathEl, from.x, from.y)
-        const b = findDistOnPath(pathEl, to.x, to.y)
+        // 古い線のパスは今の線と同じ形なので、同じ距離がそのまま使える
+        const a = Math.min(cl.restyle.a, totalLength), b = Math.min(cl.restyle.b, totalLength)
         const startPt = pathEl.getPointAtLength(a)
         const anim: LineAnim = {
           kind: 'restyleOld', lineId: cl.lineId, started: false, createdAt: now, startTime: 0, upgradeStationIds: new Set(),
