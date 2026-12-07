@@ -53,6 +53,7 @@ export interface LineOpenEvent extends BaseEvent {
 export interface StationOpenEvent extends BaseEvent {
   type: 'station_open'
   stationId: string
+  suspended?: boolean   // 休止駅として開業する
   lineId: string
   afterStationId: string | null
 }
@@ -101,6 +102,10 @@ export interface LineStyleChangeEvent extends BaseEvent {
   lineId: string
   fromStationId: string
   toStationId: string
+  // 区間の端を駅ではなく線の途中の点にする場合の位置(線の上の点)。
+  // fromPoint は fromStationId とその次の駅の間、toPoint は toStationId とその手前の駅の間にある
+  fromPoint?: { x: number; y: number }
+  toPoint?: { x: number; y: number }
   style: LineStyleKind
 }
 
@@ -164,9 +169,18 @@ export interface LineSegmentGeometry {
 
 // 路線ごとの描画設定。segments(駅間の形)はイベントから求めたもの(geometriesAt)が入る。
 // 保存データ(RailwayData.geometries)にはアニメーションの向きだけを持ち、segments は空
+// 線の上の2点の間だけ、路線タイプを上書きする(線の形は変えない)。順に適用する
+export interface LineRestyle {
+  a: { x: number; y: number }
+  b: { x: number; y: number }
+  style: LineStyleKind
+}
+
 export interface LineGeometry {
   lineId: string
   segments: LineSegmentGeometry[]
+  // 路線タイプの上書き。保存はせず、「路線タイプ変更」イベントから求める(geometriesAt)
+  restyles?: LineRestyle[]
   animDirection?: 'start' | 'end'        // 開業アニメーション開始端
   extAnimFrom?: 'junction' | 'tip'       // 延伸アニメーション開始端（junction=接続点, tip=新端駅）
   closeAnimDirection?: 'start' | 'end'   // 廃線アニメーション消去開始端

@@ -53,7 +53,9 @@ interface Props {
   onStationMove?: (id: string, x: number, y: number) => void
   // 区間をクリックしたときの動作: 'place' = その位置に新駅を配置 / 'select' = onSegmentClick を呼ぶ
   segmentMode?: 'place' | 'select'
-  onSegmentClick?: (seg: SegmentRef) => void
+  onSegmentClick?: (seg: SegmentRef, at: { x: number; y: number }) => void
+  // 線の上に選んだ点(路線タイプ変更の区間の端など)。印を描く
+  markPoints?: { x: number; y: number }[]
   highlightStationIds?: string[]
   highlightLineId?: string  // この路線をフルカラー表示、他は暗く
   canvas?: CanvasExpansion
@@ -77,6 +79,7 @@ export default function MapEditor({
   onPlace,
   segmentMode,
   onSegmentClick,
+  markPoints,
   allowLink = false,
   segmentFilter,
   movableIds,
@@ -179,7 +182,7 @@ export default function MapEditor({
     e.stopPropagation()
     if (panZoom.wasGesturing() || justDragged(e)) return
     if (segmentMode === 'place' && onPlace) setPlacingAt({ ...toSVGCoords(e), name: '', reading: '', seg })
-    else if (segmentMode === 'select') onSegmentClick?.(seg)
+    else if (segmentMode === 'select') onSegmentClick?.(seg, toSVGCoords(e))
   }
 
   function handleStationClick(e: React.MouseEvent, id: string) {
@@ -270,6 +273,12 @@ export default function MapEditor({
               strokeLinecap="round"
             />
           )}
+
+          {/* 線の上に選んだ点 */}
+          {markPoints?.map((p, i) => (
+            <circle key={i} cx={p.x} cy={p.y} r={st.lineWidth * 0.75} fill="white" stroke="#2563eb" strokeWidth={st.lineWidth * 0.3}
+              style={{ pointerEvents: 'none' }} />
+          ))}
 
           {/* 乗換駅のアイコン */}
           <TransferMarks units={su.units} stationMap={stationMap} style={st} />

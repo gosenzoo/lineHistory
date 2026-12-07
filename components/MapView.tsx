@@ -52,18 +52,28 @@ function timeForProgress(target: number, totalMs: number, rampMs: number): numbe
   return (lo + hi) / 2
 }
 
-function findDistOnPath(path: SVGPathElement, x: number, y: number): number {
+// from: この距離より先だけを探す。線が同じ場所を2回通る場合(環状線など)は、最初に通る位置を返す
+function findDistOnPath(path: SVGPathElement, x: number, y: number, from = 0): number {
   const total = path.getTotalLength()
   const N = 300
-  let best = 0, bestSq = Infinity
+  const span = Math.max(0, total - from)
+  const sqs: number[] = []
+  let bestSq = Infinity
   for (let i = 0; i <= N; i++) {
-    const d = (i / N) * total
-    const p = path.getPointAtLength(d)
+    const p = path.getPointAtLength(from + (i / N) * span)
     const sq = (p.x - x) ** 2 + (p.y - y) ** 2
-    if (sq < bestSq) { bestSq = sq; best = d }
+    sqs.push(sq)
+    if (sq < bestSq) bestSq = sq
   }
-  let lo = Math.max(0, best - total / N)
-  let hi = Math.min(total, best + total / N)
+  // いちばん近い位置とほぼ同じ近さの場所のうち、最初のもの
+  const limit = Math.sqrt(bestSq) + span / N
+  let bi = sqs.indexOf(bestSq)
+  for (let i = 0; i <= N; i++) {
+    if (Math.sqrt(sqs[i]) <= limit && sqs[i] <= (sqs[i - 1] ?? Infinity) && sqs[i] <= (sqs[i + 1] ?? Infinity)) { bi = i; break }
+  }
+  const best = from + (bi / N) * span
+  let lo = Math.max(from, best - span / N)
+  let hi = Math.min(total, best + span / N)
   for (let i = 0; i < 24; i++) {
     const m1 = lo + (hi - lo) / 3, m2 = hi - (hi - lo) / 3
     const p1 = path.getPointAtLength(m1), p2 = path.getPointAtLength(m2)
@@ -176,7 +186,7 @@ interface ClosingLine {
   pathD: string              // 消去の進む向きに合わせた d(末尾から消える)
   layers: StrokeLayer[]      // 実際に見える線(路線タイプごと)
   stationIds: string[]       // stations that disappear
-  restyle?: { fromId: string; toId: string }   // 路線タイプ変更で消えていく古い見た目の線(区間の両端の駅)
+  restyle?: { from: Pos; to: Pos }   // 路線タイプ変更で消えていく古い見た目の線(区間の両端の位置)
 }
 
 // 駅の表示内容(駅名・読み・休止中か)
@@ -208,6 +218,9 @@ export interface StyleChangeHint {
   lineId: string
   fromStationId: string
   toStationId: string
+  // 区間の端が線の途中の点の場合の位置(指定があれば駅より優先)
+  fromPoint?: Pos
+  toPoint?: Pos
 }
 
 export interface SectionCloseHint {
@@ -344,14 +357,33 @@ export default function MapView({
 
   function measureRuns(mainEl: SVGPathElement, els: Map<number, SVGPathElement> | undefined): Map<number, RunMetric> {
     const out = new Map<number, RunMetric>()
-    if (!els) return out
-    for (const [i, el] of els) {
+    if (!els || els.size === 0) return out
+    // 見える線は、路線全体のパスを順に区切ったもの。位置は長さの積み上げで求める
+    // (線上の点から位置を探す方法だと、同じ場所を2回通る環状線などで区間を取り違える)
+    const list = [...els].sort((p, q) => p[0] - q[0])
+    const spans: { i: number; len: number; start: number }[] = []
+    let sum = 0, prevD: string | null = null, prevStart = 0
+    for (const [i, el] of list) {
       const len = el.getTotalLength()
-      const p0 = el.getPointAtLength(0)
-      const p1 = el.getPointAtLength(len)
-      const d0 = findDistOnPath(mainEl, p0.x, p0.y)
-      const d1 = findDistOnPath(mainEl, p1.x, p1.y)
-      out.set(i, { a: Math.min(d0, d1), b: Math.max(d0, d1), len, sameDir: d0 <= d1 })
+      const d = el.getAttribute('d')
+      // 同じ d が続くのは、同じ区間に重ねた線(枠線の内側など)
+      const start = d === prevD ? prevStart : sum
+      if (d !== prevD) sum += len
+      prevD = d; prevStart = start
+      spans.push({ i, len, start })
+    }
+    const total = mainEl.getTotalLength()
+    const k = sum > 0 ? total / sum : 1
+    // 路線全体のパスが逆向き(終点側から描く場合など)か: 始点から少し進んだ位置が、最初の線の始点側と最後の線の終点側のどちらに近いか
+    const firstEl = list[0][1], lastEl = list[list.length - 1][1]
+    const delta = Math.min(2, total / 4)
+    const m = mainEl.getPointAtLength(delta)
+    const f0 = firstEl.getPointAtLength(delta)
+    const l0 = lastEl.getPointAtLength(Math.max(0, lastEl.getTotalLength() - delta))
+    const sameDir = Math.hypot(m.x - f0.x, m.y - f0.y) <= Math.hypot(m.x - l0.x, m.y - l0.y)
+    for (const { i, len, start } of spans) {
+      const a = start * k, b = (start + len) * k
+      out.set(i, sameDir ? { a, b, len, sameDir } : { a: total - b, b: total - a, len, sameDir })
     }
     return out
   }
@@ -755,10 +787,14 @@ export default function MapView({
       }
 
       const totalLength = pathEl.getTotalLength()
+      // 駅の位置は、パスの向きの順にたどって求める(同じ駅を2回通る環状線でも取り違えない)
       const stationDistances = new Map<string, number>()
-      for (const sid of al.stationIds) {
+      let walked = 0
+      for (const sid of reversed ? [...al.stationIds].reverse() : al.stationIds) {
         const s = stationMap.get(sid)
-        if (s) stationDistances.set(sid, findDistOnPath(pathEl, s.x, s.y))
+        if (!s) continue
+        walked = findDistOnPath(pathEl, s.x, s.y, walked)
+        if (!stationDistances.has(sid)) stationDistances.set(sid, walked)
       }
 
       const lineNewStations  = new Set(al.stationIds.filter(id => newStationIds.has(id)))
@@ -833,14 +869,26 @@ export default function MapView({
 
       const totalLength = pathEl.getTotalLength()
       const junctionSt  = stationMap.get(junctionId)
-      const existingLen = junctionSt ? findDistOnPath(pathEl, junctionSt.x, junctionSt.y) : 0
+      // 駅の位置は、パスの向きの順にたどって求める。延伸先が同じ路線の駅(環状線や、途中駅への接続)でも、
+      // 既存部分にあるその駅の位置と取り違えない
+      const orderIds = reversed ? [...al.stationIds].reverse() : al.stationIds
+      const addedCount = al.stationIds.length - prevIds.length
+      const dists: number[] = []
+      let walked = 0
+      for (const sid of orderIds) {
+        const s = stationMap.get(sid)
+        if (s) walked = findDistOnPath(pathEl, s.x, s.y, walked)
+        dists.push(walked)
+      }
+      const junctionIdx = orderIds.length - 1 - addedCount
+      const existingLen = junctionSt ? dists[junctionIdx] ?? 0 : 0
 
       // station distances from the animation start point
       const stationDistances = new Map<string, number>()
       for (const sid of newStIds) {
         const s = stationMap.get(sid)
         if (!s) continue
-        const distOnPath = findDistOnPath(pathEl, s.x, s.y)
+        const distOnPath = dists[orderIds.lastIndexOf(sid)] ?? 0
         stationDistances.set(sid, animFrom === 'tip' ? totalLength - distOnPath : distOnPath - existingLen)
       }
 
@@ -929,7 +977,7 @@ export default function MapView({
       const pathEl = pathRefs.current.get(sc.lineId)
       // 同時に開業・延伸などで動いている路線は、そちらのアニメーションに任せる
       if (!al || !prev || !pathEl || lineAnimRef.current.has(sc.lineId) || partialLineIds.has(sc.lineId)) continue
-      const from = stationMap.get(sc.fromStationId), to = stationMap.get(sc.toStationId)
+      const from = sc.fromPoint ?? stationMap.get(sc.fromStationId), to = sc.toPoint ?? stationMap.get(sc.toStationId)
       if (!from || !to) continue
       const totalLength = pathEl.getTotalLength()
       const a = findDistOnPath(pathEl, from.x, from.y)
@@ -962,7 +1010,7 @@ export default function MapView({
         pathD: linePath(oldPts, st.scale),
         layers: lineRuns(oldPts, st.scale).flatMap(r => runLayers(r, prev.color, st)),
         stationIds: [],
-        restyle: { fromId: sc.fromStationId, toId: sc.toStationId },
+        restyle: { from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y } },
       })
     }
 
@@ -1019,9 +1067,9 @@ export default function MapView({
       }
       if (cl.restyle) {
         // 路線タイプ変更の、古い見た目の線: 区間の始点から終点へ消えていく
-        const from = stationMap.get(cl.restyle.fromId), to = stationMap.get(cl.restyle.toId)
-        const a = from ? findDistOnPath(pathEl, from.x, from.y) : 0
-        const b = to ? findDistOnPath(pathEl, to.x, to.y) : totalLength
+        const { from, to } = cl.restyle
+        const a = findDistOnPath(pathEl, from.x, from.y)
+        const b = findDistOnPath(pathEl, to.x, to.y)
         const startPt = pathEl.getPointAtLength(a)
         const anim: LineAnim = {
           kind: 'restyleOld', lineId: cl.lineId, started: false, createdAt: now, startTime: 0, upgradeStationIds: new Set(),

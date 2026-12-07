@@ -1,4 +1,4 @@
-import type { LineGeometry, LineStyleKind } from './types'
+import type { LineGeometry, LineRestyle, LineStyleKind } from './types'
 import { LINE_WIDTH_BASE } from './mapStyle'
 
 // wp=true: 中間点(線は通らず、ここで曲がる) / それ以外: 駅・通過点(線が必ず通る)
@@ -7,6 +7,9 @@ import { LINE_WIDTH_BASE } from './mapStyle'
 // style: この点から先の線種(駅 = その駅間の始点側の線種、中間点・通過点 = 指定があれば切り替え)
 type Pt = { x: number; y: number; tension?: number; wp?: boolean; pass?: boolean; on?: boolean; style?: LineStyleKind }
 
+// 路線の点の並び。restyles = 線の上の2点の間だけ路線タイプを上書きする指定(lineRuns が使う)
+export type LinePts = Pt[] & { restyles?: LineRestyle[] }
+
 // 中間点の tension=1 のとき、角の手前・先それぞれこの距離から曲がり始める(SVG座標単位)
 const CORNER_BASE = 20
 
@@ -14,8 +17,9 @@ export function buildLinePoints(
   stationIds: string[],
   stationMap: Map<string, { x: number; y: number }>,
   geo?: LineGeometry
-): Pt[] {
-  const pts: Pt[] = []
+): LinePts {
+  const pts: LinePts = []
+  if (geo?.restyles?.length) pts.restyles = geo.restyles
   const segOf = (i: number) => (i >= 0 && i < stationIds.length - 1
     ? geo?.segments.find(g => g.fromStationId === stationIds[i] && g.toStationId === stationIds[i + 1])
     : undefined)
@@ -249,17 +253,17 @@ function buildItems(shape: Pt[], scale: number): { items: Item[]; bounds: number
 // - 線の上に置かれた駅(on): 線の形はそのままで、その位置が線種の境目になる
 // - 線種の境目: 駅、または線種を指定した中間点(丸めた角の中央)
 // scale: 路線全体のスケール(丸みの基準の大きさに掛かる)
-export function lineRuns(input: Pt[], scale = 1): LineRun[] {
-  let pts = input
+export function lineRuns(input: LinePts, scale = 1): LineRun[] {
+  let pts: Pt[] = input
   for (;;) {
-    const res = tryLineRuns(pts, scale)
+    const res = tryLineRuns(pts, scale, input.restyles)
     if (res.off.size === 0) return res.runs
     // 線から離れてしまった「線の上の駅」は、線が通る通常の駅に戻してやり直す
     pts = pts.map(p => (res.off.has(p) ? { ...p, on: undefined } : p))
   }
 }
 
-function tryLineRuns(pts: Pt[], scale: number): { runs: LineRun[]; off: Set<Pt> } {
+function tryLineRuns(pts: Pt[], scale: number, restyles?: LineRestyle[]): { runs: LineRun[]; off: Set<Pt> } {
   const off = new Set<Pt>()
   const shape = pts.filter(p => !p.on)
   if (shape.length === 0) return { runs: [], off }
@@ -290,33 +294,70 @@ function tryLineRuns(pts: Pt[], scale: number): { runs: LineRun[]; off: Set<Pt> 
   }
   if (off.size > 0) return { runs: [], off }
 
-  const runs: LineRun[] = []
+  // 部品ごとの線種にする
+  const sp: { prim: Prim; style: LineStyleKind }[] = []
   let style: LineStyleKind = shape[0].style ?? 'normal'
-  let cur: P = { x: shape[0].x, y: shape[0].y }
-  let d = `M ${f(cur.x)} ${f(cur.y)}`
-  let prims: Prim[] = []
-  const flush = () => {
-    const run: LineRun = { style, d }
-    if (style === 'partial') run.side = sideRegion(prims, LINE_WIDTH_BASE * scale)
-    runs.push(run)
-  }
   for (const it of items) {
-    if ('prim' in it) {
-      const pr = it.prim
+    if ('prim' in it) sp.push({ prim: it.prim, style })
+    else if (it.sw) style = it.sw
+  }
+
+  // 路線タイプの上書き: 線の上の2点の間の部品だけ線種を差し替える(部品を分けるだけなので、形は変わらない)
+  if (restyles && sp.length > 0) {
+    const first = sp[0].prim.a, last = sp[sp.length - 1].prim.b
+    const near = 3 * tol
+    // 点にいちばん近い線上の位置。線から離れている点(この線に含まれない部分を指す点)は、近い方の線端とみなす
+    const locate = (p: P): { idx: number; t: number } => {
+      let best = { idx: 0, t: 0, dist: Infinity }
+      sp.forEach((x, idx) => {
+        const n = nearestOnPrim(x.prim, p)
+        if (n.dist < best.dist) best = { idx, t: n.t, dist: n.dist }
+      })
+      if (best.dist <= near) return best
+      return Math.hypot(p.x - first.x, p.y - first.y) <= Math.hypot(p.x - last.x, p.y - last.y)
+        ? { idx: 0, t: 0 } : { idx: sp.length - 1, t: 1 }
+    }
+    // 部品 idx を t の位置で分け、境目の位置(その位置から始まる部品の番号)を返す
+    const splitAt = (idx: number, t: number): number => {
+      if (t <= 1e-6) return idx
+      if (t >= 1 - 1e-6) return idx + 1
+      const [x, y] = splitPrim(sp[idx].prim, t)
+      sp.splice(idx, 1, { prim: x, style: sp[idx].style }, { prim: y, style: sp[idx].style })
+      return idx + 1
+    }
+    for (const r of restyles) {
+      let lo = locate(r.a), hi = locate(r.b)
+      if (lo.idx + lo.t > hi.idx + hi.t) [lo, hi] = [hi, lo]
+      if (hi.idx + hi.t - (lo.idx + lo.t) < 1e-6) continue
+      // 先の方から分ける(同じ部品の中に両方ある場合は、手前の位置を分けた後の部品での位置に直す)
+      const loT = lo.idx === hi.idx && hi.t < 1 - 1e-6 && hi.t > 1e-6 ? lo.t / hi.t : lo.t
+      let end = splitAt(hi.idx, hi.t)
+      const before = sp.length
+      const start = splitAt(lo.idx, loT)
+      end += sp.length - before
+      for (let k = start; k < end; k++) sp[k].style = r.style
+    }
+  }
+
+  // 同じ線種が続く部品をまとめて run にする
+  const runs: LineRun[] = []
+  let i = 0
+  while (i < sp.length) {
+    const st = sp[i].style
+    const prims: Prim[] = []
+    let d = `M ${f(sp[i].prim.a.x)} ${f(sp[i].prim.a.y)}`
+    for (; i < sp.length && sp[i].style === st; i++) {
+      const pr = sp[i].prim
       if (pr.k === 'L') d += ` L ${f(pr.b.x)},${f(pr.b.y)}`
       else if (pr.k === 'Q') d += ` Q ${f(pr.c.x)},${f(pr.c.y)} ${f(pr.b.x)},${f(pr.b.y)}`
       else d += ` C ${f(pr.c1.x)},${f(pr.c1.y)} ${f(pr.c2.x)},${f(pr.c2.y)} ${f(pr.b.x)},${f(pr.b.y)}`
       prims.push(pr)
-      cur = pr.b
-    } else if (it.sw && it.sw !== style) {
-      // 現在位置で線種を切り替える
-      flush()
-      style = it.sw
-      d = `M ${f(cur.x)} ${f(cur.y)}`
-      prims = []
     }
+    const run: LineRun = { style: st, d }
+    if (st === 'partial') run.side = sideRegion(prims, LINE_WIDTH_BASE * scale)
+    runs.push(run)
   }
-  flush()
+  if (runs.length === 0) runs.push({ style, d: `M ${f(shape[0].x)} ${f(shape[0].y)}` })
   return { runs, off }
 }
 

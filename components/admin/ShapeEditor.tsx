@@ -89,7 +89,7 @@ export default function ShapeEditor({
     e.stopPropagation()
     if (panZoom.wasGesturing()) return
     // 曲がり点を離した直後のクリックは無視する(吸着で点がポインタからずれていると、線の上を離したことになり点が増えてしまう)
-    if (performance.now() - dragEndAtRef.current < 400) return
+    if (e.timeStamp - dragEndAtRef.current < 400) return
     const coords = toSVGCoords(e)
     setSelectedSeg(null)
     setSelectedWP({ segIdx, wpIdx: insertIdx })   // 追加した曲がり点を選択しておく(すぐ丸みを調整できる)
@@ -144,9 +144,9 @@ export default function ShapeEditor({
     })
   }
 
-  function handleSVGPointerUp() {
+  function handleSVGPointerUp(e: React.PointerEvent) {
     setGuide(null)
-    if (dragState) dragEndAtRef.current = performance.now()
+    if (dragState) dragEndAtRef.current = e.timeStamp
     if (dragState && !dragMovedRef.current) {
       const { segmentIdx, waypointIdx } = dragState
       setSelectedSeg(null)

@@ -161,6 +161,9 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   const clStartStName = data.stations.find(s => s.id === clLineStationIds[0])?.name ?? '始点'
   const clEndStName   = data.stations.find(s => s.id === clLineStationIds[clLineStationIds.length - 1])?.name ?? '終点'
 
+  // station_open: 休止駅として開業するか
+  const [soSuspended, setSoSuspended] = useState(event.type === 'station_open' ? !!event.suspended : false)
+
   // station_open: after-station (insertion position)
   const [afterStationId, setAfterStationId] = useState<string | null>(
     event.type === 'station_open' ? event.afterStationId : null
@@ -184,6 +187,9 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
       p.lineId === (s.lineId ?? ownLine) && p.fromStationId === s.fromStationId && p.toStationId === s.toStationId))
     const segments = keptSegs.length > 0 ? keptSegs : undefined
 
+    // このイベントでできる駅の駅名は空にできない
+    if (arisingIds.some(id => !pvStations.find(s => s.id === id)?.name.trim())) { alert('駅名を入力してください'); return }
+
     let updatedEvent: RailwayEvent
     switch (event.type) {
       case 'line_open':
@@ -191,7 +197,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
         updatedEvent = { ...event, date, orderIndex, label, segments, stationIds: stIds, suspendedStationIds }
         break
       case 'station_open':
-        updatedEvent = { ...event, date, orderIndex, label, segments, afterStationId }
+        updatedEvent = { ...event, date, orderIndex, label, segments, afterStationId, suspended: soSuspended || undefined }
         break
       case 'line_extend':
         if (stIds.length < 1) { alert('延伸する駅は1つ以上必要です'); return }
@@ -262,7 +268,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     const segments = segs.length > 0 ? segs : undefined
     if (event.type === 'line_open') return { ...event, segments, stationIds: stIds, suspendedStationIds }
     if (event.type === 'line_extend') return { ...event, segments, stationIds: stIds, direction: extDir, suspendedStationIds }
-    if (event.type === 'station_open') return { ...event, segments, afterStationId }
+    if (event.type === 'station_open') return { ...event, segments, afterStationId, suspended: soSuspended || undefined }
     if (event.type === 'line_style_change') return { ...event, style: lineStyle }
     if (event.type === 'station_change') return e
     return { ...event, segments }
@@ -273,6 +279,27 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   // 右側のキャンバス: このイベントの時点の路線図(廃止系は廃止直前の状態)を描き、対象を強調する
   const isRemoval = event.type === 'line_close' || event.type === 'station_close' || event.type === 'section_replace' || event.type === 'section_close'
   const beforeState = stateBefore()
+  // このイベントで新しくできる駅(直前の時点では路線図に無い駅)。駅名・読みをここで編集できる
+  const arisesHere = (id: string) => !beforeState.activeStationIds.has(id)
+  const arisingIds = (editsStations ? stIds : event.type === 'station_open' ? [event.stationId] : []).filter(arisesHere)
+  // 駅名・読みの入力欄(このイベントでできる駅用)
+  const nameFields = (id: string) => {
+    const s = pvStations.find(x => x.id === id)
+    return (
+      <div className="flex gap-2 w-full">
+        <label className="flex-1 min-w-0">
+          <span className="block text-xs text-slate-400 mb-0.5">駅名</span>
+          <input value={s?.name ?? ''} onChange={e => patchStation(id, { name: e.target.value })}
+            className="w-full bg-slate-700 text-white text-sm rounded px-2 py-1 border border-slate-600 focus:border-blue-400 outline-none" />
+        </label>
+        <label className="flex-1 min-w-0">
+          <span className="block text-xs text-slate-400 mb-0.5">読み(任意)</span>
+          <input value={s?.reading ?? ''} onChange={e => patchStation(id, { reading: e.target.value || undefined })}
+            className="w-full bg-slate-700 text-white text-sm rounded px-2 py-1 border border-slate-600 focus:border-blue-400 outline-none" />
+        </label>
+      </div>
+    )
+  }
   const afterState = computeMapState(pvStations, data.lines, pvEvents, event.date, event.orderIndex)
   const mapState = isRemoval ? beforeState : afterState
 
@@ -453,11 +480,12 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
           />
         ) : (
           <MapEditor
-            stations={event.type === 'station_change' ? stationsBefore : stationsAt(data.stations, data.events, event.date, event.orderIndex)} pendingStations={[]}
+            stations={event.type === 'station_change' ? stationsBefore : stationsAt(pvStations, pvEvents, event.date, event.orderIndex)} pendingStations={[]}
             mapState={mapState} geometries={pvGeometries}
             mode="readonly" selectedIds={[]}
             highlightLineId={highlightLineId}
             highlightStationIds={highlightStationIds}
+            markPoints={event.type === 'line_style_change' ? [event.fromPoint, event.toPoint].filter((p): p is { x: number; y: number } => !!p) : undefined}
             canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
           />
         ),
@@ -580,6 +608,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
                   {/* 選択中の駅: 乗換駅の分離・設定 */}
                   {isSel && (
                     <div className="flex flex-wrap items-center gap-2 mt-1.5 pl-6" onClick={e => e.stopPropagation()}>
+                      {/* このイベントでできる駅: 駅名・読みを編集できる(別座標の乗換駅は、相手の駅と駅名が共通) */}
+                      {arisesHere(id) && !linked && nameFields(id)}
                       {(shared || linked) && (
                         <button
                           onClick={() => { setLinkingId(null); separateStation(id) }}
@@ -614,7 +644,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
           <p className="text-xs text-slate-500 mt-2 leading-relaxed">
             右の地図で、この路線の上をクリックするとその位置(両端の駅の間)に駅を追加し、
             それ以外の場所をクリックすると終点の先に駅を追加します。駅はドラッグで移動、一覧の ✕ で削除できます。
-            駅を選ぶと、乗換駅の「分離」(他路線の駅を動かさずに、この路線の駅だけ動かせるようにする)や
+            駅を選ぶと、このイベントでできる駅の駅名・読みの編集や、乗換駅の「分離」(他路線の駅を動かさずに、この路線の駅だけ動かせるようにする)や
             「別座標の乗換駅にする」が使えます。変更は「保存」で反映されます。
           </p>
         </div>
@@ -685,7 +715,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
       {/* line_style_change: 区間と新しい路線タイプ */}
       {event.type === 'line_style_change' && (
         <div>
-          <Label>区間: {stName(event.fromStationId)} 〜 {stName(event.toStationId)} ／ 新しい路線タイプ</Label>
+          <Label>区間: {stName(event.fromStationId)}{event.fromPoint ? 'の先の点' : ''} 〜 {stName(event.toStationId)}{event.toPoint ? 'の手前の点' : ''} ／ 新しい路線タイプ</Label>
           <select
             value={lineStyle}
             onChange={e => setLineStyle(e.target.value as LineStyleKind)}
@@ -723,6 +753,21 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             />
           </div>
         </>
+      )}
+
+      {/* station_open: 開業する駅の駅名・種類 */}
+      {event.type === 'station_open' && (
+        <div className="space-y-2">
+          <Label>開業する駅</Label>
+          {arisesHere(event.stationId)
+            ? nameFields(event.stationId)
+            : <p className="text-xs text-slate-500">この駅は以前からある駅のため、駅名はここでは変更できません(「駅の変更」イベントを使います)</p>}
+          <ToggleGroup value={soSuspended ? 'suspended' : 'active'} onChange={v => setSoSuspended(v === 'suspended')}
+            options={[
+              { value: 'active',    label: '営業駅として開業' },
+              { value: 'suspended', label: '休止駅として開業' },
+            ]} />
+        </div>
       )}
 
       {/* station_open: insertion position */}

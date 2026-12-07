@@ -213,7 +213,7 @@ export default function RailwayApp() {
   const styleChanges: StyleChangeHint[] = currentStep && currentStep.orderIndex !== undefined
     ? data.events.flatMap(e =>
         e.type === 'line_style_change' && e.date === currentStep.date && e.orderIndex === currentStep.orderIndex
-          ? [{ lineId: e.lineId, fromStationId: e.fromStationId, toStationId: e.toStationId }]
+          ? [{ lineId: e.lineId, fromStationId: e.fromStationId, toStationId: e.toStationId, fromPoint: e.fromPoint, toPoint: e.toPoint }]
           : [])
     : []
 

@@ -60,8 +60,7 @@ interface WizardState {
   lineSuspendedIds: string[]        // 休止駅として開業する駅
 
   lsLineId: string                  // 路線タイプ変更: 対象の路線
-  lsFromId: string | null           // 区間の両端の駅(選んだ順)
-  lsToId: string | null
+  lsEnds: LsEnd[]                   // 区間の両端(選んだ順。駅、または線の途中の点)
   lsStyle: LineStyleKind            // 新しい路線タイプ
 
   soLineId: string
@@ -105,8 +104,7 @@ function initState(date?: string): WizardState {
     lineStyle: 'normal',
     lineSuspendedIds: [],
     lsLineId: '',
-    lsFromId: null,
-    lsToId: null,
+    lsEnds: [],
     lsStyle: 'suspended',
     soLineId: '',
     soAfterStationId: null,
@@ -222,6 +220,11 @@ function StationOrderList({ stationIds, allStations, pendingStations, onReorder,
   )
 }
 
+// 路線タイプ変更の区間の端: 駅、または線の途中の点(その点がある駅間つき)
+type LsEnd =
+  | { stationId: string }
+  | { point: { x: number; y: number }; fromStationId: string; toStationId: string }
+
 // ── Main component ─────────────────────────────────────────────
 
 interface Props {
@@ -302,10 +305,9 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         patch({ scStationId: id })
         break
       case 'line_style_change': {
-        // 区間の両端の駅を順にクリック
+        // 区間の両端を順にクリック(駅)
         if (!w.lsLineId || !activeStationsOnLine(w.lsLineId).includes(id)) break
-        if (!w.lsFromId || w.lsToId) patch({ lsFromId: id, lsToId: null })
-        else if (id !== w.lsFromId) patch({ lsToId: id })
+        patch({ lsEnds: w.lsEnds.length === 1 ? [w.lsEnds[0], { stationId: id }] : [{ stationId: id }] })
         break
       }
       case 'station_change': {
@@ -333,7 +335,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
   }
 
   // 路線の途中(区間)をクリックしたとき
-  function handleSegmentClick(seg: SegmentRef) {
+  function handleSegmentClick(seg: SegmentRef, at: { x: number; y: number }) {
     switch (w.type) {
       case 'line_close':
         // 路線を選ぶ。一部区間の廃止では、クリックした駅間をそのまま廃止区間にする(駅クリックで広げられる)
@@ -342,23 +344,55 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           : { clLineId: seg.lineId, clFromId: null, clToId: null })
         break
       case 'line_style_change':
-        // クリックした駅間をそのまま対象の区間にする(駅クリックで広げられる)
-        patch({ lsLineId: seg.lineId, lsFromId: seg.fromStationId, lsToId: seg.toStationId })
+      {
+        // 線の途中をクリック: その位置(線の上にぴったり乗せる)を区間の端にする
+        const al = mapState.activeLines.find(l => l.line.id === seg.lineId)
+        if (!al) break
+        const pts = buildLinePoints(al.stationIds, new Map(allStations.map(st => [st.id, st])), geometries.find(g => g.lineId === seg.lineId))
+        const end: LsEnd = { point: nearestOnLine(pts, at, getMapStyle(data.styleScale).scale), fromStationId: seg.fromStationId, toStationId: seg.toStationId }
+        const sameLine = w.lsLineId === seg.lineId
+        patch({ lsLineId: seg.lineId, lsEnds: sameLine && w.lsEnds.length === 1 ? [w.lsEnds[0], end] : [end] })
         break
+      }
       case 'section_replace':
         selectOldLine(seg.lineId)
         break
     }
   }
 
-  // 路線タイプ変更: 選んだ2駅を路線上の並び順にそろえた区間
+  // 路線タイプ変更: 選んだ2つの端を路線上の並び順にそろえた区間。
+  // fromId / toId は区間を挟む駅、fromPoint / toPoint は端が線の途中の点の場合の位置
   const lsSection = (() => {
-    if (w.type !== 'line_style_change' || !w.lsFromId || !w.lsToId) return null
+    if (w.type !== 'line_style_change' || w.lsEnds.length < 2) return null
     const ids = activeStationsOnLine(w.lsLineId)
-    const a = ids.indexOf(w.lsFromId), b = ids.indexOf(w.lsToId)
-    if (a === -1 || b === -1 || a === b) return null
-    return { fromId: ids[Math.min(a, b)], toId: ids[Math.max(a, b)] }
+    // 並び順での位置(点は、その駅間の途中 = 手前の駅 + 0.5)
+    const posOfEnd = (e: LsEnd) => {
+      if ('stationId' in e) return ids.indexOf(e.stationId)
+      const i = ids.indexOf(e.fromStationId)
+      return i === -1 || ids[i + 1] !== e.toStationId ? -1 : i + 0.5
+    }
+    let [lo, hi] = w.lsEnds
+    if (posOfEnd(lo) === -1 || posOfEnd(hi) === -1) return null
+    if (posOfEnd(lo) > posOfEnd(hi)) [lo, hi] = [hi, lo]
+    if ('stationId' in lo && 'stationId' in hi && lo.stationId === hi.stationId) return null
+    return {
+      fromId: 'stationId' in lo ? lo.stationId : lo.fromStationId,
+      toId:   'stationId' in hi ? hi.stationId : hi.toStationId,
+      fromPoint: 'point' in lo ? lo.point : undefined,
+      toPoint:   'point' in hi ? hi.point : undefined,
+    }
   })()
+  // 区間の端の呼び名(駅名、または「A〜B間の点」)
+  const lsEndName = (stationId: string | undefined, other: 'next' | 'prev', isPoint: boolean) => {
+    const nm = (id?: string) => allStations.find(s => s.id === id)?.name ?? ''
+    if (!isPoint) return nm(stationId)
+    const ids = activeStationsOnLine(w.lsLineId)
+    const i = ids.indexOf(stationId ?? '')
+    const o = ids[other === 'next' ? i + 1 : i - 1]
+    return other === 'next' ? `${nm(stationId)}〜${nm(o)}間の点` : `${nm(o)}〜${nm(stationId)}間の点`
+  }
+  const lsFromName = lsSection ? lsEndName(lsSection.fromId, 'next', !!lsSection.fromPoint) : ''
+  const lsToName   = lsSection ? lsEndName(lsSection.toId, 'prev', !!lsSection.toPoint) : ''
 
   function handlePlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) {
     // 駅開業で路線の途中に置く場合は、駅を線の上にぴったり乗せる(線の形を変えずに駅を置ける)
@@ -432,7 +466,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         break
       case 'line_style_change':
         if (!w.lsLineId) return '路線タイプを変更する路線を選択してください'
-        if (!lsSection) return '路線タイプを変更する区間の両端の駅を地図で選択してください'
+        if (!lsSection) return '路線タイプを変更する区間の両端(駅、または線の途中)を地図で選択してください'
         break
       case 'section_replace':
         if (!w.srOldLineId) return '改編する路線を選択してください'
@@ -486,8 +520,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           return w.rnName.trim() ? `${cur} → ${w.rnName.trim()} 改称${state}` : `${cur}${state}`
         }
         case 'line_style_change': {
-          const nm = (id?: string) => allStations.find(s => s.id === id)?.name ?? ''
-          return `${data.lines.find(l => l.id === w.lsLineId)?.name} ${nm(lsSection?.fromId)}〜${nm(lsSection?.toId)} ${LINE_STYLE_LABELS[w.lsStyle]}に変更`
+          return `${data.lines.find(l => l.id === w.lsLineId)?.name} ${lsFromName}〜${lsToName} ${LINE_STYLE_LABELS[w.lsStyle]}に変更`
         }
         case 'section_replace': return `${data.lines.find(l => l.id === w.srOldLineId)?.name} 区間改編`
         default: return '(イベント)'
@@ -572,6 +605,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         event = {
           id: genId(), date, orderIndex, type: 'line_style_change', lineId: w.lsLineId,
           fromStationId: lsSection!.fromId, toStationId: lsSection!.toId, style: w.lsStyle, label,
+          fromPoint: lsSection!.fromPoint, toPoint: lsSection!.toPoint,
         }
         break
       case 'section_replace': {
@@ -618,6 +652,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
   const map: {
     mode: MapEditorMode
     selectedIds: string[]
+    markPoints?: { x: number; y: number }[]
     previewFromId?: string
     highlightStationIds?: string[]
     highlightLineId?: string
@@ -650,9 +685,10 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         return { mode: 'single-select', selectedIds: w.rnStationId ? [w.rnStationId] : [],
           hint: '駅名・状態を変更する駅をクリックして選択' }
       case 'line_style_change':
-        return { mode: 'multi-select', selectedIds: [w.lsFromId, w.lsToId].filter((id): id is string => !!id),
+        return { mode: 'multi-select', selectedIds: w.lsEnds.flatMap(e => ('stationId' in e ? [e.stationId] : [])),
+          markPoints: w.lsEnds.flatMap(e => ('point' in e ? [e.point] : [])),
           highlightLineId: w.lsLineId || undefined, segmentMode: 'select',
-          hint: '路線タイプを変える区間をクリック / 区間の両端の駅を順にクリックして範囲を指定' }
+          hint: '区間の両端を順にクリック(駅、または線の途中のどこでも)' }
       case 'line_close':
         if (w.clPartial) {
           return { mode: 'multi-select', selectedIds: [w.clFromId, w.clToId].filter((id): id is string => !!id),
@@ -685,6 +721,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           segmentMode={map.segmentMode}
           allowLink={w.type === 'line_open' || w.type === 'line_extend'}
           onSegmentClick={handleSegmentClick}
+          markPoints={map.markPoints}
           hint={map.hint}
           canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
         />,
@@ -949,23 +986,23 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         {/* ──── line_style_change ──── */}
         {w.type === 'line_style_change' && (
           <>
-            <Field label="路線（右の地図で区間をクリック）">
+            <Field label="路線（右の地図で線か駅をクリック）">
               <LineSelector lines={activeLines} value={w.lsLineId}
-                onChange={v => patch({ lsLineId: v, lsFromId: null, lsToId: null })} />
+                onChange={v => patch({ lsLineId: v, lsEnds: [] })} />
             </Field>
             {w.lsLineId && (
-              <Field label="路線タイプを変える区間（右の地図で区間か、両端の駅をクリック）">
+              <Field label="路線タイプを変える区間（右の地図で、両端にする駅か線の途中をクリック）">
                 {lsSection ? (
                   <div className="flex items-center gap-2">
                     <span className="text-sm text-white bg-amber-800/70 px-2 py-0.5 rounded">
-                      {allStations.find(s => s.id === lsSection.fromId)?.name} 〜 {allStations.find(s => s.id === lsSection.toId)?.name}
+                      {lsFromName} 〜 {lsToName}
                     </span>
-                    <button onClick={() => patch({ lsFromId: null, lsToId: null })}
+                    <button onClick={() => patch({ lsEnds: [] })}
                       className="text-xs text-slate-400 hover:text-white">選び直す</button>
                   </div>
                 ) : (
                   <p className="text-xs text-slate-500">
-                    {w.lsFromId ? 'もう一方の端の駅をクリックしてください' : '未選択'}
+                    {w.lsEnds.length === 1 ? 'もう一方の端(駅、または線の途中)をクリックしてください' : '未選択'}
                   </p>
                 )}
               </Field>
