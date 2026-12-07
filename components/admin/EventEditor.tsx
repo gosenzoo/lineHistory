@@ -95,6 +95,9 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
 
   // line_open / line_extend: 駅の追加・削除・移動(保存するまでの編集内容)
   const [stIds, setStIds] = useState<string[]>(event.type === 'line_open' || event.type === 'line_extend' ? event.stationIds : [])
+  // 休止駅として開業する駅
+  const [susIds, setSusIds] = useState<string[]>(event.type === 'line_open' || event.type === 'line_extend' ? event.suspendedStationIds ?? [] : [])
+  const suspendedStationIds = (() => { const l = susIds.filter(id => stIds.includes(id)); return l.length > 0 ? l : undefined })()
   const [addedStations, setAddedStations] = useState<Station[]>([])                       // この編集で新しく置いた駅
   const [patches, setPatches] = useState<Record<string, Partial<Station>>>({})           // 駅への変更(位置・同じ駅の設定など)
   const [replacements, setReplacements] = useState<{ oldId: string; newId: string }[]>([]) // 分離で付け替えた駅(元 → 新)
@@ -185,14 +188,14 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     switch (event.type) {
       case 'line_open':
         if (stIds.length < 2) { alert('路線の駅は2つ以上必要です'); return }
-        updatedEvent = { ...event, date, orderIndex, label, segments, stationIds: stIds }
+        updatedEvent = { ...event, date, orderIndex, label, segments, stationIds: stIds, suspendedStationIds }
         break
       case 'station_open':
         updatedEvent = { ...event, date, orderIndex, label, segments, afterStationId }
         break
       case 'line_extend':
         if (stIds.length < 1) { alert('延伸する駅は1つ以上必要です'); return }
-        updatedEvent = { ...event, date, orderIndex, label, segments, direction: extDir, stationIds: stIds }
+        updatedEvent = { ...event, date, orderIndex, label, segments, direction: extDir, stationIds: stIds, suspendedStationIds }
         break
       case 'section_close':
         updatedEvent = { ...event, date, orderIndex, label, segments, eraseFrom }
@@ -257,8 +260,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   const pvEvents: RailwayEvent[] = data.events.map(e => {
     if (e.id !== event.id) return e
     const segments = segs.length > 0 ? segs : undefined
-    if (event.type === 'line_open') return { ...event, segments, stationIds: stIds }
-    if (event.type === 'line_extend') return { ...event, segments, stationIds: stIds, direction: extDir }
+    if (event.type === 'line_open') return { ...event, segments, stationIds: stIds, suspendedStationIds }
+    if (event.type === 'line_extend') return { ...event, segments, stationIds: stIds, direction: extDir, suspendedStationIds }
     if (event.type === 'station_open') return { ...event, segments, afterStationId }
     if (event.type === 'line_style_change') return { ...event, style: lineStyle }
     if (event.type === 'station_change') return e
@@ -432,7 +435,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
           // 路線開業・延伸: 地図上で駅を追加・移動できる
           <MapEditor
             stations={stationsAt(data.stations.map(applyMove), pvEvents, event.date, event.orderIndex)}
-            pendingStations={addedStations.map(applyMove)}
+            pendingStations={addedStations.map(applyMove).map(s => (suspendedStationIds?.includes(s.id) ? { ...s, suspended: true } : s))}
             mapState={mapState} geometries={pvGeometries}
             mode="single-select" selectedIds={selSt ? [selSt] : []}
             highlightLineId={highlightLineId}
@@ -558,6 +561,14 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
                     {shared && <span className="text-xs text-amber-300 shrink-0">他路線と共有</span>}
                     {linked && <span className="text-xs text-purple-300 shrink-0">別座標の乗換駅</span>}
                     {isNew && !shared && <span className="text-xs text-yellow-400 shrink-0">新規</span>}
+                    <button
+                      onClick={e => { e.stopPropagation(); setSusIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id])) }}
+                      aria-pressed={susIds.includes(id)}
+                      title="休止駅として開業する(灰色で表示)"
+                      className={`text-xs px-1.5 py-0.5 rounded shrink-0 ${susIds.includes(id) ? 'bg-slate-400 text-slate-900 font-medium' : 'bg-slate-600 text-slate-400 hover:text-white'}`}
+                    >
+                      休止
+                    </button>
                     <button
                       onClick={e => { e.stopPropagation(); removeStation(id) }}
                       aria-label={`${s?.name ?? '駅'}を削除`}

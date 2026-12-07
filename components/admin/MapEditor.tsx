@@ -38,6 +38,8 @@ interface Props {
   geometries?: LineGeometry[]
   mode: MapEditorMode
   selectedIds: string[]
+  // 点線のつなぎ始めになる既存駅(延伸の起点)。選択した駅の列の前につないで点線を引く
+  previewFromId?: string
   onStationClick?: (id: string) => void
   // seg: 路線の途中(区間)をクリックして配置した場合、その区間
   // linkTo: 駅名を入れる代わりに既存の駅をクリックした場合、その駅(同じ駅として扱う)
@@ -70,6 +72,7 @@ export default function MapEditor({
   geometries = [],
   mode,
   selectedIds,
+  previewFromId,
   onStationClick,
   onPlace,
   segmentMode,
@@ -253,9 +256,9 @@ export default function MapEditor({
           })}
 
           {/* Selected station path preview (straight lines as placeholder) */}
-          {selectedIds.length > 1 && (
+          {(previewFromId ? [previewFromId, ...selectedIds] : selectedIds).length > 1 && (
             <polyline
-              points={selectedIds
+              points={(previewFromId ? [previewFromId, ...selectedIds] : selectedIds)
                 .map(id => stationMap.get(id))
                 .filter((s): s is Station | PendingStation => !!s)
                 .map(s => `${s.x},${s.y}`)

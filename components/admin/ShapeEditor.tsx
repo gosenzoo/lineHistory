@@ -55,6 +55,7 @@ export default function ShapeEditor({
   const [selectedSeg, setSelectedSeg] = useState<number | null>(null)
   const svgRef = useRef<SVGSVGElement>(null)
   const dragMovedRef = useRef(false)
+  const dragEndAtRef = useRef(0)   // 曲がり点のドラッグを終えた時刻(直後のクリックを無視するため)
   const dragStartRef = useRef({ x: 0, y: 0 })   // ドラッグ開始時のポインタ位置(画面px)
   // 吸着: ドラッグ中の曲がり点の x・y を、近くの駅・曲がり点の座標にそろえる
   const [snapOn, setSnapOn] = useSnapSetting()
@@ -87,6 +88,8 @@ export default function ShapeEditor({
   function handleSubsegmentClick(e: React.MouseEvent, segIdx: number, insertIdx: number) {
     e.stopPropagation()
     if (panZoom.wasGesturing()) return
+    // 曲がり点を離した直後のクリックは無視する(吸着で点がポインタからずれていると、線の上を離したことになり点が増えてしまう)
+    if (performance.now() - dragEndAtRef.current < 400) return
     const coords = toSVGCoords(e)
     setSelectedSeg(null)
     setSelectedWP({ segIdx, wpIdx: insertIdx })   // 追加した曲がり点を選択しておく(すぐ丸みを調整できる)
@@ -143,6 +146,7 @@ export default function ShapeEditor({
 
   function handleSVGPointerUp() {
     setGuide(null)
+    if (dragState) dragEndAtRef.current = performance.now()
     if (dragState && !dragMovedRef.current) {
       const { segmentIdx, waypointIdx } = dragState
       setSelectedSeg(null)

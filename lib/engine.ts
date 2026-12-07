@@ -249,13 +249,21 @@ export function stationsAt(
   upToDate?: string,
   upToOrderIndex?: number
 ): Station[] {
-  const changes = sortEvents(events.filter(e => e.type === 'station_change' && inRange(e, upToDate, upToOrderIndex)))
+  const changes = sortEvents(events.filter(e =>
+    (e.type === 'station_change'
+      || ((e.type === 'line_open' || e.type === 'line_extend') && (e.suspendedStationIds?.length ?? 0) > 0))
+    && inRange(e, upToDate, upToOrderIndex)))
   if (changes.length === 0) return stations
   // 同じ駅として扱う駅(座標違いの乗換駅)は、まとめて変更する
   const keyOf = makeGroupKey(stations)
   const names = new Map<string, { name: string; reading?: string }>()
   const suspended = new Map<string, boolean>()
   for (const e of changes) {
+    if (e.type === 'line_open' || e.type === 'line_extend') {
+      // 休止駅として開業する駅(その路線の駅に含まれるものだけ)
+      for (const sid of e.suspendedStationIds ?? []) if (e.stationIds.includes(sid)) suspended.set(keyOf(sid), true)
+      continue
+    }
     if (e.type !== 'station_change') continue
     const key = keyOf(e.stationId)
     if (e.newName !== undefined) names.set(key, { name: e.newName, reading: e.newReading })

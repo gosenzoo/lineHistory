@@ -47,6 +47,7 @@ export interface LineOpenEvent extends BaseEvent {
   type: 'line_open'
   lineId: string
   stationIds: string[]
+  suspendedStationIds?: string[]   // 開業する駅のうち、休止駅として開業する駅
 }
 
 export interface StationOpenEvent extends BaseEvent {
@@ -60,6 +61,7 @@ export interface LineExtendEvent extends BaseEvent {
   type: 'line_extend'
   lineId: string
   stationIds: string[]
+  suspendedStationIds?: string[]   // 延伸で開業する駅のうち、休止駅として開業する駅
   direction: 'start' | 'end'
   extAnimFrom?: 'junction' | 'tip'  // アニメーション開始端（junction=接続点, tip=新端駅）
 }

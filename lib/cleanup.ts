@@ -122,7 +122,9 @@ export function replaceStationOnLine(
   function swapIds(e: RailwayEvent): RailwayEvent {
     switch (e.type) {
       case 'line_open': case 'line_extend':
-        return e.lineId === lineId ? { ...e, stationIds: e.stationIds.map(swap) } : e
+        return e.lineId === lineId
+          ? { ...e, stationIds: e.stationIds.map(swap), ...(e.suspendedStationIds ? { suspendedStationIds: e.suspendedStationIds.map(swap) } : {}) }
+          : e
       case 'station_open':
         return e.lineId === lineId
           ? { ...e, stationId: swap(e.stationId), afterStationId: e.afterStationId === null ? null : swap(e.afterStationId) }

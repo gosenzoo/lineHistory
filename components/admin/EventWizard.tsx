@@ -57,6 +57,7 @@ interface WizardState {
   lineAnimDir: 'start' | 'end'      // 新規路線のアニメーション開始端
   lineExtAnimFrom: 'junction' | 'tip'  // 延伸のアニメーション開始端
   lineStyle: LineStyleKind          // 開業・延伸する区間の路線タイプ
+  lineSuspendedIds: string[]        // 休止駅として開業する駅
 
   lsLineId: string                  // 路線タイプ変更: 対象の路線
   lsFromId: string | null           // 区間の両端の駅(選んだ順)
@@ -102,6 +103,7 @@ function initState(date?: string): WizardState {
     lineAnimDir: 'start',
     lineExtAnimFrom: 'junction',
     lineStyle: 'normal',
+    lineSuspendedIds: [],
     lsLineId: '',
     lsFromId: null,
     lsToId: null,
@@ -178,12 +180,14 @@ function LineSelector({ lines, value, onChange, placeholder = '路線を選択' 
   )
 }
 
-function StationOrderList({ stationIds, allStations, pendingStations, onReorder, onRemove }: {
+function StationOrderList({ stationIds, allStations, pendingStations, onReorder, onRemove, suspendedIds, onToggleSuspended }: {
   stationIds: string[]
   allStations: { id: string; name: string }[]
   pendingStations: PendingStation[]
   onReorder: (ids: string[]) => void
   onRemove: (id: string) => void
+  suspendedIds: string[]                    // 休止駅として開業する駅
+  onToggleSuspended: (id: string) => void
 }) {
   const nameOf = (id: string) =>
     allStations.find(s => s.id === id)?.name ?? pendingStations.find(s => s.id === id)?.name ?? id
@@ -204,6 +208,11 @@ function StationOrderList({ stationIds, allStations, pendingStations, onReorder,
         <li key={id} className="flex items-center gap-2 bg-slate-700 rounded px-2 py-1">
           <span className="text-slate-400 text-xs w-4">{i + 1}</span>
           <span className="flex-1 text-white text-sm">{nameOf(id)}</span>
+          <button onClick={() => onToggleSuspended(id)} aria-pressed={suspendedIds.includes(id)}
+            title="休止駅として開業する(灰色で表示)"
+            className={`text-xs px-1.5 py-0.5 rounded ${suspendedIds.includes(id) ? 'bg-slate-400 text-slate-900 font-medium' : 'bg-slate-600 text-slate-400 hover:text-white'}`}>
+            休止
+          </button>
           <button onClick={() => move(i, -1)} disabled={i === 0} className="text-slate-400 hover:text-white disabled:opacity-20 text-xs px-1">↑</button>
           <button onClick={() => move(i, 1)} disabled={i === stationIds.length - 1} className="text-slate-400 hover:text-white disabled:opacity-20 text-xs px-1">↓</button>
           <button onClick={() => onRemove(id)} className="text-red-400 hover:text-red-300 text-xs px-1">✕</button>
@@ -488,6 +497,11 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
 
     let event: RailwayEvent
     // 開業・延伸する区間の路線タイプ(通常以外なら、できる駅間すべてに設定する)
+    // 休止駅として開業する駅(このイベントの駅に含まれるものだけ)
+    const suspendedOf = (ids: string[]) => {
+      const list = w.lineSuspendedIds.filter(id => ids.includes(id))
+      return list.length > 0 ? list : undefined
+    }
     const styledSegments = (ids: string[]): LineSegmentGeometry[] | undefined =>
       w.lineStyle === 'normal'
         ? undefined
@@ -499,6 +513,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         const lineId = genId()
         newLines = [...newLines, { id: lineId, name: w.lineNewName.trim(), color: w.lineNewColor }]
         event = { id: genId(), date, orderIndex, type: 'line_open', lineId, stationIds: w.lineStationIds, label,
+          suspendedStationIds: suspendedOf(w.lineStationIds),
           segments: styledSegments(w.lineStationIds) }
         updateGeo(lineId, { animDirection: w.lineAnimDir })
         break
@@ -509,6 +524,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         const direction = w.lineJunctionId === lineIds[0] ? 'start' : 'end'
         const stationIds = direction === 'start' ? [...w.lineStationIds].reverse() : w.lineStationIds
         event = { id: genId(), date, orderIndex, type: 'line_extend', lineId: w.lineExistingId, stationIds, direction, label,
+          suspendedStationIds: suspendedOf(stationIds),
           // 新しくできる駅間: 起点の駅と、延伸する駅(路線の並び順)
           segments: styledSegments(direction === 'start' ? [...stationIds, w.lineJunctionId!] : [w.lineJunctionId!, ...stationIds]) }
         updateGeo(w.lineExistingId, { extAnimFrom: w.lineExtAnimFrom })
@@ -594,9 +610,15 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         .filter(Boolean))]
     : []
 
+  // 休止駅として開業する駅は、地図でも灰色で見せる
+  const markSuspended = <T extends { id: string; suspended?: boolean }>(s: T): T =>
+    (w.type === 'line_open' || w.type === 'line_extend') && w.lineStationIds.includes(s.id) && w.lineSuspendedIds.includes(s.id)
+      ? { ...s, suspended: true } : s
+
   const map: {
     mode: MapEditorMode
     selectedIds: string[]
+    previewFromId?: string
     highlightStationIds?: string[]
     highlightLineId?: string
     canPlace?: boolean
@@ -613,6 +635,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
             highlightLineId: w.lineExistingId || undefined, hint: '紫色の端駅をクリックして、延伸する路線と起点を選択' }
         }
         return { mode: 'multi-select', selectedIds: w.lineStationIds,
+          previewFromId: w.lineJunctionId,   // 起点の既存駅から、延伸先の駅へ点線をつなぐ
           highlightStationIds: [w.lineJunctionId],
           highlightLineId: w.lineExistingId || undefined, canPlace: true,
           hint: '延伸先の駅を起点から近い順にクリック / 空白をクリックして新駅を配置' }
@@ -652,9 +675,9 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     <div className="flex flex-col gap-4 text-slate-200">
       {mapHost && createPortal(
         <MapEditor
-          stations={datedStations} pendingStations={w.pendingStations}
+          stations={datedStations.map(markSuspended)} pendingStations={w.pendingStations.map(markSuspended)}
           mapState={mapState} geometries={geometries}
-          mode={map.mode} selectedIds={map.selectedIds}
+          mode={map.mode} selectedIds={map.selectedIds} previewFromId={map.previewFromId}
           highlightStationIds={map.highlightStationIds}
           highlightLineId={map.highlightLineId}
           onStationClick={handleStationClick}
@@ -763,7 +786,11 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
                 <Field label={isExtend ? '延伸先の駅（右の地図で、起点から近い順にクリック）' : '経由駅（右の地図で順番にクリック）'}>
                   <StationOrderList stationIds={w.lineStationIds} allStations={datedStations} pendingStations={w.pendingStations}
                     onReorder={ids => patch({ lineStationIds: ids })}
-                    onRemove={id => patch({ lineStationIds: w.lineStationIds.filter(x => x !== id) })} />
+                    onRemove={id => patch({ lineStationIds: w.lineStationIds.filter(x => x !== id) })}
+                    suspendedIds={w.lineSuspendedIds}
+                    onToggleSuspended={id => patch({ lineSuspendedIds: w.lineSuspendedIds.includes(id)
+                      ? w.lineSuspendedIds.filter(x => x !== id) : [...w.lineSuspendedIds, id] })} />
+                  <p className="text-xs text-slate-500 mt-1">「休止」を押した駅は、休止駅(灰色)として開業します</p>
                 </Field>
               )}
 
