@@ -56,6 +56,7 @@ function buildPlaySteps(events: RailwayEvent[], months: string[]): PlayStep[] {
           && (ev.type === 'line_open' || ev.type === 'line_extend' || ev.type === 'line_close' || ev.type === 'section_close'
             || ev.type === 'line_style_change'
             || ev.type === 'station_open'      // 駅開業も、駅の出現アニメーションが終わるまで待つ
+            || !!ev.labelOffsets               // 駅名の位置の移動が終わるまで待つ
             || ev.type === 'station_change')   // 駅の変更も、駅名・状態のアニメーションが終わるまで待つ
       )
       steps.push({ date: e.date, orderIndex: e.orderIndex, monthIdx, hasLineAnim })

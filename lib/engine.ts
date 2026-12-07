@@ -267,20 +267,23 @@ export function stationsAt(
   const changes = sortEvents(events.filter(e =>
     (e.type === 'station_change'
       || ((e.type === 'line_open' || e.type === 'line_extend') && (e.suspendedStationIds?.length ?? 0) > 0)
-      || (e.type === 'station_open' && !!e.suspended))
+      || (e.type === 'station_open' && !!e.suspended)
+      || !!e.labelOffsets)
     && inRange(e, upToDate, upToOrderIndex)))
   if (changes.length === 0) return stations
   // 同じ駅として扱う駅(座標違いの乗換駅)は、まとめて変更する
   const keyOf = makeGroupKey(stations)
   const names = new Map<string, { name: string; reading?: string }>()
   const suspended = new Map<string, boolean>()
+  const offsets = new Map<string, { dx: number; dy: number }>()   // 駅名ラベルの位置(駅ごと)
   for (const e of changes) {
+    for (const [sid, off] of Object.entries(e.labelOffsets ?? {})) offsets.set(sid, off)
     if (e.type === 'line_open' || e.type === 'line_extend') {
       // 休止駅として開業する駅(その路線の駅に含まれるものだけ)
       for (const sid of e.suspendedStationIds ?? []) if (e.stationIds.includes(sid)) suspended.set(keyOf(sid), true)
       continue
     }
-    if (e.type === 'station_open') { suspended.set(keyOf(e.stationId), true); continue }
+    if (e.type === 'station_open') { if (e.suspended) suspended.set(keyOf(e.stationId), true); continue }
     if (e.type !== 'station_change') continue
     const key = keyOf(e.stationId)
     if (e.newName !== undefined) names.set(key, { name: e.newName, reading: e.newReading })
@@ -290,8 +293,14 @@ export function stationsAt(
     const key = keyOf(s.id)
     const r = names.get(key)
     const sus = suspended.get(key)
-    if (!r && sus === undefined) return s
-    return { ...s, ...(r ? { name: r.name, reading: r.reading } : {}), ...(sus === undefined ? {} : { suspended: sus || undefined }) }
+    const off = offsets.get(s.id)
+    if (!r && sus === undefined && !off) return s
+    return {
+      ...s,
+      ...(r ? { name: r.name, reading: r.reading } : {}),
+      ...(sus === undefined ? {} : { suspended: sus || undefined }),
+      ...(off ? { labelOffset: off.dx === 0 && off.dy === 0 ? undefined : off } : {}),
+    }
   })
 }
 

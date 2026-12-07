@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom'
 import type { RailwayData, RailwayEvent, Line, LineStyleKind, StationStateKind, LineSegmentGeometry } from '@/lib/types'
 import { LINE_STYLE_KINDS, LINE_STYLE_LABELS } from '@/lib/types'
 import { computeMapState, stationsAt, geometriesAt } from '@/lib/engine'
-import { buildLinePoints, nearestOnLine } from '@/lib/geometry'
+import { buildLinePoints, nearestOnLine, locateOnLine } from '@/lib/geometry'
 import { getMapStyle } from '@/lib/mapStyle'
 import MapEditor, { type PendingStation, type MapEditorMode, type SegmentRef } from './MapEditor'
 
@@ -357,6 +357,10 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
       case 'section_replace':
         selectOldLine(seg.lineId)
         break
+      case 'station_open':
+        // 路線をクリック: 駅を追加する路線を選ぶ(置きかけの駅は破棄する)
+        patch({ soLineId: seg.lineId, soAfterStationId: null, soStationId: '', pendingStations: [] })
+        break
     }
   }
 
@@ -394,14 +398,26 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
   const lsFromName = lsSection ? lsEndName(lsSection.fromId, 'next', !!lsSection.fromPoint) : ''
   const lsToName   = lsSection ? lsEndName(lsSection.toId, 'prev', !!lsSection.toPoint) : ''
 
+  // 駅開業: 選んだ路線の線の上で、点にいちばん近い位置と、その直前の駅
+  function soLocate(p: { x: number; y: number }): { x: number; y: number; afterStationId: string } | null {
+    const al = mapState.activeLines.find(l => l.line.id === w.soLineId)
+    if (!al) return null
+    const stMap = new Map(allStations.map(st => [st.id, st]))
+    const ids = al.stationIds.filter(id => stMap.has(id))
+    if (ids.length < 2) return null
+    const pts = buildLinePoints(ids, stMap, geometries.find(g => g.lineId === w.soLineId))
+    const loc = locateOnLine(pts, p, getMapStyle(data.styleScale).scale)
+    return { x: loc.x, y: loc.y, afterStationId: ids[loc.after] }
+  }
+
   function handlePlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) {
-    // 駅開業で路線の途中に置く場合は、駅を線の上にぴったり乗せる(線の形を変えずに駅を置ける)
-    if (w.type === 'station_open' && seg) {
-      const al = mapState.activeLines.find(l => l.line.id === seg.lineId)
-      if (al) {
-        const pts = buildLinePoints(al.stationIds, new Map(allStations.map(st => [st.id, st])), geometries.find(g => g.lineId === seg.lineId))
-        ;({ x, y } = nearestOnLine(pts, { x, y }, getMapStyle(data.styleScale).scale))
-      }
+    // 駅開業: 選んだ路線の線の上に駅をぴったり乗せ(線の形を変えずに駅を置ける)、挿入位置もその位置から決める
+    let soAfter: string | null = null
+    if (w.type === 'station_open') {
+      const loc = soLocate({ x, y })
+      if (!loc) return   // 路線を選ぶまでは置けない
+      ;({ x, y } = loc)
+      soAfter = loc.afterStationId
     }
     // linkTo: 既存の駅と同じ駅として扱う(座標違いの乗換駅)
     const s: PendingStation = { id: genId(), name, x, y, reading, linkedTo: linkTo }
@@ -411,11 +427,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         setW(prev => ({ ...prev, pendingStations: [...prev.pendingStations, s], lineStationIds: [...prev.lineStationIds, s.id] }))
         break
       case 'station_open':
-        // 路線の途中をクリックして置いた場合は、路線と挿入位置もその区間から決まる
-        setW(prev => ({
-          ...prev, pendingStations: [...prev.pendingStations, s], soStationId: s.id,
-          ...(seg ? { soLineId: seg.lineId, soAfterStationId: seg.fromStationId } : {}),
-        }))
+        // 置き直した場合は、前に置いた駅と入れ替える
+        setW(prev => ({ ...prev, pendingStations: [s], soStationId: s.id, soAfterStationId: soAfter }))
         break
     }
   }
@@ -657,6 +670,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     highlightStationIds?: string[]
     highlightLineId?: string
     canPlace?: boolean
+    snapOntoLine?: boolean   // 駅を置く位置を、選んだ路線の線の上に乗せる(駅開業)
     segmentMode?: 'place' | 'select'
     hint?: string
   } = (() => {
@@ -675,9 +689,14 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           highlightLineId: w.lineExistingId || undefined, canPlace: true,
           hint: '延伸先の駅を起点から近い順にクリック / 空白をクリックして新駅を配置' }
       case 'station_open':
+        // 路線を選ぶまでは駅を置けない(地図で路線をクリックして選ぶ)。選んだ後は、クリックした位置に近い線の上に駅を置く
+        if (!w.soLineId) {
+          return { mode: 'single-select', selectedIds: [], segmentMode: 'select',
+            hint: 'まず、駅を追加する路線をクリックして選択' }
+        }
         return { mode: 'single-select', selectedIds: w.soStationId ? [w.soStationId] : [],
-          highlightLineId: w.soLineId || undefined, canPlace: true, segmentMode: 'place',
-          hint: '路線の途中をクリックして、その位置に新駅を配置' }
+          highlightLineId: w.soLineId, canPlace: true, snapOntoLine: true,
+          hint: 'クリックした位置にいちばん近い線の上に新駅を配置(挿入位置も自動で決まります)' }
       case 'station_close':
         return { mode: 'single-select', selectedIds: w.scStationId ? [w.scStationId] : [],
           hint: '廃駅にする駅をクリックして選択' }
@@ -722,6 +741,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           allowLink={w.type === 'line_open' || w.type === 'line_extend'}
           onSegmentClick={handleSegmentClick}
           markPoints={map.markPoints}
+          snapPlace={map.snapOntoLine ? p => soLocate(p) ?? p : undefined}
           hint={map.hint}
           canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
         />,
@@ -871,9 +891,10 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         {/* ──── station_open ──── */}
         {w.type === 'station_open' && (
           <>
-            <p className="text-xs text-slate-400">右の地図で路線の途中をクリックすると、その位置に新駅を置き、路線と挿入位置も自動で入ります</p>
+            <p className="text-xs text-slate-400">まず路線を選び(右の地図で路線をクリックしても選べます)、次に地図をクリックして新駅を置きます。駅は線の上に乗り、挿入位置も自動で入ります</p>
             <Field label="追加する路線">
-              <LineSelector lines={activeLines} value={w.soLineId} onChange={v => patch({ soLineId: v, soAfterStationId: null })} />
+              <LineSelector lines={activeLines} value={w.soLineId}
+                onChange={v => patch({ soLineId: v, soAfterStationId: null, soStationId: '', pendingStations: [] })} />
             </Field>
             {w.soLineId && (
               <Field label="挿入位置（直前の駅）">

@@ -8,6 +8,7 @@ import { computeMapState, stationsAt, geometriesAt, ownLineId } from '@/lib/engi
 import { newPairsBetween } from '@/lib/migrate'
 import MapEditor, { type SegmentRef } from './MapEditor'
 import ShapeEditor, { type EditSegment } from './ShapeEditor'
+import StationLabelEditor from './StationLabelEditor'
 import { splitSegment, mergeSegments } from '@/lib/geometryEdit'
 import { buildLinePoints, nearestOnLine } from '@/lib/geometry'
 import { getMapStyle } from '@/lib/mapStyle'
@@ -106,6 +107,11 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   // このイベントで新しくできる駅間の形(曲がり点)と路線タイプ
   const [segs, setSegs] = useState<LineSegmentGeometry[]>(event.segments ?? [])
   const [shapeMode, setShapeMode] = useState(false)   // 右の地図で、形と路線タイプを編集するモード
+  // このイベントで決める駅名の位置(駅ID → ずらし量)と、右の地図で駅名の位置を編集するモード
+  const [labelOffs, setLabelOffs] = useState<Record<string, { dx: number; dy: number }>>(event.labelOffsets ?? {})
+  const [labelMode, setLabelMode] = useState(false)
+  const [labelSel, setLabelSel] = useState<string | null>(null)
+  const labelOffsets = Object.keys(labelOffs).length > 0 ? labelOffs : undefined
 
   // station_change: 変更後の駅名・読み・状態
   const [newName, setNewName]       = useState(event.type === 'station_change' ? event.newName ?? '' : '')
@@ -222,6 +228,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
         updatedEvent = { ...event, date, orderIndex, label, segments }
     }
 
+    updatedEvent = { ...updatedEvent, labelOffsets }
+
     let newEvents = data.events
       .map(e => e.id === event.id ? updatedEvent : e)
       .sort((a, b) => {
@@ -263,8 +271,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   const patchStation = (id: string, p: Partial<Station>) => setPatches(prev => ({ ...prev, [id]: { ...prev[id], ...p } }))
   const pvStations: Station[] = [...data.stations, ...addedStations].map(applyMove)
   // 編集中の内容を反映したイベント・パス設定(地図の表示と保存に使う)
-  const pvEvents: RailwayEvent[] = data.events.map(e => {
-    if (e.id !== event.id) return e
+  const pvEvents: RailwayEvent[] = data.events.map(e => (e.id === event.id ? { ...pvEvent(e), labelOffsets } : e))
+  function pvEvent(e: RailwayEvent): RailwayEvent {
     const segments = segs.length > 0 ? segs : undefined
     if (event.type === 'line_open') return { ...event, segments, stationIds: stIds, suspendedStationIds }
     if (event.type === 'line_extend') return { ...event, segments, stationIds: stIds, direction: extDir, suspendedStationIds }
@@ -272,7 +280,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     if (event.type === 'line_style_change') return { ...event, style: lineStyle }
     if (event.type === 'station_change') return e
     return { ...event, segments }
-  })
+  }
   // このイベントの時点の路線の形(編集中の内容を反映)
   const pvGeometries = geometriesAt({ stations: pvStations, events: pvEvents, geometries: data.geometries }, event.date, event.orderIndex)
 
@@ -448,7 +456,23 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   return (
     <div className="flex flex-col gap-5 text-slate-200">
       {mapHost && createPortal(
-        shapeMode && editSegments.length > 0 ? (
+        labelMode ? (
+          // 駅名の位置: このイベントの時点の路線図で、駅名をドラッグして動かす
+          <StationLabelEditor
+            stations={stationsAt(pvStations, pvEvents, event.date, event.orderIndex)}
+            mapState={afterState} geometries={pvGeometries}
+            canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
+            selectedId={labelSel} onSelect={setLabelSel}
+            onMove={(id, offset) => setLabelOffs(prev => {
+              const next = { ...prev }
+              if (offset) next[id] = offset
+              else delete next[id]
+              return next
+            })}
+            canReset={id => id in labelOffs}
+            resetLabel="の位置を、このイベントの前の位置に戻す"
+          />
+        ) : shapeMode && editSegments.length > 0 ? (
           // 形と路線タイプの編集: このイベントで新しくできる駅間に、曲がり点を置く
           <ShapeEditor
             stations={stationsAt(pvStations, pvEvents, event.date, event.orderIndex)}
@@ -533,8 +557,26 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
         </div>
       </div>
 
+      {/* 駅名の位置: このイベントの時点で駅名を動かす */}
+      <div className="rounded-lg border border-slate-700 p-3 space-y-2">
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => { setLabelMode(v => !v); setLinkingId(null) }}
+            aria-pressed={labelMode}
+            className={`text-sm px-3 py-1.5 rounded ${labelMode ? 'bg-blue-600 text-white font-medium' : 'bg-slate-700 text-slate-200 hover:bg-slate-600'}`}
+          >
+            {labelMode ? '駅名の位置の編集を終える' : '駅名の位置を編集'}
+          </button>
+          {labelOffsets && <span className="text-xs text-slate-400">このイベントで {Object.keys(labelOffs).length} 駅の位置を指定</span>}
+        </div>
+        <p className="text-xs text-slate-500 leading-relaxed">
+          右の地図で駅名をドラッグすると、このイベントの時点からの駅名の位置になります。
+          前からある駅を動かした場合、再生時はこのイベントの始めに駅名が新しい位置へ移動します。
+        </p>
+      </div>
+
       {/* 形と路線タイプ: このイベントで新しくできる駅間が対象 */}
-      {editSegments.length > 0 && (
+      {editSegments.length > 0 && !labelMode && (
         <div className="rounded-lg border border-slate-700 p-3 space-y-3">
           <div>
             <Label>右の地図で編集するもの</Label>

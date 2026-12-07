@@ -1,6 +1,6 @@
 import type { RailwayData, RailwayEvent, LineSegmentGeometry } from './types'
 import { computeMapState } from './engine'
-import { eventLineIds } from './cleanup'
+import { eventLineIds, eventStationIds } from './cleanup'
 
 // 路線ごとの「隣り合う駅の組」(路線ID → from|to の集合)
 function pairsOf(activeLines: { line: { id: string }; stationIds: string[] }[]): Map<string, [string, string][]> {
@@ -30,7 +30,35 @@ export function newPairsBetween(
 // 旧形式のデータを今の形式に直す:
 // - 駅名変更イベント(station_rename) → 駅の変更イベント(station_change)
 // - 路線ごとに持っていた形(geometries[].segments) → その駅間ができたイベントの segments
+// - 駅ごとに持っていた駅名ラベルの位置(stations[].labelOffset) → その駅ができたイベントの labelOffsets
 export function migrateData(data: RailwayData): RailwayData {
+  return migrateLabels(migrateShapes(data))
+}
+
+// 駅名ラベルの位置を、その駅が最初に出てくるイベントへ移す
+function migrateLabels(data: RailwayData): RailwayData {
+  const moved = data.stations.filter(s => s.labelOffset)
+  if (moved.length === 0) return data
+  const sorted = [...data.events].sort((a, b) => a.date.localeCompare(b.date) || a.orderIndex - b.orderIndex)
+  const add = new Map<string, Record<string, { dx: number; dy: number }>>()   // イベントID → 駅名の位置
+  for (const s of moved) {
+    const owner = sorted.find(e => eventStationIds(e).includes(s.id))
+    if (owner) add.set(owner.id, { ...add.get(owner.id), [s.id]: s.labelOffset! })
+  }
+  return {
+    ...data,
+    stations: data.stations.map(s => {
+      if (!s.labelOffset) return s
+      const rest = { ...s }
+      delete rest.labelOffset
+      return rest
+    }),
+    // すでにイベントが位置を持っている場合は、そちらを優先する
+    events: data.events.map(e => (add.has(e.id) ? { ...e, labelOffsets: { ...add.get(e.id), ...e.labelOffsets } } : e)),
+  }
+}
+
+function migrateShapes(data: RailwayData): RailwayData {
   let events = data.events.map(e =>
     (e as { type: string }).type === 'station_rename'
       ? ({ ...e, type: 'station_change' } as RailwayEvent)

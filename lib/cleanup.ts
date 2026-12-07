@@ -143,3 +143,25 @@ export function replaceStationOnLine(
     }
   }
 }
+
+// 駅名ラベルの「今の位置」を変える: その駅の位置を最後に決めているイベントを書き換える
+// (まだどのイベントも決めていなければ、その駅が最初に出てくるイベントに持たせる)。
+// offset = undefined: そのイベントでの位置の指定を外す(それより前の位置、または既定の位置に戻る)
+export function setLatestLabelOffset(
+  data: RailwayData, stationId: string, offset: { dx: number; dy: number } | undefined,
+): RailwayData {
+  const sorted = [...data.events].sort((a, b) => a.date.localeCompare(b.date) || a.orderIndex - b.orderIndex)
+  const owner = [...sorted].reverse().find(e => e.labelOffsets && stationId in e.labelOffsets)
+    ?? sorted.find(e => eventStationIds(e).includes(stationId))
+  if (!owner) return data
+  return {
+    ...data,
+    events: data.events.map(e => {
+      if (e.id !== owner.id) return e
+      const next = { ...e.labelOffsets }
+      if (offset) next[stationId] = offset
+      else delete next[stationId]
+      return { ...e, labelOffsets: Object.keys(next).length > 0 ? next : undefined }
+    }),
+  }
+}

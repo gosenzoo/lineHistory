@@ -2,7 +2,8 @@ export interface Station {
   id: string
   name: string
   reading?: string   // 駅名の下に小さく出す読み(ローマ字・かな等、任意)
-  // 駅名ラベルを既定の位置(駅の真上)からずらす量。路線スケール 1 のときの値
+  // 駅名ラベルを既定の位置(駅の真上)からずらす量。路線スケール 1 のときの値。
+  // 保存はせず、その時点までのイベントの labelOffsets から求める(stationsAt)
   labelOffset?: { dx: number; dy: number }
   // 別の座標にある駅と「同じ駅」として扱う場合の、相手の駅 ID。
   // 路線ごとに乗り入れる座標が違う乗換駅になり、両方の座標をつないだ大きな乗換駅アイコンで描く
@@ -41,6 +42,9 @@ interface BaseEvent {
   // このイベントで新しくできる駅間の形(中間点)と路線タイプ。
   // 未指定の駅間は、直線(駅の追加・廃止でできた駅間は、元の駅間の形を引き継ぐ)
   segments?: LineSegmentGeometry[]
+  // このイベントで決める駅名ラベルの位置(駅ID → 既定の位置からのずらし量。路線スケール 1 のときの値)。
+  // 駅ができるイベントで最初の位置を決め、以降は動かすイベントだけが持つ
+  labelOffsets?: Record<string, { dx: number; dy: number }>
 }
 
 export interface LineOpenEvent extends BaseEvent {

@@ -1,8 +1,7 @@
 'use client'
 
 import { useRef, useState } from 'react'
-import type { RailwayData } from '@/lib/types'
-import { computeFullMapState, stationsAt, geometriesAt } from '@/lib/engine'
+import type { Station, MapState, LineGeometry, CanvasExpansion, BackgroundImage } from '@/lib/types'
 import { buildLinePoints, lineRuns } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle } from '@/lib/mapStyle'
@@ -25,26 +24,34 @@ interface Drag {
 }
 
 interface Props {
-  data: RailwayData
+  stations: Station[]          // 駅名・駅名の位置(labelOffset)を反映した駅
+  mapState: MapState
+  geometries: LineGeometry[]
+  canvas?: CanvasExpansion
+  styleScale?: number
+  backgrounds?: BackgroundImage[]
   selectedId: string | null
   onSelect: (id: string | null) => void
-  onUpdate: (data: RailwayData) => void
+  // 駅名を動かした(offset = 既定の位置からのずらし量)。undefined = 「元に戻す」
+  onMove: (id: string, offset: { dx: number; dy: number } | undefined) => void
+  // 「元に戻す」を出すか(省略時は、位置を動かしてある駅で出す)
+  canReset?: (id: string) => boolean
+  resetLabel?: string
 }
 
-// 駅タブの地図: 駅名をクリック・タップで選び、ドラッグして位置を動かす
-export default function StationLabelEditor({ data, selectedId, onSelect, onUpdate }: Props) {
+// 駅名をクリック・タップで選び、ドラッグして位置を動かす地図(駅タブ・イベント編集で使う)
+export default function StationLabelEditor({
+  stations, mapState, geometries, canvas, styleScale, backgrounds, selectedId, onSelect, onMove, canReset, resetLabel,
+}: Props) {
+  const data = { canvas, backgrounds }
   const svgRef = useRef<SVGSVGElement>(null)
   const [drag, setDrag] = useState<Drag | null>(null)
   const dragStartRef = useRef({ x: 0, y: 0 })   // ドラッグ開始時のポインタ位置(画面px)
   const dragMovedRef = useRef(false)
   const dragEndAtRef = useRef(-1000)            // 最後にドラッグを終えた時刻(event.timeStamp)
 
-  // 廃止済みも含む全路線・全駅を、最新の駅名で描く
-  const mapState = computeFullMapState(data.lines, data.events)
-  const geometries = geometriesAt(data)   // 路線の形は、すべてのイベントを適用したもの
-  const stations = stationsAt(data.stations, data.events)
   const stationMap = new Map(stations.map(s => [s.id, s]))
-  const st = getMapStyle(data.styleScale)
+  const st = getMapStyle(styleScale)
   const su = stationUnits(stations, mapState.activeLines)   // 乗換駅のまとまり
   const activeStations = stations.filter(s => mapState.activeStationIds.has(s.id))
 
@@ -70,9 +77,7 @@ export default function StationLabelEditor({ data, selectedId, onSelect, onUpdat
     return { x: p.x, y: p.y }
   }
 
-  function setOffset(id: string, offset: { dx: number; dy: number } | undefined) {
-    onUpdate({ ...data, stations: data.stations.map(s => (s.id === id ? { ...s, labelOffset: offset } : s)) })
-  }
+  const setOffset = onMove
 
   function handleLabelPointerDown(e: React.PointerEvent, id: string) {
     e.preventDefault()
@@ -81,7 +86,7 @@ export default function StationLabelEditor({ data, selectedId, onSelect, onUpdat
     onSelect(id)
     dragMovedRef.current = false
     dragStartRef.current = { x: e.clientX, y: e.clientY }
-    const cur = data.stations.find(s => s.id === id)?.labelOffset ?? { dx: 0, dy: 0 }
+    const cur = stations.find(s => s.id === id)?.labelOffset ?? { dx: 0, dy: 0 }
     setDrag({ id, startP: toSVGCoords(e), startOffset: cur })
   }
 
@@ -175,12 +180,12 @@ export default function StationLabelEditor({ data, selectedId, onSelect, onUpdat
       </div>
 
       <div className="absolute top-2 right-2 flex gap-2">
-        {selected?.labelOffset && (
+        {selected && (canReset ? canReset(selected.id) : !!selected.labelOffset) && (
           <button
             onClick={() => setOffset(selected.id, undefined)}
             className="text-xs bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-600 px-2.5 py-1 rounded"
           >
-            「{selected.name}」の位置を元に戻す
+            「{selected.name}」{resetLabel ?? 'の位置を元に戻す'}
           </button>
         )}
         {panZoom.isTransformed && (

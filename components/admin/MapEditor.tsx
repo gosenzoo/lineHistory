@@ -56,6 +56,8 @@ interface Props {
   onSegmentClick?: (seg: SegmentRef, at: { x: number; y: number }) => void
   // 線の上に選んだ点(路線タイプ変更の区間の端など)。印を描く
   markPoints?: { x: number; y: number }[]
+  // 駅を置く位置の補正(クリックした位置 → 実際に置く位置)。線の上に乗せるときなどに使う
+  snapPlace?: (p: { x: number; y: number }) => { x: number; y: number }
   highlightStationIds?: string[]
   highlightLineId?: string  // この路線をフルカラー表示、他は暗く
   canvas?: CanvasExpansion
@@ -80,6 +82,7 @@ export default function MapEditor({
   segmentMode,
   onSegmentClick,
   markPoints,
+  snapPlace,
   allowLink = false,
   segmentFilter,
   movableIds,
@@ -174,7 +177,8 @@ export default function MapEditor({
   function handleSVGClick(e: React.MouseEvent<SVGSVGElement>) {
     if (mode === 'readonly' || !onPlace) return
     if (panZoom.wasGesturing() || justDragged(e)) return
-    const coords = toSVGCoords(e)
+    const raw = toSVGCoords(e)
+    const coords = snapPlace ? snapPlace(raw) : raw
     setPlacingAt({ ...coords, name: '', reading: '' })
   }
 

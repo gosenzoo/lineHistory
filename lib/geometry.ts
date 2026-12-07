@@ -51,11 +51,13 @@ type Prim =
   | { k: 'C'; a: P; c1: P; c2: P; b: P }
 
 // 部品の並びを細かい点の列にする(各点の進行方向つき)
-function samplePrims(prims: Prim[]): { x: number; y: number; tx: number; ty: number }[] {
+// step: 直線をこの長さごとに区切る(省略時は区切らない)
+function samplePrims(prims: Prim[], step?: number): { x: number; y: number; tx: number; ty: number }[] {
   const out: { x: number; y: number; tx: number; ty: number }[] = []
   let last = { x: 1, y: 0 }
   for (const pr of prims) {
-    const steps = pr.k === 'L' ? 1 : 16
+    const steps = pr.k !== 'L' ? 16
+      : step ? Math.max(1, Math.min(64, Math.ceil(Math.hypot(pr.b.x - pr.a.x, pr.b.y - pr.a.y) / step))) : 1
     for (let i = 0; i <= steps; i++) {
       const t = i / steps, u = 1 - t
       let x: number, y: number, dx: number, dy: number
@@ -82,18 +84,36 @@ function samplePrims(prims: Prim[]): { x: number; y: number; tx: number; ty: num
 }
 
 // 線の中心軸から、進行方向の右側へ幅 reach ぶんの範囲を囲む多角形(切り抜き用)。
-// 境目は中心軸そのもの。両端は線端の丸みが入るよう、進行方向へ reach ぶん延ばす
-function sideRegion(prims: Prim[], reach: number): string {
-  const sp = samplePrims(prims)
+// 境目は中心軸そのもの。両端は線端の丸みが入るよう、進行方向へ reach ぶん延ばす。
+// taperStart / taperEnd: その端で通常の線とつながる。端では線の全幅を囲み、そこから中心軸まで
+// 境目をなめらかに寄せていく(通常の線が、片側だけの細い線へ細くなっていくように見える)
+function sideRegion(prims: Prim[], reach: number, taperStart = false, taperEnd = false): string {
+  const taper = taperStart || taperEnd
+  const sp = samplePrims(prims, taper ? reach / 3 : undefined)
   if (sp.length === 0) return ''
+  // 各点までの道のり
+  const dist: number[] = [0]
+  for (let i = 1; i < sp.length; i++) dist.push(dist[i - 1] + Math.hypot(sp[i].x - sp[i - 1].x, sp[i].y - sp[i - 1].y))
+  const total = dist[dist.length - 1]
+  // 細くなっていく長さ(両端で細くなる短い線では、半分ずつ分け合う)
+  const len = Math.min(reach * 3, taperStart && taperEnd ? total / 2 : total)
+  const full = reach * 0.6   // 線の半分の太さより少し広く(全幅を確実に囲む)
+  const smooth = (t: number) => { const u = Math.max(0, Math.min(1, t)); return u * u * (3 - 2 * u) }
+  // 境目を、中心軸から進行方向の左へどれだけ寄せるか
+  const left = (i: number) => {
+    if (len <= 0) return 0
+    const a = taperStart ? 1 - smooth(dist[i] / len) : 0
+    const b = taperEnd ? 1 - smooth((total - dist[i]) / len) : 0
+    return full * Math.max(a, b)
+  }
   const h = sp[0], e = sp[sp.length - 1]
   const pts = [
-    { ...h, x: h.x - h.tx * reach, y: h.y - h.ty * reach },
-    ...sp,
-    { ...e, x: e.x + e.tx * reach, y: e.y + e.ty * reach },
+    { ...h, x: h.x - h.tx * reach, y: h.y - h.ty * reach, l: left(0) },
+    ...sp.map((q, i) => ({ ...q, l: left(i) })),
+    { ...e, x: e.x + e.tx * reach, y: e.y + e.ty * reach, l: left(sp.length - 1) },
   ]
-  // 画面の座標(y が下向き)で、進行方向の右 = (-ty, tx)
-  const center = pts.map(q => `${f(q.x)} ${f(q.y)}`)
+  // 画面の座標(y が下向き)で、進行方向の右 = (-ty, tx)、左 = (ty, -tx)
+  const center = pts.map(q => `${f(q.x + q.ty * q.l)} ${f(q.y - q.tx * q.l)}`)
   const outer  = pts.map(q => `${f(q.x - q.ty * reach)} ${f(q.y + q.tx * reach)}`).reverse()
   return `M ${[...center, ...outer].join(' L ')} Z`
 }
@@ -341,6 +361,7 @@ function tryLineRuns(pts: Pt[], scale: number, restyles?: LineRestyle[]): { runs
 
   // 同じ線種が続く部品をまとめて run にする
   const runs: LineRun[] = []
+  const runPrims: Prim[][] = []
   let i = 0
   while (i < sp.length) {
     const st = sp[i].style
@@ -353,10 +374,15 @@ function tryLineRuns(pts: Pt[], scale: number, restyles?: LineRestyle[]): { runs
       else d += ` C ${f(pr.c1.x)},${f(pr.c1.y)} ${f(pr.c2.x)},${f(pr.c2.y)} ${f(pr.b.x)},${f(pr.b.y)}`
       prims.push(pr)
     }
-    const run: LineRun = { style: st, d }
-    if (st === 'partial') run.side = sideRegion(prims, LINE_WIDTH_BASE * scale)
-    runs.push(run)
+    runs.push({ style: st, d })
+    runPrims.push(prims)
   }
+  // 部分開業線: 路線色を塗る側の範囲。通常の線とつながる端では、通常の線から細くなっていく形にする
+  runs.forEach((run, k) => {
+    if (run.style !== 'partial') return
+    run.side = sideRegion(runPrims[k], LINE_WIDTH_BASE * scale,
+      runs[k - 1]?.style === 'normal', runs[k + 1]?.style === 'normal')
+  })
   if (runs.length === 0) runs.push({ style, d: `M ${f(shape[0].x)} ${f(shape[0].y)}` })
   return { runs, off }
 }
@@ -377,4 +403,46 @@ export function nearestOnLine(pts: Pt[], p: { x: number; y: number }, scale = 1)
     if (!best || n.dist < best.dist) best = n
   }
   return best ? { x: Math.round(best.pt.x * 100) / 100, y: Math.round(best.pt.y * 100) / 100 } : p
+}
+
+// 路線の線の上で、点 p にいちばん近い位置と、その位置が何番目の駅の直後にあるか(after)。
+// 駅は pts の中の駅(中間点・通過点を除く)を先頭から数える。路線の途中に駅を置くときの挿入位置に使う
+export function locateOnLine(pts: Pt[], p: { x: number; y: number }, scale = 1): { x: number; y: number; after: number } {
+  const q = nearestOnLine(pts, p, scale)
+  const shape = pts.filter(o => !o.on)
+  const stations = pts.filter(o => !o.wp && !o.pass)
+  if (shape.length < 2 || stations.length < 2) return { ...q, after: 0 }
+  // 線を細かい折れ線にして、線に沿った道のりで位置を比べる
+  const poly: { x: number; y: number; d: number }[] = []
+  for (const it of buildItems(shape, scale).items) {
+    if (!('prim' in it)) continue
+    const n = it.prim.k === 'L' ? 1 : 24
+    for (let i = poly.length === 0 ? 0 : 1; i <= n; i++) {
+      const o = primPoint(it.prim, i / n)
+      const last = poly[poly.length - 1]
+      poly.push({ x: o.x, y: o.y, d: last ? last.d + Math.hypot(o.x - last.x, o.y - last.y) : 0 })
+    }
+  }
+  // 点にいちばん近い位置の道のり(from より先だけを探す)
+  const along = (o: { x: number; y: number }, from: number): number => {
+    let best = from, bestDist = Infinity
+    for (let i = 1; i < poly.length; i++) {
+      const a = poly[i - 1], b = poly[i]
+      if (b.d < from) continue
+      const dx = b.x - a.x, dy = b.y - a.y
+      const len2 = dx * dx + dy * dy
+      let u = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((o.x - a.x) * dx + (o.y - a.y) * dy) / len2))
+      if (a.d + (b.d - a.d) * u < from) u = (from - a.d) / Math.max(1e-9, b.d - a.d)
+      const dist = Math.hypot(o.x - (a.x + dx * u), o.y - (a.y + dy * u))
+      if (dist < bestDist - 1e-6) { bestDist = dist; best = a.d + (b.d - a.d) * u }
+    }
+    return best
+  }
+  const at = along(q, 0)
+  let after = 0, walked = 0
+  stations.forEach((st, i) => {
+    walked = along(st, walked)
+    if (walked <= at + 1e-6) after = i
+  })
+  return { ...q, after: Math.min(after, stations.length - 2) }
 }

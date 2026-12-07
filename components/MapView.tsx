@@ -87,6 +87,8 @@ function scaleTransform(x: number, y: number, s: number): string {
   return `translate(${x},${y}) scale(${s}) translate(${-x},${-y})`
 }
 
+const LABEL_MOVE_MS = 700   // 駅名の位置の移動にかける時間
+
 type Range = [number, number]
 
 // 線の一部だけを表示する: 表示する区間(その線自身の長さでの位置)の一覧を stroke-dasharray にする。
@@ -255,6 +257,9 @@ export default function MapView({
   const prevUnitSigRef    = useRef<Map<string, string>>(new Map())     // 直前の乗換駅のまとまり(unit key → 構成)
   const labelAnimRef      = useRef<Map<string, LabelAnim>>(new Map())  // stationId → 駅名変更アニメーション
   const dotAnimRef        = useRef<Map<string, DotAnim>>(new Map())    // stationId → 駅開業アニメーション
+  // stationId → 駅名の位置の移動(dx, dy = 新しい位置から見た、元の位置へのずれ。0 へ向かって動く)
+  const labelMoveRef      = useRef<Map<string, { dx: number; dy: number; start: number }>>(new Map())
+  const prevOffsetsRef    = useRef<Map<string, { dx: number; dy: number }>>(new Map())   // 直前の駅名の位置
   const rafRef        = useRef<number | null>(null)
   const lastFrameRef  = useRef(0)
   const onDoneRef     = useRef(onAnimationsDone)
@@ -293,6 +298,14 @@ export default function MapView({
     const tt = Math.max(0, t)
     dot?.setAttribute('transform', scaleTransform(pos.x, pos.y, Math.max(0, easeOutBack(tt))))   // 丸は「ポン」と出る
     setLabelT(sid, tt)                                                                            // 駅名は1文字ずつ
+  }
+
+  // 駅名を、本来の位置から (dx, dy) だけずらして見せる(位置の移動アニメーション用)。0, 0 で元に戻す
+  function setLabelShift(sid: string, dx: number, dy: number) {
+    const label = stationRefs.current.get(sid)?.querySelector<SVGGElement>('[data-label]')
+    if (!label) return
+    if (dx === 0 && dy === 0) label.removeAttribute('transform')
+    else label.setAttribute('transform', `translate(${dx.toFixed(2)} ${dy.toFixed(2)})`)
   }
 
   // 駅名を1文字目から順にフェードインさせる(t: 0 = 見えない → 1 = 全部表示)
@@ -636,6 +649,15 @@ export default function MapView({
         else anyActive = true
       }
 
+      // ── 駅名の位置の移動: イベントの始めに、新しい位置へなめらかに動かす ──────
+      for (const [sid, mv] of labelMoveRef.current) {
+        const t = Math.min(1, (now - mv.start) / LABEL_MOVE_MS)
+        const k = 1 - (t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2)   // ease-in-out
+        setLabelShift(sid, mv.dx * k, mv.dy * k)
+        if (t >= 1) labelMoveRef.current.delete(sid)
+        else anyActive = true
+      }
+
       // ── Camera: 拡大したまま、描画の先端(または次の開始地点)を追う ──────────
       if (targets.length > 0) {
         const tx = targets.reduce((s, p) => s + p.x, 0) / targets.length
@@ -705,7 +727,10 @@ export default function MapView({
     // 乗換駅のまとまりと、その構成(どの駅で成り立っているか)
     const su = stationUnits(stations, mapState.activeLines)
     const unitSig = new Map(su.units.map(u => [u.key, u.isTransfer ? u.memberIds.join('|') : '']))
+    const currentOffsets = new Map(stations.filter(s => currentStationIds.has(s.id))
+      .map(s => [s.id, s.labelOffset ?? { dx: 0, dy: 0 }]))
     const remember = () => {
+      prevOffsetsRef.current    = currentOffsets
       prevLinesRef.current      = currentLines
       prevStationIdsRef.current = new Set(currentStationIds)
       prevNamesRef.current      = currentNames
@@ -733,6 +758,8 @@ export default function MapView({
       labelAnimRef.current = new Map()
       for (const sid of dotAnimRef.current.keys()) { setStationT(sid, 1, undefined); setTransferT(sid, 1) }
       dotAnimRef.current = new Map()
+      for (const sid of labelMoveRef.current.keys()) setLabelShift(sid, 0, 0)
+      labelMoveRef.current = new Map()
       setOldNames({})
       lineAnimRef.current = new Map()
       setClosingLines([])
@@ -1035,13 +1062,22 @@ export default function MapView({
     }
     if (Object.keys(renamed).length > 0) setOldNames(prev => ({ ...prev, ...renamed }))
 
+    // ── 駅名の位置の移動: 前からある駅の駅名の位置が変わった → 元の位置から新しい位置へ動かす ──
+    for (const [sid, cur] of currentOffsets) {
+      const before = prevOffsetsRef.current.get(sid)
+      if (!before || (before.dx === cur.dx && before.dy === cur.dy)) continue
+      const dx = (before.dx - cur.dx) * st.scale, dy = (before.dy - cur.dy) * st.scale
+      labelMoveRef.current.set(sid, { dx, dy, start: now })
+      setLabelShift(sid, dx, dy)   // まず元の位置に見せておく
+    }
+
     remember()
     syncMinimap()
 
-    if (lineAnimRef.current.size > 0 || labelAnimRef.current.size > 0 || dotAnimRef.current.size > 0) runRaf()
+    if (lineAnimRef.current.size > 0 || labelAnimRef.current.size > 0 || dotAnimRef.current.size > 0 || labelMoveRef.current.size > 0) runRaf()
     else if (newClosingLines.length === 0) {
       // 動かすものが何もない → すぐ完了を知らせる
-      queueMicrotask(() => { if (lineAnimRef.current.size === 0 && labelAnimRef.current.size === 0 && dotAnimRef.current.size === 0) onDoneRef.current?.() })
+      queueMicrotask(() => { if (lineAnimRef.current.size === 0 && labelAnimRef.current.size === 0 && dotAnimRef.current.size === 0 && labelMoveRef.current.size === 0) onDoneRef.current?.() })
     }
   }, [mapState, animated])
 

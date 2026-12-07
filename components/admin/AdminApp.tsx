@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import Link from 'next/link'
 import type { RailwayData, RailwayEvent, BackgroundImage } from '@/lib/types'
 import { loadData, saveData, resetData } from '@/lib/store'
-import { deleteEvent, eventsRemovedWith } from '@/lib/cleanup'
+import { deleteEvent, eventsRemovedWith, setLatestLabelOffset } from '@/lib/cleanup'
 import { computeFullMapState, stationsAt, geometriesAt } from '@/lib/engine'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import EventWizard from './EventWizard'
@@ -606,10 +606,14 @@ export default function AdminApp() {
           {/* 駅タブ: 駅名をドラッグして位置を動かす */}
           {leftTab === 'stations' && (
             <StationLabelEditor
-              data={data}
+              // 廃止済みも含む全路線・全駅を、最新の駅名・駅名の位置で描く
+              stations={stationsAt(data.stations, data.events)}
+              mapState={computeFullMapState(data.lines, data.events)}
+              geometries={geometriesAt(data)}
+              canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
               selectedId={selectedStationId}
               onSelect={setSelectedStationId}
-              onUpdate={handleDataUpdate}
+              onMove={(id, offset) => handleDataUpdate(setLatestLabelOffset(data, id, offset))}
             />
           )}
 
