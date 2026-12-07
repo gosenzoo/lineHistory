@@ -569,7 +569,8 @@ export default function MapView({
       const targets: Pos[] = []   // カメラが向かう先(描画の先端、または次の開始地点)
       let zTarget = zoom          // カメラの拡大率(複数の駅を同時に見せるときは、全部が収まるまで引く)
       // 線の先端の今の位置(線のパス上の距離)と進む向き。駅の変化を「先端が届いたとき」に始めるために使う
-      const tips = new Map<string, { tip: number; dir: number; moving: boolean }>()
+      // ahead(ms) = いまから ms 後の先端の位置(伸びる線のみ。消えていく線は今の位置)
+      const tips = new Map<string, { tip: number; dir: number; moving: boolean; ahead?: (ms: number) => number }>()
 
       // カメラが point に着き、一拍置いたら開始する。開始したら true
       const tryStart = (a: { started: boolean; createdAt: number; arrivedAt?: number; startTime: number }, point: Pos, z = zoom) => {
@@ -585,15 +586,18 @@ export default function MapView({
       }
 
       // 駅ごとのアニメーションを始めてよいか。
-      // 線に付いたもの: 線の先端が駅に届いたら始める / それ以外: カメラが着いたら始める
-      const stationAnimReady = (a: StationAnimBase): boolean => {
+      // 線に付いたもの: 伸びる線では、先端が駅に届く瞬間にちょうど終わるように leadMs 前から始める
+      //   (新規開業の駅の出現と同じ)。消えていく線では、先端が駅に届いたら始める
+      // それ以外: カメラが着いたら始める
+      const stationAnimReady = (a: StationAnimBase, leadMs = 0): boolean => {
         if (a.trigger) {
           if (a.started) return true
           const tp = tips.get(a.trigger.animKey)
           let fire = false
           if (tp) {
             a.trigger.seen = true
-            fire = tp.moving && a.trigger.dist !== undefined && (tp.tip - a.trigger.dist) * tp.dir >= 0
+            const tip = tp.ahead ? tp.ahead(leadMs) : tp.tip
+            fire = tp.moving && a.trigger.dist !== undefined && (tip - a.trigger.dist) * tp.dir >= 0
           } else {
             // 線のアニメーションが終わった(または始まらなかった) → すぐ始める
             fire = !!a.trigger.seen || now - a.createdAt > 800
@@ -647,7 +651,9 @@ export default function MapView({
         const progress       = trapezoidProgress(lineElapsed, anim.durationMs, P.animRampMs)  // 0→1
         const { visible, tip } = visibleState(anim, progress)
         tips.set(elemId, {
-          tip, moving: lineElapsedRaw >= 0,
+          tip, moving: anim.kind === 'close' ? lineElapsedRaw >= 0 : elapsed >= 0,
+          ahead: anim.kind === 'close' ? undefined
+            : ms => visibleState(anim, trapezoidProgress(Math.max(0, lineElapsedRaw + ms), anim.durationMs, P.animRampMs)).tip,
           dir: anim.range ? Math.sign(anim.range[1] - anim.range[0]) || 1
             : anim.kind === 'close' || (anim.kind === 'extend' && anim.extAnimFrom === 'tip') ? -1 : 1,
         })
@@ -724,7 +730,8 @@ export default function MapView({
 
       // ── 駅名変更: カメラが駅に着いたら、新しい駅名を1文字ずつ出す ──────────
       for (const [sid, la] of labelAnimRef.current) {
-        if (!stationAnimReady(la)) continue
+        // 状態だけの変更は始まった瞬間に色が変わるので、先端が届いたときに始める
+        if (!stationAnimReady(la, la.stateOnly ? 0 : la.outMs + la.inMs)) continue
         if (la.phase === 'out') {
           // 古い駅名を、最後の文字から順に消す(出現の逆)
           const p = la.outMs > 0 ? (now - la.startTime) / la.outMs : 1
@@ -756,7 +763,7 @@ export default function MapView({
 
       // ── 駅開業: カメラが駅に着いたら、駅を出現させる ────────────────────────
       for (const [sid, da] of dotAnimRef.current) {
-        if (!stationAnimReady(da)) continue
+        if (!stationAnimReady(da, P.stationArriveMs)) continue
         const t = (now - da.startTime) / Math.max(1, P.stationArriveMs)
         if (da.leaving) setStationT(sid, 1 - t, da.pos)   // 廃駅: 出現の逆
         if (da.isNew) setStationT(sid, t, da.pos)
