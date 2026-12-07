@@ -6,7 +6,7 @@ import type { RailwayData, RailwayEvent, BackgroundImage } from '@/lib/types'
 import { loadData, saveData, resetData } from '@/lib/store'
 import { deleteEvent, eventsRemovedWith, setLatestLabelOffset } from '@/lib/cleanup'
 import { computeFullMapState, computeMapState, stationsAt, geometriesAt } from '@/lib/engine'
-import { downloadExport } from '@/lib/exportData'
+import { downloadExport, parseExportFile } from '@/lib/exportData'
 import { moveEventInDay, eventProblems, newProblems } from '@/lib/eventOrder'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import EventWizard from './EventWizard'
@@ -171,6 +171,23 @@ export default function AdminApp() {
     setEventsMode('edit')
   }
 
+  // ダウンロードしたファイルを読み込み、データと設定を入れ替える(「元に戻す」で読み込む前のデータに戻せる)
+  async function handleImportFile(file: File) {
+    let text: string
+    try { text = await file.text() } catch { alert('ファイルを読めませんでした'); return }
+    const result = parseExportFile(text)
+    if ('error' in result) { alert(`読み込めませんでした: ${result.error}`); return }
+    const { data: d, params } = result
+    const summary = `駅 ${d.stations.length}件 ／ 路線 ${d.lines.filter(l => !l.parentLineId).length}件 ／ イベント ${d.events.length}件`
+    if (!confirm(`「${file.name}」を読み込みます(${summary})。\n今のデータ${params ? 'と設定' : ''}は、読み込んだ内容に置き換わります。よろしいですか？`)) return
+    commit(d, true)
+    if (params) setAnimParams(params)
+    setEventsMode('list')
+    setEditingEvent(null)
+    setSelectedEventId(null)
+    setOrderError(null)
+  }
+
   function handleReset() {
     if (!confirm('サンプルデータにリセットしますか？')) return
     resetData()
@@ -268,6 +285,20 @@ export default function AdminApp() {
         >
           ダウンロード
         </button>
+        <label
+          title="ダウンロードしたファイルを読み込んで、データと設定を復元します(今の内容は置き換わります)"
+          className="text-xs px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 cursor-pointer"
+        >
+          読み込み
+          <input
+            type="file" accept=".json,application/json" className="hidden"
+            onChange={e => {
+              const file = e.target.files?.[0]
+              e.target.value = ''   // 同じファイルをもう一度選べるようにする
+              if (file) void handleImportFile(file)
+            }}
+          />
+        </label>
         <button onClick={handleReset} className="text-xs text-slate-500 hover:text-slate-300">リセット</button>
       </header>
       {showParams && <ParamsDialog params={animParams} onChange={setAnimParams} onClose={() => setShowParams(false)} />}

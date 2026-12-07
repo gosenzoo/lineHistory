@@ -45,18 +45,23 @@ export const PARAM_FIELDS: ParamField[] = [
     help: 'イベント編集で曲がり点を追加したときに入る、曲がりの丸みの初期値(0 = 角、大きいほど丸い)' },
 ]
 
+// 保存されていた値を、項目ごとの範囲に収める(無い項目・数値でない項目は既定値)
+export function normalizeParams(parsed: unknown): AnimParams {
+  const src = (parsed && typeof parsed === 'object' ? parsed : {}) as Partial<Record<keyof AnimParams, unknown>>
+  const out = { ...DEFAULT_PARAMS }
+  for (const f of PARAM_FIELDS) {
+    const v = src[f.key]
+    if (typeof v === 'number' && Number.isFinite(v)) out[f.key] = Math.min(f.max, Math.max(f.min, v))
+  }
+  return out
+}
+
 export function loadParams(): AnimParams {
   if (typeof window === 'undefined') return DEFAULT_PARAMS
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return DEFAULT_PARAMS
-    const parsed = JSON.parse(raw) as Partial<Record<keyof AnimParams, unknown>>
-    const out = { ...DEFAULT_PARAMS }
-    for (const f of PARAM_FIELDS) {
-      const v = parsed[f.key]
-      if (typeof v === 'number' && Number.isFinite(v)) out[f.key] = Math.min(f.max, Math.max(f.min, v))
-    }
-    return out
+    return normalizeParams(JSON.parse(raw))
   } catch {
     return DEFAULT_PARAMS
   }

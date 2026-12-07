@@ -36,24 +36,26 @@ function migrateEvents(events: RailwayEvent[]): RailwayEvent[] {
   })
 }
 
+// 保存されていたデータ(ブラウザの保存内容、ダウンロードしたファイル)を、今の形式に直して整える
+// background: 画像が1枚だった頃の旧形式
+export function normalizeData(parsed: Partial<RailwayData> & { background?: Omit<BackgroundImage, 'id'> }): RailwayData {
+  return cleanupLoadedData(migrateData({
+    stations:   parsed.stations   ?? defaultData().stations,
+    lines:      parsed.lines      ?? defaultData().lines,
+    events:     parsed.events     ? migrateEvents(parsed.events as RailwayEvent[]) : defaultData().events,
+    geometries: parsed.geometries ?? [],
+    backgrounds: parsed.backgrounds
+      ?? (parsed.background ? [{ ...parsed.background, id: 'bg-legacy' }] : []),
+    canvas:     parsed.canvas,
+    styleScale: parsed.styleScale,
+  }))
+}
+
 export function loadData(): RailwayData {
   if (typeof window === 'undefined') return defaultData()
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    if (raw) {
-      // background: 画像が1枚だった頃の旧形式
-      const parsed = JSON.parse(raw) as Partial<RailwayData> & { background?: Omit<BackgroundImage, 'id'> }
-      return cleanupLoadedData(migrateData({
-        stations:   parsed.stations   ?? defaultData().stations,
-        lines:      parsed.lines      ?? defaultData().lines,
-        events:     parsed.events     ? migrateEvents(parsed.events as RailwayEvent[]) : defaultData().events,
-        geometries: parsed.geometries ?? [],
-        backgrounds: parsed.backgrounds
-          ?? (parsed.background ? [{ ...parsed.background, id: 'bg-legacy' }] : []),
-        canvas:     parsed.canvas,
-        styleScale: parsed.styleScale,
-      }))
-    }
+    if (raw) return normalizeData(JSON.parse(raw))
   } catch {}
   return defaultData()
 }
