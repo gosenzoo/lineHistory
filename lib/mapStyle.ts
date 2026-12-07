@@ -69,10 +69,10 @@ export function runLayers(run: LineRun, color: string, st: MapStyle): StrokeLaye
       return [{ d: run.d, stroke: SUSPENDED_LINE_COLOR, width: w, cap: 'round' }]
     case 'partial':
       // 中心軸を境に、片側が休止線の灰色・もう片側が路線色。
-      // 灰色の線の上に同じ形の路線色の線を重ね、中心軸の片側だけを切り抜いて見せる
-      // (同じ線なので、伸びるアニメーションも線端の丸みも灰色とそろう)
+      // 同じ形の線を灰色と路線色で1本ずつ描き、それぞれ中心軸の片側だけを切り抜いて見せる
+      // (同じ線なので、伸びるアニメーションも線端の丸みもそろう。路線色の下に灰色は敷かない)
       return [
-        { d: run.d, stroke: SUSPENDED_LINE_COLOR, width: w, cap: 'round' },
+        { d: run.d, stroke: SUSPENDED_LINE_COLOR, width: w, cap: 'round', clip: run.rest },
         { d: run.d, stroke: color, width: w, cap: 'round', clip: run.side },
       ]
     default:

@@ -1030,7 +1030,8 @@ export default function MapView({
       // 境目の部分も塗り替えの範囲に含めて、線の進みに合わせて変わるようにする
       let lo = Math.min(a0, b0), hi = Math.max(a0, b0)
       {
-        const taper = 3 * st.lineWidth
+        // 境目の長さ(線の太さの3倍) + 線端の丸みのぶん
+        const taper = 4 * st.lineWidth
         let extLo = 0, extHi = 0
         for (const runs of [oldRuns, newRuns]) {
           for (const r of runSpans(runs, totalLength)) {
@@ -1219,6 +1220,19 @@ export default function MapView({
       <g ref={cameraGroupRef}>
         <BackgroundImages images={backgrounds} />
 
+        {/* 路線タイプ変更の、古い見た目の線。今の線の下に描く
+            (新しい見た目の線が、古い線の上をなぞって伸びていくように見える) */}
+        {closingLines.filter(cl => cl.restyle).map(cl => (
+          <g key={cl.animId}>
+            <path
+              ref={el => setRef(closingPathRefs.current, cl.animId, el)}
+              d={cl.pathD} fill="none" stroke="none" />
+            {cl.layers.map((l, i) => (
+              <LayerPath key={i} layer={l} pathRef={el => setRunRef(closingRunRefs.current, cl.animId, i, el)} />
+            ))}
+          </g>
+        ))}
+
         {/* Active lines */}
         {mapState.activeLines.map(({ line, stationIds }) => {
           const geo = geometries.find(g => g.lineId === line.id)
@@ -1238,8 +1252,8 @@ export default function MapView({
           )
         })}
 
-        {/* Closing line ghosts */}
-        {closingLines.map(cl => (
+        {/* 消えていく線(廃止)。今の線の上に描く */}
+        {closingLines.filter(cl => !cl.restyle).map(cl => (
           <g key={cl.animId}>
             <path
               ref={el => setRef(closingPathRefs.current, cl.animId, el)}

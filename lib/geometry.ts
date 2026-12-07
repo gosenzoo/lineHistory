@@ -87,7 +87,8 @@ function samplePrims(prims: Prim[], step?: number): { x: number; y: number; tx: 
 // 境目は中心軸そのもの。両端は線端の丸みが入るよう、進行方向へ reach ぶん延ばす。
 // taperStart / taperEnd: その端で通常の線とつながる。端では線の全幅を囲み、そこから中心軸まで
 // 境目をなめらかに寄せていく(通常の線が、片側だけの細い線へ細くなっていくように見える)
-function sideRegion(prims: Prim[], reach: number, taperStart = false, taperEnd = false): string {
+// which: 'right' = 路線色を塗る側 / 'left' = 灰色を塗る側(残りの側。境目で隙間が出ないよう、少しだけ重ねる)
+function sideRegion(prims: Prim[], reach: number, taperStart = false, taperEnd = false, which: 'right' | 'left' = 'right'): string {
   const taper = taperStart || taperEnd
   const sp = samplePrims(prims, taper ? reach / 3 : undefined)
   if (sp.length === 0) return ''
@@ -113,8 +114,11 @@ function sideRegion(prims: Prim[], reach: number, taperStart = false, taperEnd =
     { ...e, x: e.x + e.tx * reach, y: e.y + e.ty * reach, l: left(sp.length - 1) },
   ]
   // 画面の座標(y が下向き)で、進行方向の右 = (-ty, tx)、左 = (ty, -tx)
-  const center = pts.map(q => `${f(q.x + q.ty * q.l)} ${f(q.y - q.tx * q.l)}`)
-  const outer  = pts.map(q => `${f(q.x - q.ty * reach)} ${f(q.y + q.tx * reach)}`).reverse()
+  // 灰色の側は、境目を少しだけ路線色の側へ食い込ませる(路線色が上に重なるので見えない)
+  const overlap = which === 'left' ? reach * 0.05 : 0
+  const center = pts.map(q => `${f(q.x + q.ty * (q.l - overlap))} ${f(q.y - q.tx * (q.l - overlap))}`)
+  const side = which === 'left' ? -reach : reach
+  const outer  = pts.map(q => `${f(q.x - q.ty * side)} ${f(q.y + q.tx * side)}`).reverse()
   return `M ${[...center, ...outer].join(' L ')} Z`
 }
 
@@ -142,6 +146,9 @@ export interface LineRun {
   d: string
   // 部分開業線(partial)のみ: 中心軸の片側を囲む多角形(路線色は、線のうちこの範囲に入る部分だけに塗る)
   side?: string
+  // 同: 残りの側を囲む多角形(灰色は、線のうちこの範囲に入る部分だけに塗る。
+  // 路線色の下に灰色を敷かないので、通常の線との境目で灰色が縁から覗かない)
+  rest?: string
 }
 
 // 線を作る部品の並び。sw = ここで線種を切り替える
@@ -380,8 +387,10 @@ function tryLineRuns(pts: Pt[], scale: number, restyles?: LineRestyle[]): { runs
   // 部分開業線: 路線色を塗る側の範囲。通常の線とつながる端では、通常の線から細くなっていく形にする
   runs.forEach((run, k) => {
     if (run.style !== 'partial') return
-    run.side = sideRegion(runPrims[k], LINE_WIDTH_BASE * scale,
-      runs[k - 1]?.style === 'normal', runs[k + 1]?.style === 'normal')
+    const w = LINE_WIDTH_BASE * scale
+    const ts = runs[k - 1]?.style === 'normal', te = runs[k + 1]?.style === 'normal'
+    run.side = sideRegion(runPrims[k], w, ts, te)
+    run.rest = sideRegion(runPrims[k], w, ts, te, 'left')
   })
   if (runs.length === 0) runs.push({ style, d: `M ${f(shape[0].x)} ${f(shape[0].y)}` })
   return { runs, off }
