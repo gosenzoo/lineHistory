@@ -371,6 +371,34 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     setAddedStations(prev => [...prev, s])
     setOpens(prev => [...prev, { stationId: s.id, lineId, afterStationId: loc.afterStationId }])
   }
+  // 開業する駅をドラッグで動かす: 線の上をすべらせる(線の形は変えない)。ほかの駅を越えたら、並び順も入れ替える
+  function handleOpenMove(id: string, x: number, y: number) {
+    const item = opens.find(o => o.stationId === id)
+    if (!item) return
+    const loc = locateOpen(item.lineId, { x, y })
+    if (!loc) return
+    // 動かす駅を除いた並びの中で、直前になる駅
+    const at = loc.ids[loc.afterIdx] === id ? loc.afterIdx - 1 : loc.afterIdx
+    const prevId = loc.ids[at]
+    const rest = loc.ids.filter(sid => sid !== id)
+    const k = rest.indexOf(prevId)
+    if (k === -1 || k >= rest.length - 1) return   // 路線の端より外へは出さない
+    if (event.type === 'line_style_change') {
+      // 路線タイプが変わる区間の中だけ
+      const i = rest.indexOf(event.fromStationId), j = rest.indexOf(event.toStationId)
+      if (i !== -1 && j !== -1 && (k < Math.min(i, j) || k >= Math.max(i, j))) return
+    }
+    patchStation(id, { x: Math.round(loc.x * 100) / 100, y: Math.round(loc.y * 100) / 100 })
+    const order = [...rest.slice(0, k + 1), id, ...rest.slice(k + 1)]
+    if (order.every((sid, n) => sid === loc.ids[n])) return   // 並び順は変わらない
+    // この路線に開業する駅を、路線の並び順に「直前の駅の次」として入れ直す
+    const onLine = new Map(opens.filter(o => o.lineId === item.lineId).map(o => [o.stationId, o]))
+    const relinked = order.flatMap((sid, n) => {
+      const o = onLine.get(sid)
+      return o ? [{ ...o, afterStationId: order[n - 1] ?? null }] : []
+    })
+    setOpens([...opens.filter(o => o.lineId !== item.lineId), ...relinked])
+  }
   function removeOpen(id: string) {
     if (event.type === 'station_open' && opens.length <= 1) { alert('開業する駅は1つ以上必要です'); return }
     const gone = opens.find(o => o.stationId === id)
@@ -582,11 +610,13 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             highlightStationIds={highlightStationIds}
             onStationClick={handleChangeClick}
             onPlace={canPlaceOpen ? handleOpenPlace : undefined}
+            movableIds={canPlaceOpen ? opens.map(o => o.stationId).filter(arisesHere) : undefined}
+            onStationMove={canPlaceOpen ? handleOpenMove : undefined}
             segmentMode={canPlaceOpen ? 'place' : undefined}
             segmentFilter={seg => event.type === 'station_open' || seg.lineId === openLineId}
             snapPlace={canPlaceOpen ? p => locateOpen(openLineId, p) ?? p : undefined}
             hint={canPlaceOpen
-              ? `線の上をクリック: その位置に駅を開業${event.type === 'line_style_change' ? '(区間の中だけ) ／ 区間の駅をクリック: 変更・廃止の対象にする' : '(続けて何駅でも置けます)'}`
+              ? `線の上をクリック: その位置に駅を開業${event.type === 'line_style_change' ? '(区間の中だけ) ／ 区間の駅をクリック: 変更・廃止の対象にする' : '(続けて何駅でも置けます)'} ／ 開業する駅をドラッグ: 線の上を移動`
               : event.type === 'station_change' ? '駅をクリック: 変更の対象に加える(もう一度クリックで外す)'
               : opCandidateIds.length > 0 ? 'この区間の駅をクリック: 同時に変更する駅に加える' : undefined}
             markPoints={event.type === 'line_style_change' ? [event.fromPoint, event.toPoint].filter((p): p is { x: number; y: number } => !!p) : undefined}

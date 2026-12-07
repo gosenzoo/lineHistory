@@ -1007,7 +1007,9 @@ export default function MapView({
       // new line / 一部区間の廃止 は延伸ではない
       if (!prevIds || partialLineIds.has(lineId)) continue
       const added = al.stationIds.filter(id => !prevIds.includes(id))
-      if (added.length === 0) continue   // 駅が増えていない(変化なし・駅の廃止など)
+      // 駅が増えていない(変化なし・駅の廃止など)。
+      // 並びが長くなっていれば、既存の駅へつなぐだけの延伸(環状線の最後の区間など)なので、線を伸ばす
+      if (added.length === 0 && al.stationIds.length <= prevIds.length) continue
 
       // 両端が変わらず途中に駅が増えた(または駅の数が増えていない) = 駅開業。線は動かさず、駅だけを出現させる
       if (al.stationIds.length <= prevIds.length
