@@ -1,6 +1,7 @@
 import type { Station, Line, RailwayEvent, MapState, ActiveLine, LineGeometry, LineSegmentGeometry, LineRestyle, RailwayData } from './types'
 import { makeGroupKey } from './stationGroups'
 import { splitSegment, mergeSegments } from './geometryEdit'
+import { stationOpenItems, eventOpens, eventCloses, eventChanges, isLineEvent } from './stationOps'
 
 function sortEvents(events: RailwayEvent[]): RailwayEvent[] {
   return [...events].sort((a, b) => {
@@ -49,6 +50,50 @@ function fold(
     ])
   }
 
+  // 路線の途中に駅を開業する
+  const openStation = (lineId: string, stationId: string, afterStationId: string | null) => {
+    const list = activeLinesMap.get(lineId)
+    if (!list || list.includes(stationId)) return
+    if (afterStationId === null) {
+      list.unshift(stationId)
+    } else {
+      const idx = list.indexOf(afterStationId)
+      if (idx === -1) return
+      list.splice(idx + 1, 0, stationId)
+    }
+    if (withGeo) {
+      // 既定では、線の形はそのままで、新しい駅が元の線の上に乗る(中間点は駅の手前・先に振り分ける)
+      const idx = list.indexOf(stationId)
+      const prev = list[idx - 1], next = list[idx + 1]
+      const p = posOf(stationId)
+      if (idx > 0 && next && p) {
+        segs.set(lineId, splitSegment(getSegs(lineId), prev, next, stationId, p, posOf))
+      }
+    }
+  }
+
+  // 駅を廃止する(lineIds を省略すると、すべての路線から外す)
+  const closeStation = (stationId: string, lineIds?: string[]) => {
+    for (const lineId of lineIds ?? [...activeLinesMap.keys()]) {
+      const list = activeLinesMap.get(lineId)
+      if (!list) continue
+      const idx = list.indexOf(stationId)
+      if (idx === -1) continue
+      // 既定では、両隣の駅間の形をつないで1つの駅間にする(駅の跡に通過点を残し、線の形は保つ)
+      if (withGeo) {
+        const old = getSegs(lineId)
+        segs.set(lineId, [
+          ...mergeSegments(old, list, stationId, posOf(stationId)),
+          // 廃止された駅の前後の駅間の形も残しておく(廃止前の路線を描く画面で使う)
+          ...old.filter(s =>
+            (s.fromStationId === list[idx - 1] && s.toStationId === stationId)
+            || (s.fromStationId === stationId && s.toStationId === list[idx + 1])),
+        ])
+      }
+      list.splice(idx, 1)
+    }
+  }
+
   for (const event of filtered) {
     switch (event.type) {
       case 'line_open':
@@ -56,27 +101,10 @@ function fold(
         if (withGeo) { segs.set(event.lineId, []); restyles.delete(event.lineId) }
         break
 
-      case 'station_open': {
-        const list = activeLinesMap.get(event.lineId)
-        if (list) {
-          if (event.afterStationId === null) {
-            list.unshift(event.stationId)
-          } else {
-            const idx = list.indexOf(event.afterStationId)
-            if (idx !== -1) list.splice(idx + 1, 0, event.stationId)
-          }
-          if (withGeo) {
-            // 既定では、線の形はそのままで、新しい駅が元の線の上に乗る(中間点は駅の手前・先に振り分ける)
-            const idx = list.indexOf(event.stationId)
-            const prev = list[idx - 1], next = list[idx + 1]
-            const p = posOf(event.stationId)
-            if (idx > 0 && next && p) {
-              segs.set(event.lineId, splitSegment(getSegs(event.lineId), prev, next, event.stationId, p, posOf))
-            }
-          }
-        }
+      case 'station_open':
+        // 同時に開業する駅を、順に入れる
+        for (const it of stationOpenItems(event)) openStation(it.lineId, it.stationId, it.afterStationId)
         break
-      }
 
       case 'line_extend': {
         const list = activeLinesMap.get(event.lineId)
@@ -94,32 +122,9 @@ function fold(
         activeLinesMap.delete(event.lineId)
         break
 
-      case 'station_close': {
-        const targetLines = event.lineIds ?? [...activeLinesMap.keys()]
-        for (const lineId of targetLines) {
-          const list = activeLinesMap.get(lineId)
-          if (list) {
-            const idx = list.indexOf(event.stationId)
-            if (idx !== -1) {
-              // 既定では、両隣の駅間の形をつないで1つの駅間にする(駅の跡に通過点を残し、線の形は保つ)
-              if (withGeo) {
-                const old = getSegs(lineId)
-                segs.set(lineId, [
-                  ...mergeSegments(old, list, event.stationId, posOf(event.stationId)),
-                  // 廃止された駅の前後の駅間の形も残しておく(廃止前の路線を描く画面で使う)
-                  ...old.filter(s => {
-                    const i = list.indexOf(event.stationId)
-                    return (s.fromStationId === list[i - 1] && s.toStationId === event.stationId)
-                      || (s.fromStationId === event.stationId && s.toStationId === list[i + 1])
-                  }),
-                ])
-              }
-              list.splice(idx, 1)
-            }
-          }
-        }
+      case 'station_close':
+        closeStation(event.stationId, event.lineIds)
         break
-      }
 
       case 'section_close': {
         const list = activeLinesMap.get(event.lineId)
@@ -195,6 +200,12 @@ function fold(
         break
     }
 
+    // 路線のイベントと同時に行う駅の開業・廃止(その路線の中だけ)
+    if (isLineEvent(event) && event.stationOps) {
+      for (const o of eventOpens(event)) openStation(o.lineId, o.stationId, o.afterStationId)
+      for (const c of eventCloses(event)) closeStation(c.stationId, c.lineIds)
+    }
+
     // このイベントで定義された駅間の形(既定の形より優先する)
     if (withGeo && event.segments) {
       const own = ownLineId(event)
@@ -264,12 +275,7 @@ export function stationsAt(
   upToDate?: string,
   upToOrderIndex?: number
 ): Station[] {
-  const changes = sortEvents(events.filter(e =>
-    (e.type === 'station_change'
-      || ((e.type === 'line_open' || e.type === 'line_extend') && (e.suspendedStationIds?.length ?? 0) > 0)
-      || (e.type === 'station_open' && !!e.suspended)
-      || !!e.labelOffsets)
-    && inRange(e, upToDate, upToOrderIndex)))
+  const changes = sortEvents(events.filter(e => inRange(e, upToDate, upToOrderIndex)))
   if (changes.length === 0) return stations
   // 同じ駅として扱う駅(座標違いの乗換駅)は、まとめて変更する
   const keyOf = makeGroupKey(stations)
@@ -281,13 +287,15 @@ export function stationsAt(
     if (e.type === 'line_open' || e.type === 'line_extend') {
       // 休止駅として開業する駅(その路線の駅に含まれるものだけ)
       for (const sid of e.suspendedStationIds ?? []) if (e.stationIds.includes(sid)) suspended.set(keyOf(sid), true)
-      continue
     }
-    if (e.type === 'station_open') { if (e.suspended) suspended.set(keyOf(e.stationId), true); continue }
-    if (e.type !== 'station_change') continue
-    const key = keyOf(e.stationId)
-    if (e.newName !== undefined) names.set(key, { name: e.newName, reading: e.newReading })
-    if (e.newState) suspended.set(key, e.newState === 'suspended')
+    // 休止駅として開業する駅(駅開業イベント、路線のイベントに付けた駅の開業)
+    for (const o of eventOpens(e)) if (o.suspended) suspended.set(keyOf(o.stationId), true)
+    // 駅名・状態の変更(駅の変更イベント、路線のイベントに付けた駅の変更)
+    for (const c of eventChanges(e)) {
+      const key = keyOf(c.stationId)
+      if (c.newName !== undefined) names.set(key, { name: c.newName, reading: c.newReading })
+      if (c.newState) suspended.set(key, c.newState === 'suspended')
+    }
   }
   return stations.map(s => {
     const key = keyOf(s.id)

@@ -1,4 +1,5 @@
-import type { RailwayData, RailwayEvent } from './types'
+import type { RailwayData, RailwayEvent, StationOp } from './types'
+import { stationOpenItems, withOpenItems, stationChangeItems, withChangeItems, isLineEvent } from './stationOps'
 
 // 以前の既定データに含まれていたサンプル路線(東線・新東線・北線)。保存データに残っていれば取り除く
 const SAMPLE_LINE_IDS = new Set(['tousen', 'shin-tousen', 'hokusen'])
@@ -6,8 +7,10 @@ const SAMPLE_LINE_IDS = new Set(['tousen', 'shin-tousen', 'hokusen'])
 // イベントが関わる路線(対象・新設のどちらも)
 export function eventLineIds(e: RailwayEvent): string[] {
   switch (e.type) {
-    case 'line_open': case 'line_extend': case 'line_close': case 'station_open': case 'line_style_change':
+    case 'line_open': case 'line_extend': case 'line_close': case 'line_style_change':
       return [e.lineId]
+    case 'station_open':
+      return [...new Set(stationOpenItems(e).map(it => it.lineId))]
     case 'section_close':
       return e.tailLineId ? [e.lineId, e.tailLineId] : [e.lineId]
     case 'section_replace':
@@ -21,11 +24,17 @@ export function eventLineIds(e: RailwayEvent): string[] {
 
 // イベントが関わる駅
 export function eventStationIds(e: RailwayEvent): string[] {
+  // 路線のイベントに付けた駅の開業で、新しくできる駅
+  const opened = isLineEvent(e) ? (e.stationOps ?? []).flatMap(o => (o.op === 'open' ? [o.stationId] : [])) : []
+  return opened.length > 0 ? [...ownStationIds(e), ...opened] : ownStationIds(e)
+}
+
+function ownStationIds(e: RailwayEvent): string[] {
   switch (e.type) {
     case 'line_open': case 'line_extend':
       return e.stationIds
     case 'station_open':
-      return e.afterStationId ? [e.stationId, e.afterStationId] : [e.stationId]
+      return stationOpenItems(e).flatMap(it => (it.afterStationId ? [it.stationId, it.afterStationId] : [it.stationId]))
     case 'station_close':
       return [e.stationId]
     case 'section_close':
@@ -44,8 +53,24 @@ export function eventStationIds(e: RailwayEvent): string[] {
 export function pruneOrphans(input: RailwayData): RailwayData {
   // 無くなった駅に対する「駅の変更」は、先に取り除く
   const stationsInUse = new Set(input.events.flatMap(eventStationIds))
-  const keptEvents = input.events.filter(e => e.type !== 'station_change' || stationsInUse.has(e.stationId))
-  const data = keptEvents.length === input.events.length ? input : { ...input, events: keptEvents }
+  let changed = false
+  const keptEvents = input.events.flatMap((e): RailwayEvent[] => {
+    if (e.type === 'station_change') {
+      const items = stationChangeItems(e)
+      const kept = items.filter(it => stationsInUse.has(it.stationId))
+      if (kept.length === items.length) return [e]
+      changed = true
+      return kept.length > 0 ? [withChangeItems(e, kept)] : []
+    }
+    // 路線のイベントに付けた、無くなった駅の廃止・変更も取り除く
+    if (isLineEvent(e) && e.stationOps?.some(o => o.op !== 'open' && !stationsInUse.has(o.stationId))) {
+      changed = true
+      const ops = e.stationOps.filter(o => o.op === 'open' || stationsInUse.has(o.stationId))
+      return [{ ...e, stationOps: ops.length > 0 ? ops : undefined }]
+    }
+    return [e]
+  })
+  const data = changed ? { ...input, events: keptEvents } : input
   const usedLines = new Set(data.events.flatMap(eventLineIds))
   const usedStations = new Set(data.events.flatMap(eventStationIds))
   const lines = data.lines.filter(l => usedLines.has(l.id))
@@ -114,9 +139,17 @@ export function replaceStationOnLine(
         : s)),
     }
   }
+  // 路線のイベントに付けた駅の操作(その路線の駅)
+  const swapOps = (e: RailwayEvent): RailwayEvent => {
+    if (!isLineEvent(e) || e.lineId !== lineId || !e.stationOps) return e
+    const ops: StationOp[] = e.stationOps.map(o => (o.op === 'open'
+      ? { ...o, stationId: swap(o.stationId), afterStationId: o.afterStationId === null ? null : swap(o.afterStationId) }
+      : { ...o, stationId: swap(o.stationId) }))
+    return { ...e, stationOps: ops }
+  }
   return events.map(e => {
     if (e.id === skipEventId) return e
-    return swapSegs(swapIds(e), eventLineIds(e)[0] === lineId)
+    return swapSegs(swapOps(swapIds(e)), eventLineIds(e)[0] === lineId)
   })
 
   function swapIds(e: RailwayEvent): RailwayEvent {
@@ -126,9 +159,9 @@ export function replaceStationOnLine(
           ? { ...e, stationIds: e.stationIds.map(swap), ...(e.suspendedStationIds ? { suspendedStationIds: e.suspendedStationIds.map(swap) } : {}) }
           : e
       case 'station_open':
-        return e.lineId === lineId
-          ? { ...e, stationId: swap(e.stationId), afterStationId: e.afterStationId === null ? null : swap(e.afterStationId) }
-          : e
+        return withOpenItems(e, stationOpenItems(e).map(it => (it.lineId === lineId
+          ? { ...it, stationId: swap(it.stationId), afterStationId: it.afterStationId === null ? null : swap(it.afterStationId) }
+          : it)))
       case 'section_close': case 'line_style_change':
         return e.lineId === lineId ? { ...e, fromStationId: swap(e.fromStationId), toStationId: swap(e.toStationId) } : e
       case 'section_replace':

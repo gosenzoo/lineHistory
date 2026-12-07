@@ -47,33 +47,61 @@ interface BaseEvent {
   labelOffsets?: Record<string, { dx: number; dy: number }>
 }
 
-export interface LineOpenEvent extends BaseEvent {
-  type: 'line_open'
+// 開業する駅1つ: どの路線の、どの駅の次に入れるか(afterStationId = null は先頭)
+export interface StationOpenItem {
+  stationId: string
   lineId: string
+  afterStationId: string | null
+  suspended?: boolean   // 休止駅として開業する
+}
+
+// 変更する駅1つ: 駅名と状態(どちらか一方だけでもよい)
+export interface StationChangeItem {
+  stationId: string
+  newName?: string                 // 指定すると、この日以降は新しい駅名で表示される
+  newReading?: string              // newName を指定したときの読み
+  newState?: StationStateKind      // 指定すると、この日以降の駅の状態が変わる
+}
+
+// 路線のイベントと同時に行う、駅の開業・廃止・変更(その路線の、変化する区間の中の駅が対象)。
+// 再生時は、線のアニメーションがその駅に届いたときに駅が変化する
+export type StationOp =
+  | { op: 'open'; stationId: string; afterStationId: string | null; suspended?: boolean }   // その路線に駅を開業
+  | { op: 'close'; stationId: string }                                                     // その路線から駅を廃止
+  | ({ op: 'change' } & StationChangeItem)                                                 // 駅名・状態の変更
+
+// 路線のイベント(駅の操作を同時に持てる)
+interface LineBaseEvent extends BaseEvent {
+  lineId: string
+  stationOps?: StationOp[]
+}
+
+export interface LineOpenEvent extends LineBaseEvent {
+  type: 'line_open'
   stationIds: string[]
   suspendedStationIds?: string[]   // 開業する駅のうち、休止駅として開業する駅
 }
 
+// 駅開業: 1駅目はイベント本体、同時に開業する2駅目以降は more に持つ
 export interface StationOpenEvent extends BaseEvent {
   type: 'station_open'
   stationId: string
   suspended?: boolean   // 休止駅として開業する
   lineId: string
   afterStationId: string | null
+  more?: StationOpenItem[]
 }
 
-export interface LineExtendEvent extends BaseEvent {
+export interface LineExtendEvent extends LineBaseEvent {
   type: 'line_extend'
-  lineId: string
   stationIds: string[]
   suspendedStationIds?: string[]   // 延伸で開業する駅のうち、休止駅として開業する駅
   direction: 'start' | 'end'
   extAnimFrom?: 'junction' | 'tip'  // アニメーション開始端（junction=接続点, tip=新端駅）
 }
 
-export interface LineCloseEvent extends BaseEvent {
+export interface LineCloseEvent extends LineBaseEvent {
   type: 'line_close'
-  lineId: string
   animDirection?: 'start' | 'end'   // 消去開始端
 }
 
@@ -91,19 +119,16 @@ export interface SectionReplaceEvent extends BaseEvent {
 
 export type StationStateKind = 'active' | 'suspended'   // 営業中 / 休止中
 
-// 駅の変更: 駅名の変更と、駅の状態(営業・休止)の変更。どちらか一方だけでもよい
-export interface StationChangeEvent extends BaseEvent {
+// 駅の変更: 駅名の変更と、駅の状態(営業・休止)の変更。どちらか一方だけでもよい。
+// 1駅目はイベント本体、同時に変更する2駅目以降は more に持つ
+export interface StationChangeEvent extends BaseEvent, StationChangeItem {
   type: 'station_change'
-  stationId: string
-  newName?: string                 // 指定すると、この日以降は新しい駅名で表示される
-  newReading?: string              // newName を指定したときの読み
-  newState?: StationStateKind      // 指定すると、この日以降の駅の状態が変わる
+  more?: StationChangeItem[]
 }
 
 // 路線の一部区間(fromStationId〜toStationId)の路線タイプを変更する
-export interface LineStyleChangeEvent extends BaseEvent {
+export interface LineStyleChangeEvent extends LineBaseEvent {
   type: 'line_style_change'
-  lineId: string
   fromStationId: string
   toStationId: string
   // 区間の端を駅ではなく線の途中の点にする場合の位置(線の上の点)。
@@ -114,14 +139,16 @@ export interface LineStyleChangeEvent extends BaseEvent {
 }
 
 // 路線の一部区間(fromStationId〜toStationId)だけを廃止する
-export interface SectionCloseEvent extends BaseEvent {
+export interface SectionCloseEvent extends LineBaseEvent {
   type: 'section_close'
-  lineId: string
   fromStationId: string
   toStationId: string
   tailLineId?: string               // 廃止区間の両側が残る場合、後ろ側(toStationId 以降)が名乗る路線ID
   eraseFrom?: 'start' | 'end'       // 消去アニメーションの開始側(start = fromStationId 側)
 }
+
+// 路線のイベント(同時に行う駅の操作 stationOps を持てる)
+export type LineEvent = LineOpenEvent | LineExtendEvent | LineCloseEvent | SectionCloseEvent | LineStyleChangeEvent
 
 export type RailwayEvent =
   | LineOpenEvent
