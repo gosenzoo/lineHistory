@@ -6,6 +6,7 @@ import type { RailwayData, RailwayEvent, BackgroundImage } from '@/lib/types'
 import { loadData, saveData, resetData } from '@/lib/store'
 import { deleteEvent, eventsRemovedWith, setLatestLabelOffset } from '@/lib/cleanup'
 import { computeFullMapState, computeMapState, stationsAt, geometriesAt } from '@/lib/engine'
+import { downloadExport } from '@/lib/exportData'
 import { moveEventInDay, eventProblems, newProblems } from '@/lib/eventOrder'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import EventWizard from './EventWizard'
@@ -259,6 +260,13 @@ export default function AdminApp() {
           className="text-xs px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200"
         >
           設定
+        </button>
+        <button
+          onClick={() => downloadExport(dataRef.current, animParams)}
+          title="駅・路線・イベントなどのデータと、設定(再生の調整値)を、1つの JSON ファイルとして保存します"
+          className="text-xs px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200"
+        >
+          ダウンロード
         </button>
         <button onClick={handleReset} className="text-xs text-slate-500 hover:text-slate-300">リセット</button>
       </header>
