@@ -86,7 +86,6 @@ interface Props {
 
 export default function EventEditor({ event, data, onSave, onCancel, mapHost, defaultTension }: Props) {
   const [date, setDate]           = useState(event.date)
-  const [orderIndex, setOrderIndex] = useState(event.orderIndex)
   const [label, setLabel]         = useState(event.label)
 
   // このイベントが起きる直前の路線図(同じ日に先に起きたイベントは反映する)
@@ -197,6 +196,11 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
 
     // このイベントでできる駅の駅名は空にできない
     if (arisingIds.some(id => !pvStations.find(s => s.id === id)?.name.trim())) { alert('駅名を入力してください'); return }
+
+    // 日付を変えたら、その日のイベントの最後に入れる(同じ日の中での順番は、イベント一覧で並べ替える)
+    const orderIndex = date === event.date
+      ? event.orderIndex
+      : Math.max(-1, ...data.events.filter(e => e.id !== event.id && e.date === date).map(e => e.orderIndex)) + 1
 
     let updatedEvent: RailwayEvent
     switch (event.type) {
@@ -601,7 +605,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
         {stationName && <span className="text-sm text-slate-400">駅: <span className="text-white">{stationName}</span></span>}
       </div>
 
-      {/* Date + orderIndex + label */}
+      {/* Date + label(同じ日の中での順番は、イベント一覧で並べ替える) */}
       <div className="flex flex-wrap gap-3">
         <div className="flex-1 min-w-0">
           <Label>日付</Label>
@@ -609,16 +613,6 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             type="date"
             value={date}
             onChange={e => setDate(e.target.value)}
-            className="w-full bg-slate-700 text-white text-sm rounded px-3 py-1.5 border border-slate-600 focus:border-blue-400 outline-none"
-          />
-        </div>
-        <div className="w-20 shrink-0">
-          <Label>順番</Label>
-          <input
-            type="number"
-            min={0}
-            value={orderIndex}
-            onChange={e => setOrderIndex(Math.max(0, parseInt(e.target.value) || 0))}
             className="w-full bg-slate-700 text-white text-sm rounded px-3 py-1.5 border border-slate-600 focus:border-blue-400 outline-none"
           />
         </div>

@@ -5,7 +5,8 @@ import Link from 'next/link'
 import type { RailwayData, RailwayEvent, BackgroundImage } from '@/lib/types'
 import { loadData, saveData, resetData } from '@/lib/store'
 import { deleteEvent, eventsRemovedWith, setLatestLabelOffset } from '@/lib/cleanup'
-import { computeFullMapState, stationsAt, geometriesAt } from '@/lib/engine'
+import { computeFullMapState, computeMapState, stationsAt, geometriesAt } from '@/lib/engine'
+import { moveEventInDay, eventProblems, newProblems } from '@/lib/eventOrder'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import EventWizard from './EventWizard'
 import EventEditor from './EventEditor'
@@ -48,6 +49,12 @@ export default function AdminApp() {
   const [selectedBgId,  setSelectedBgId]  = useState<string | null>(null)
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null)   // 駅タブで選択中の駅(駅名の移動)
   const [saveFailed,    setSaveFailed]    = useState(false)
+  // イベント一覧で選択中のイベント(地図に、そのイベントが起こった直後の状態を表示する)
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null)
+  // 同じ日のイベントの並べ替え(ドラッグ中のイベントと、差し込む位置)
+  const [dragEventId, setDragEventId] = useState<string | null>(null)
+  const [dropAt, setDropAt] = useState<{ id: string; after: boolean } | null>(null)
+  const [orderError, setOrderError] = useState<string | null>(null)
   // アニメーションの調整値(ヘッダーの「設定」で編集。再生画面と共通)
   const [animParams, setAnimParams] = useAnimParams()
   const [showParams, setShowParams] = useState(false)
@@ -143,6 +150,21 @@ export default function AdminApp() {
     setEditingEvent(null)
   }, [commit])
 
+  // 同じ日のイベントを並べ替える。並べ替えたあとの順番で成り立たないイベントがあれば、元に戻してエラーを出す
+  function moveEvent(movedId: string, beforeId: string | null) {
+    const events = moveEventInDay(data.events, movedId, beforeId)
+    if (!events) return
+    const problems = newProblems(eventProblems(data), eventProblems({ ...data, events }))
+    if (problems.length > 0) {
+      const p = problems[0]
+      const label = data.events.find(e => e.id === p.eventId)?.label ?? ''
+      setOrderError(`この順番にはできないため、元に戻しました。「${label}」: ${p.message}`)
+      return
+    }
+    setOrderError(null)
+    commit({ ...data, events }, true)
+  }
+
   function openEventEditor(ev: RailwayEvent) {
     setEditingEvent(ev)
     setEventsMode('edit')
@@ -198,6 +220,7 @@ export default function AdminApp() {
     }
   }
 
+  const selectedEvent = data.events.find(e => e.id === selectedEventId)
   const sortedEvents = [...data.events].sort((a, b) => {
     const d = a.date.localeCompare(b.date)
     return d !== 0 ? d : a.orderIndex - b.orderIndex
@@ -453,7 +476,7 @@ export default function AdminApp() {
           {leftTab === 'events' && eventsMode === 'list' && (
             <>
               <div className="flex items-center justify-between px-4 py-2 border-b border-slate-700 shrink-0">
-                <span className="text-xs text-slate-400">時系列順</span>
+                <span className="text-xs text-slate-400">時系列順 ／ クリックでその直後の路線図</span>
                 <button
                   onClick={() => { setEventsMode('wizard'); setEditingEvent(null) }}
                   className="text-xs bg-blue-600 hover:bg-blue-500 px-3 py-1 rounded-lg"
@@ -461,29 +484,74 @@ export default function AdminApp() {
                   + 追加
                 </button>
               </div>
+              {orderError && (
+                <div role="alert" className="px-4 py-2 bg-red-900/70 text-red-100 text-xs leading-relaxed flex gap-2 shrink-0">
+                  <span className="flex-1">{orderError}</span>
+                  <button onClick={() => setOrderError(null)} aria-label="エラーを閉じる" className="text-red-200 hover:text-white">✕</button>
+                </div>
+              )}
               <div className="flex-1 overflow-y-auto divide-y divide-slate-700/50">
                 {sortedEvents.length === 0 ? (
                   <p className="text-slate-500 text-sm p-4">イベントがありません</p>
                 ) : (
-                  sortedEvents.map(ev => {
-                    const badge     = TYPE_BADGE[ev.type]
-                    const isEditing = editingEvent?.id === ev.id
+                  sortedEvents.map((ev, i) => {
+                    const badge      = TYPE_BADGE[ev.type]
+                    const isSelected = selectedEventId === ev.id
+                    // 同じ日にほかのイベントがあれば、つまみをドラッグして順番を変えられる
+                    const movable  = sortedEvents[i - 1]?.date === ev.date || sortedEvents[i + 1]?.date === ev.date
+                    const mark     = dropAt?.id === ev.id && dragEventId !== ev.id ? (dropAt.after ? 'after' : 'before') : null
                     return (
                       <div
                         key={ev.id}
-                        className={`px-4 py-3 flex gap-2 transition-colors
-                          ${isEditing ? 'bg-slate-700/60' : 'hover:bg-slate-800/50'}`}
+                        onClick={() => setSelectedEventId(isSelected ? null : ev.id)}
+                        data-event-id={ev.id} data-event-date={ev.date}
+                        className={`relative px-4 py-3 flex gap-2 transition-colors cursor-pointer
+                          ${isSelected ? 'bg-blue-900/40' : 'hover:bg-slate-800/50'}
+                          ${dragEventId === ev.id ? 'opacity-40' : ''}`}
                       >
+                        {mark && <div className={`absolute left-0 right-0 h-0.5 bg-blue-400 pointer-events-none ${mark === 'before' ? 'top-0' : 'bottom-0'}`} />}
+                        {movable && (
+                          <span
+                            onClick={e => e.stopPropagation()}
+                            onPointerDown={e => {
+                              e.preventDefault()
+                              e.currentTarget.setPointerCapture(e.pointerId)
+                              setDragEventId(ev.id); setDropAt(null); setOrderError(null)
+                            }}
+                            onPointerMove={e => {
+                              if (dragEventId !== ev.id) return
+                              // ポインタの下にある、同じ日のイベントの行(上半分 = その前、下半分 = その後ろ)
+                              const row = document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>('[data-event-id]')
+                              if (!row || row.dataset.eventDate !== ev.date) { if (dropAt) setDropAt(null); return }
+                              const r = row.getBoundingClientRect()
+                              const after = e.clientY > r.top + r.height / 2
+                              const id = row.dataset.eventId!
+                              if (dropAt?.id !== id || dropAt.after !== after) setDropAt({ id, after })
+                            }}
+                            onPointerUp={() => {
+                              if (dragEventId !== ev.id) return
+                              if (dropAt && dropAt.id !== ev.id) {
+                                const k = sortedEvents.findIndex(x => x.id === dropAt.id)
+                                const next = sortedEvents[k + 1]
+                                moveEvent(ev.id, dropAt.after ? (next?.date === ev.date ? next.id : null) : dropAt.id)
+                              }
+                              setDragEventId(null); setDropAt(null)
+                            }}
+                            onPointerCancel={() => { setDragEventId(null); setDropAt(null) }}
+                            title="ドラッグして、同じ日のイベントの順番を変える"
+                            aria-label="同じ日のイベントの順番を変える"
+                            className="shrink-0 self-center -ml-2 px-1 text-slate-500 hover:text-slate-200 cursor-grab active:cursor-grabbing select-none touch-none"
+                          >⠿</span>
+                        )}
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-2 mb-1">
                             <span className="text-slate-400 font-mono text-xs">{ev.date}</span>
-                            <span className="text-slate-600 font-mono text-xs">#{ev.orderIndex}</span>
                             <span className={`text-xs px-1.5 py-0.5 rounded ${badge.cls}`}>{badge.label}</span>
                           </div>
                           <p className="text-sm text-slate-300 leading-snug">{ev.label}</p>
                         </div>
                         {/* Action buttons */}
-                        <div className="flex flex-col gap-1 shrink-0 pt-0.5">
+                        <div className="flex flex-col gap-1 shrink-0 pt-0.5" onClick={e => e.stopPropagation()}>
                           <button
                             onClick={() => openEventEditor(ev)}
                             className="text-xs px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-300"
@@ -617,12 +685,18 @@ export default function AdminApp() {
             />
           )}
 
-          {/* イベントタブ(一覧): 廃止済みも含む全路線(駅名は最新のもの) */}
+          {/* イベントタブ(一覧): 廃止済みも含む全路線(駅名は最新のもの)。
+              イベントを選択中は、そのイベントが起こった直後の路線図 */}
           {leftTab === 'events' && eventsMode === 'list' && (
             <MapEditor
-              stations={stationsAt(data.stations, data.events)} pendingStations={[]}
-              mapState={computeFullMapState(data.lines, data.events)}
-              geometries={geometriesAt(data)}
+              stations={selectedEvent
+                ? stationsAt(data.stations, data.events, selectedEvent.date, selectedEvent.orderIndex)
+                : stationsAt(data.stations, data.events)}
+              pendingStations={[]}
+              mapState={selectedEvent
+                ? computeMapState(data.stations, data.lines, data.events, selectedEvent.date, selectedEvent.orderIndex)
+                : computeFullMapState(data.lines, data.events)}
+              geometries={selectedEvent ? geometriesAt(data, selectedEvent.date, selectedEvent.orderIndex) : geometriesAt(data)}
               mode="readonly" selectedIds={[]}
               canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
             />
