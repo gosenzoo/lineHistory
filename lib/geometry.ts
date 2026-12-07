@@ -46,12 +46,12 @@ type Prim =
   | { k: 'Q'; a: P; c: P; b: P }
   | { k: 'C'; a: P; c1: P; c2: P; b: P }
 
-// 部品の並びを、進行方向の左(off > 0)または右(off < 0)へ |off| だけずらした折れ線のパスにする
-function offsetPath(prims: Prim[], off: number): string {
-  const out: string[] = []
+// 部品の並びを細かい点の列にする(各点の進行方向つき)
+function samplePrims(prims: Prim[]): { x: number; y: number; tx: number; ty: number }[] {
+  const out: { x: number; y: number; tx: number; ty: number }[] = []
   let last = { x: 1, y: 0 }
   for (const pr of prims) {
-    const steps = pr.k === 'L' ? 1 : 12
+    const steps = pr.k === 'L' ? 1 : 16
     for (let i = 0; i <= steps; i++) {
       const t = i / steps, u = 1 - t
       let x: number, y: number, dx: number, dy: number
@@ -71,11 +71,27 @@ function offsetPath(prims: Prim[], off: number): string {
       }
       const len = Math.hypot(dx, dy)
       if (len > 1e-9) last = { x: dx / len, y: dy / len }   // 向きが決まらない点は、直前の向きを使う
-      // 画面の座標(y が下向き)で、進行方向の左 = (ty, -tx)
-      out.push(`${out.length === 0 ? 'M' : 'L'} ${f(x + last.y * off)} ${f(y - last.x * off)}`)
+      out.push({ x, y, tx: last.x, ty: last.y })
     }
   }
-  return out.join(' ')
+  return out
+}
+
+// 線の中心軸から、進行方向の右側へ幅 reach ぶんの範囲を囲む多角形(切り抜き用)。
+// 境目は中心軸そのもの。両端は線端の丸みが入るよう、進行方向へ reach ぶん延ばす
+function sideRegion(prims: Prim[], reach: number): string {
+  const sp = samplePrims(prims)
+  if (sp.length === 0) return ''
+  const h = sp[0], e = sp[sp.length - 1]
+  const pts = [
+    { ...h, x: h.x - h.tx * reach, y: h.y - h.ty * reach },
+    ...sp,
+    { ...e, x: e.x + e.tx * reach, y: e.y + e.ty * reach },
+  ]
+  // 画面の座標(y が下向き)で、進行方向の右 = (-ty, tx)
+  const center = pts.map(q => `${f(q.x)} ${f(q.y)}`)
+  const outer  = pts.map(q => `${f(q.x - q.ty * reach)} ${f(q.y + q.tx * reach)}`).reverse()
+  return `M ${[...center, ...outer].join(' L ')} Z`
 }
 
 
@@ -100,7 +116,7 @@ function stationTangent(pts: Pt[], i: number, chord: number): { x: number; y: nu
 export interface LineRun {
   style: LineStyleKind
   d: string
-  // 部分開業線(partial)のみ: 中心軸から片側へずらした線(太さは路線の半分。ここを路線色で塗る)
+  // 部分開業線(partial)のみ: 中心軸の片側を囲む多角形(路線色は、線のうちこの範囲に入る部分だけに塗る)
   side?: string
 }
 
@@ -281,7 +297,7 @@ function tryLineRuns(pts: Pt[], scale: number): { runs: LineRun[]; off: Set<Pt> 
   let prims: Prim[] = []
   const flush = () => {
     const run: LineRun = { style, d }
-    if (style === 'partial') run.side = offsetPath(prims, -LINE_WIDTH_BASE * scale / 4)
+    if (style === 'partial') run.side = sideRegion(prims, LINE_WIDTH_BASE * scale)
     runs.push(run)
   }
   for (const it of items) {

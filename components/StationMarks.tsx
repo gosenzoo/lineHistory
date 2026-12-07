@@ -1,6 +1,6 @@
 import { useId } from 'react'
 import {
-  type MapStyle, STATION_FILL, TRANSFER_STROKE, LABEL_COLOR, READING_COLOR, SUSPENDED_COLOR, MAP_FONT, runLayers,
+  type MapStyle, type StrokeLayer, STATION_FILL, TRANSFER_STROKE, LABEL_COLOR, READING_COLOR, SUSPENDED_COLOR, MAP_FONT, runLayers,
 } from '@/lib/mapStyle'
 import type { LineRun } from '@/lib/geometry'
 import { type StationUnit, transferShape, roundedRectPath } from '@/lib/stationGroups'
@@ -112,6 +112,18 @@ export function labelBox({ x, y, name, reading, transfer, style, shift }: {
   return { x: cx - w / 2, y: bottom - h + style.fontSize * 0.2, w, h }
 }
 
+// 線1本(重ねる線の1枚)。切り抜きの指定があれば、その範囲の中だけを描く
+export function LayerPath({ layer: l, pathRef }: { layer: StrokeLayer; pathRef?: (el: SVGPathElement | null) => void }) {
+  const clipId = 'clip' + useId().replace(/[^a-zA-Z0-9]/g, '')
+  return (
+    <>
+      {l.clip && <clipPath id={clipId}><path d={l.clip} /></clipPath>}
+      <path ref={pathRef} d={l.d} fill="none" stroke={l.stroke} strokeWidth={l.width}
+        strokeLinecap={l.cap} strokeLinejoin="round" clipPath={l.clip ? `url(#${clipId})` : undefined} />
+    </>
+  )
+}
+
 // 路線1本ぶんの線(線種ごとの run を描き分ける)。アニメーションしない画面用
 export function LineStroke({ runs, color, style, opacity = 1 }: {
   runs: LineRun[]; color: string; style: MapStyle; opacity?: number
@@ -119,8 +131,7 @@ export function LineStroke({ runs, color, style, opacity = 1 }: {
   return (
     <g opacity={opacity}>
       {runs.flatMap(run => runLayers(run, color, style)).map((l, i) => (
-        <path key={i} d={l.d} fill="none" stroke={l.stroke} strokeWidth={l.width}
-          strokeLinecap={l.cap} strokeLinejoin="round" />
+        <LayerPath key={i} layer={l} />
       ))}
     </g>
   )

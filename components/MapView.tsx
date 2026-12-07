@@ -5,7 +5,7 @@ import type { MapState, Station, LineGeometry, BackgroundImage, CanvasExpansion 
 import { buildLinePoints, linePath, lineRuns } from '@/lib/geometry'
 import { type AnimParams, DEFAULT_PARAMS } from '@/lib/params'
 import BackgroundImages from './BackgroundImages'
-import { StationDot, StationLabel, TransferMarks } from './StationMarks'
+import { StationDot, StationLabel, TransferMarks, LayerPath } from './StationMarks'
 import { getMapStyle, runLayers, type StrokeLayer } from '@/lib/mapStyle'
 import { stationUnits } from '@/lib/stationGroups'
 
@@ -157,6 +157,17 @@ interface LabelAnim {
   inMs: number
 }
 
+// 駅開業(路線の途中に駅ができる): カメラがその駅へ移動し、着いてから駅を出現させる
+interface DotAnim {
+  pos: Pos
+  isNew: boolean             // 駅そのものが新しい(丸と駅名を出現させる)
+  upgrade: boolean           // 乗換駅になる(乗換駅の印を出現させる)
+  started: boolean
+  createdAt: number
+  arrivedAt?: number
+  startTime: number
+}
+
 // ghost path rendered while a line is closing
 interface ClosingLine {
   animId: string
@@ -230,6 +241,7 @@ export default function MapView({
   const prevGeometriesRef = useRef<LineGeometry[]>([])                     // 直前の路線の形・路線タイプ
   const prevUnitSigRef    = useRef<Map<string, string>>(new Map())     // 直前の乗換駅のまとまり(unit key → 構成)
   const labelAnimRef      = useRef<Map<string, LabelAnim>>(new Map())  // stationId → 駅名変更アニメーション
+  const dotAnimRef        = useRef<Map<string, DotAnim>>(new Map())    // stationId → 駅開業アニメーション
   const rafRef        = useRef<number | null>(null)
   const lastFrameRef  = useRef(0)
   const onDoneRef     = useRef(onAnimationsDone)
@@ -577,6 +589,21 @@ export default function MapView({
         }
       }
 
+      // ── 駅開業: カメラが駅に着いたら、駅を出現させる ────────────────────────
+      for (const [sid, da] of dotAnimRef.current) {
+        targets.push(da.pos)
+        if (!da.started && !tryStart(da, da.pos)) {
+          anyActive = true
+          anyWaiting = true
+          continue
+        }
+        const t = (now - da.startTime) / Math.max(1, P.stationArriveMs)
+        if (da.isNew) setStationT(sid, t, da.pos)
+        if (da.upgrade) setTransferT(sid, t)
+        if (t >= 1) dotAnimRef.current.delete(sid)
+        else anyActive = true
+      }
+
       // ── Camera: 拡大したまま、描画の先端(または次の開始地点)を追う ──────────
       if (targets.length > 0) {
         const tx = targets.reduce((s, p) => s + p.x, 0) / targets.length
@@ -672,6 +699,8 @@ export default function MapView({
       }
       for (const sid of labelAnimRef.current.keys()) setLabelT(sid, 1)
       labelAnimRef.current = new Map()
+      for (const sid of dotAnimRef.current.keys()) { setStationT(sid, 1, undefined); setTransferT(sid, 1) }
+      dotAnimRef.current = new Map()
       setOldNames({})
       lineAnimRef.current = new Map()
       setClosingLines([])
@@ -764,6 +793,22 @@ export default function MapView({
       const prevIds = prevLinesRef.current.get(lineId)?.stationIds
       // new line / 駅が増えていない(変化なし・駅の廃止など) / 一部区間の廃止 は延伸ではない
       if (!prevIds || al.stationIds.length <= prevIds.length || partialLineIds.has(lineId)) continue
+
+      // 両端が変わらず途中に駅が増えた = 駅開業。線は動かさず、駅だけを出現させる
+      if (al.stationIds[0] === prevIds[0] && al.stationIds[al.stationIds.length - 1] === prevIds[prevIds.length - 1]) {
+        const added = al.stationIds.filter(id => !prevIds.includes(id))
+        const upgrades = upgradesOn(added)
+        for (const sid of added) {
+          const s = stationMap.get(sid)
+          const isNew = newStationIds.has(sid), upgrade = upgrades.has(sid)
+          if (!s || (!isNew && !upgrade) || dotAnimRef.current.has(sid)) continue
+          const pos = { x: s.x, y: s.y }
+          dotAnimRef.current.set(sid, { pos, isNew, upgrade, started: false, createdAt: now, startTime: 0 })
+          if (isNew) setStationT(sid, 0, pos)
+          if (upgrade) setTransferT(sid, 0)
+        }
+        continue
+      }
 
       const pathEl = pathRefs.current.get(lineId)
       if (!pathEl) continue
@@ -945,10 +990,10 @@ export default function MapView({
     remember()
     syncMinimap()
 
-    if (lineAnimRef.current.size > 0 || labelAnimRef.current.size > 0) runRaf()
+    if (lineAnimRef.current.size > 0 || labelAnimRef.current.size > 0 || dotAnimRef.current.size > 0) runRaf()
     else if (newClosingLines.length === 0) {
       // 動かすものが何もない → すぐ完了を知らせる
-      queueMicrotask(() => { if (lineAnimRef.current.size === 0 && labelAnimRef.current.size === 0) onDoneRef.current?.() })
+      queueMicrotask(() => { if (lineAnimRef.current.size === 0 && labelAnimRef.current.size === 0 && dotAnimRef.current.size === 0) onDoneRef.current?.() })
     }
   }, [mapState, animated])
 
@@ -1076,11 +1121,7 @@ export default function MapView({
                 d={linePath(pts, st.scale)} fill="none" stroke="none" />
               {/* 実際に見える線(路線タイプごと) */}
               {layers.map((l, i) => (
-                <path key={i}
-                  ref={el => setRunRef(runRefs.current, line.id, i, el)}
-                  d={l.d} fill="none"
-                  stroke={l.stroke} strokeWidth={l.width}
-                  strokeLinecap={l.cap} strokeLinejoin="round" />
+                <LayerPath key={i} layer={l} pathRef={el => setRunRef(runRefs.current, line.id, i, el)} />
               ))}
             </g>
           )
@@ -1093,11 +1134,7 @@ export default function MapView({
               ref={el => setRef(closingPathRefs.current, cl.animId, el)}
               d={cl.pathD} fill="none" stroke="none" />
             {cl.layers.map((l, i) => (
-              <path key={i}
-                ref={el => setRunRef(closingRunRefs.current, cl.animId, i, el)}
-                d={l.d} fill="none"
-                stroke={l.stroke} strokeWidth={l.width}
-                strokeLinecap={l.cap} strokeLinejoin="round" />
+              <LayerPath key={i} layer={l} pathRef={el => setRunRef(closingRunRefs.current, cl.animId, i, el)} />
             ))}
           </g>
         ))}

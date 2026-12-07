@@ -22,7 +22,8 @@ export const TRANSFER_STROKE = '#111827'
 export const LABEL_COLOR     = '#111827'
 export const READING_COLOR   = '#374151'
 export const CASED_INNER     = 'white'
-export const SUSPENDED_COLOR = '#9ca3af'   // 休止線・休止駅の灰色
+export const SUSPENDED_COLOR = '#9ca3af'   // 休止駅の灰色
+export const SUSPENDED_LINE_COLOR = '#d5d9df'   // 休止線・部分開業線の灰色(駅より薄い)
 // 駅名などの書体: 英数字は DIN 系、日本語は太めのゴシック (app/layout.tsx で読み込み)
 export const MAP_FONT = 'var(--font-barlow), var(--font-noto-jp), "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif'
 
@@ -51,6 +52,7 @@ export interface StrokeLayer {
   stroke: string
   width: number
   cap: 'round' | 'butt'
+  clip?: string   // この多角形の中だけを描く(部分開業線の路線色)
 }
 
 export function runLayers(run: LineRun, color: string, st: MapStyle): StrokeLayer[] {
@@ -64,13 +66,14 @@ export function runLayers(run: LineRun, color: string, st: MapStyle): StrokeLaye
     case 'thin':
       return [{ d: run.d, stroke: color, width: w / 2, cap: 'round' }]
     case 'suspended':
-      return [{ d: run.d, stroke: SUSPENDED_COLOR, width: w, cap: 'round' }]
+      return [{ d: run.d, stroke: SUSPENDED_LINE_COLOR, width: w, cap: 'round' }]
     case 'partial':
-      // 中心軸を境に、片側が休止線の灰色・もう片側が路線色(灰色の線の上に、半分の太さの路線色を片側へ寄せて重ねる)。
-      // 線端はどちらも平らにして、灰色の先端まで路線色が届くようにする
+      // 中心軸を境に、片側が休止線の灰色・もう片側が路線色。
+      // 灰色の線の上に同じ形の路線色の線を重ね、中心軸の片側だけを切り抜いて見せる
+      // (同じ線なので、伸びるアニメーションも線端の丸みも灰色とそろう)
       return [
-        { d: run.d, stroke: SUSPENDED_COLOR, width: w, cap: 'butt' },
-        { d: run.side ?? run.d, stroke: color, width: w / 2, cap: 'butt' },
+        { d: run.d, stroke: SUSPENDED_LINE_COLOR, width: w, cap: 'round' },
+        { d: run.d, stroke: color, width: w, cap: 'round', clip: run.side },
       ]
     default:
       return [{ d: run.d, stroke: color, width: w, cap: 'round' }]
