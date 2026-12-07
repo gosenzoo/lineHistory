@@ -5,9 +5,9 @@ import type { MapState, Station, LineGeometry, BackgroundImage, CanvasExpansion 
 import { buildLinePoints, linePath, lineRuns } from '@/lib/geometry'
 import { type AnimParams, DEFAULT_PARAMS } from '@/lib/params'
 import BackgroundImages from './BackgroundImages'
-import { StationDot, StationLabel, TransferMarks, LayerPath } from './StationMarks'
+import { StationDot, StationLabel, TransferMarks, TransferMark, LayerPath } from './StationMarks'
 import { getMapStyle, runLayers, type StrokeLayer } from '@/lib/mapStyle'
-import { stationUnits } from '@/lib/stationGroups'
+import { stationUnits, type StationUnit } from '@/lib/stationGroups'
 
 // ── animation constants ───────────────────────────────────────────────────────
 
@@ -198,7 +198,18 @@ interface ClosingLine {
   pathD: string              // 消去の進む向きに合わせた d(末尾から消える)
   layers: StrokeLayer[]      // 実際に見える線(路線タイプごと)
   stationIds: string[]       // stations that disappear
+  pathStationIds?: string[]  // 消える線が通っていた駅すべて(残る駅も含む。乗換駅の解除の検出用)
   restyle?: { a: number; b: number }   // 路線タイプ変更で消えていく古い見た目の線(塗り替える範囲。路線パス上の距離)
+}
+
+// 廃止で解除される乗換駅の、古い印。消去の先端がその駅に来たら、出現の逆のアニメーションで消す。
+// 消えたあと、残った駅がまだ乗換駅なら、新しい印を出現させる
+interface TransferGhost {
+  id: string
+  unit: StationUnit          // 廃止前のまとまり
+  animId: string             // きっかけになる、消えていく線
+  atStationId: string        // 消えていく線が通っていた駅(ここに先端が来たら始める)
+  nextMember?: string        // 残った駅(まだ乗換駅の場合)。古い印が消えたあと、新しい印を出現させる
 }
 
 // 駅の表示内容(駅名・読み・休止中か)
@@ -275,6 +286,10 @@ export default function MapView({
   const onDoneRef     = useRef(onAnimationsDone)
 
   const [closingLines, setClosingLines] = useState<ClosingLine[]>([])
+  const [transferGhosts, setTransferGhosts] = useState<TransferGhost[]>([])
+  // 古い乗換駅の印の進み具合(dist = 消えていく線のパス上での駅の位置。startedAt = 消し始めた時刻)
+  const ghostRunRef   = useRef<Map<string, { animId: string; dist: number; startedAt?: number; nextMember?: string }>>(new Map())
+  const prevUnitsRef  = useRef<ReturnType<typeof stationUnits> | null>(null)   // 直前の乗換駅のまとまり
   // 駅の変更のアニメーション中、古い駅名・状態を表示しておく駅(stationId → 古い内容)
   const [oldNames, setOldNames] = useState<Record<string, StationShown>>({})
 
@@ -357,6 +372,30 @@ export default function MapView({
     const tt = Math.max(0, t)
     if (fill) fill.style.opacity = String(tt)
     if (ring) ring.style.strokeDasharray = `${tt.toFixed(4)} 1`   // 一周 = 1 (pathLength)
+  }
+
+  // 古い乗換駅の印(廃止で解除されるもの)を出し入れする。setTransferT と同じ見た目
+  function setGhostT(id: string, t: number) {
+    const mark = cameraGroupRef.current?.querySelector<SVGGElement>(`[data-transfer-ghost="${id}"]`)
+    if (!mark) return
+    const tt = Math.max(0, Math.min(1, t))
+    const fill = mark.querySelector<SVGElement>('[data-transfer-fill]')
+    const ring = mark.querySelector<SVGElement>('[data-transfer-ring]')
+    if (fill) fill.style.opacity = String(tt)
+    if (ring) ring.style.strokeDasharray = `${tt.toFixed(4)} 1`
+  }
+
+  // 古い印が消え終わった: 取り除き、残った駅がまだ乗換駅なら新しい印を出現させる
+  function finishGhost(id: string, now: number) {
+    const g = ghostRunRef.current.get(id)
+    ghostRunRef.current.delete(id)
+    setTransferGhosts(prev => prev.filter(x => x.id !== id))
+    const s = g?.nextMember ? stationMap.get(g.nextMember) : undefined
+    if (g?.nextMember && s && !dotAnimRef.current.has(g.nextMember)) {
+      dotAnimRef.current.set(g.nextMember, {
+        pos: { x: s.x, y: s.y }, isNew: false, upgrade: true, started: true, createdAt: now, startTime: now,
+      })
+    }
   }
 
   // ── camera ───────────────────────────────────────────────────────────────────
@@ -588,6 +627,18 @@ export default function MapView({
           }
         }
 
+        // ── 乗換駅の解除(廃止): 消去の先端が駅に来たら、古い印を出現の逆で消す ──────
+        if (anim.kind === 'close') {
+          for (const [gid, g] of ghostRunRef.current) {
+            if (g.animId !== elemId) continue
+            if (g.startedAt === undefined && (tip < g.dist || elapsed >= TOTAL_MS)) g.startedAt = now
+            if (g.startedAt === undefined) continue
+            const t = 1 - (now - g.startedAt) / Math.max(1, P.stationArriveMs)
+            setGhostT(gid, t)
+            if (t <= 0) finishGhost(gid, now)
+          }
+        }
+
         // ── 通常駅 → 乗換駅: 線の先端が届く瞬間に変わり終わる(駅の出現と同じタイミング) ──
         for (const sid of anim.upgradeStationIds) {
           if (sid === anim.startStationId && anim.phaseAMs > 0) continue   // 始点駅は Phase A で済ませる
@@ -642,6 +693,16 @@ export default function MapView({
           if (t >= 1) labelAnimRef.current.delete(sid)
           else anyActive = true
         }
+      }
+
+      // 消えていく線が先に終わっても、古い乗換駅の印が消え終わるまで続ける
+      for (const [gid, g] of ghostRunRef.current) {
+        if (lineAnimRef.current.has(g.animId)) continue
+        if (g.startedAt === undefined) g.startedAt = now
+        const t = 1 - (now - g.startedAt) / Math.max(1, P.stationArriveMs)
+        setGhostT(gid, t)
+        if (t <= 0) finishGhost(gid, now)
+        else anyActive = true
       }
 
       // ── 駅開業: カメラが駅に着いたら、駅を出現させる ────────────────────────
@@ -740,6 +801,7 @@ export default function MapView({
     const currentOffsets = new Map(stations.filter(s => currentStationIds.has(s.id))
       .map(s => [s.id, s.labelOffset ?? { dx: 0, dy: 0 }]))
     const remember = () => {
+      prevUnitsRef.current      = su
       prevOffsetsRef.current    = currentOffsets
       prevLinesRef.current      = currentLines
       prevStationIdsRef.current = new Set(currentStationIds)
@@ -770,6 +832,9 @@ export default function MapView({
       dotAnimRef.current = new Map()
       for (const sid of labelMoveRef.current.keys()) setLabelShift(sid, 0, 0)
       labelMoveRef.current = new Map()
+      for (const g of ghostRunRef.current.values()) if (g.nextMember) setTransferT(g.nextMember, 1)
+      ghostRunRef.current = new Map()
+      setTransferGhosts([])
       setOldNames({})
       lineAnimRef.current = new Map()
       setClosingLines([])
@@ -985,6 +1050,7 @@ export default function MapView({
               pathD: linePath(sc.eraseFrom === 'start' ? [...pts].reverse() : pts, st.scale),
               layers: lineRuns(pts, st.scale).flatMap(r => runLayers(r, prev.color, st)),
               stationIds: sectionIds.filter(sid => !currentStationIds.has(sid)),
+              pathStationIds: sectionIds,
             })
           }
           k = e
@@ -1005,6 +1071,7 @@ export default function MapView({
         lineId, color: prev.color, pathD,
         layers: lineRuns(pts, st.scale).flatMap(r => runLayers(r, prev.color, st)),
         stationIds: prev.stationIds.filter(sid => !currentStationIds.has(sid)),
+        pathStationIds: prev.stationIds,
       })
     }
     // ── 路線タイプの変更: 区間の始点から終点へ、新しい見た目で塗り替える ──────────
@@ -1072,6 +1139,29 @@ export default function MapView({
 
     if (newClosingLines.length > 0) setClosingLines(prev => [...prev, ...newClosingLines])
 
+    // ── 廃止で解除される乗換駅: 古い印を残しておき、消去の先端が来たら消す ──────────
+    {
+      const prevUnits = prevUnitsRef.current
+      const sigOf = (u: StationUnit | undefined) => (u?.isTransfer ? `${u.memberIds.join('|')}#${u.colors.join('|')}` : '')
+      const ghosts: TransferGhost[] = []
+      const taken = new Set<string>()
+      for (const cl of newClosingLines) {
+        for (const sid of cl.pathStationIds ?? []) {
+          const old = prevUnits?.unitOf(sid)
+          if (!old?.isTransfer || taken.has(old.key)) continue
+          // 残った駅のうち、今もまとまりに入っている駅(あれば、そのまとまりが新しい見た目)
+          const rest = old.memberIds.find(m => su.unitOf(m))
+          const cur = rest ? su.unitOf(rest) : undefined
+          if (sigOf(old) === sigOf(cur)) continue
+          taken.add(old.key)
+          const nextMember = cur?.isTransfer ? rest : undefined
+          ghosts.push({ id: `tg-${old.key}-${Math.round(now)}`, unit: old, animId: cl.animId, atStationId: sid, nextMember })
+          if (nextMember) setTransferT(nextMember, 0)   // 新しい印は、古い印が消えるまで隠しておく
+        }
+      }
+      if (ghosts.length > 0) setTransferGhosts(prev => [...prev, ...ghosts])
+    }
+
     // ── 駅の変更: 前からある駅の名前・状態(営業・休止)が変わった ──────────────
     const renamed: Record<string, StationShown> = {}
     for (const [sid, cur] of currentNames) {
@@ -1122,6 +1212,15 @@ export default function MapView({
       if (!pathEl) continue
 
       const totalLength = pathEl.getTotalLength()
+      // この線の廃止で解除される乗換駅: 消去の先端がその駅に来たら、古い印を消し始める
+      for (const g of transferGhosts) {
+        if (g.animId !== cl.animId || ghostRunRef.current.has(g.id)) continue
+        const s = stationMap.get(g.atStationId)
+        ghostRunRef.current.set(g.id, {
+          animId: g.animId, nextMember: g.nextMember,
+          dist: s ? findDistOnPath(pathEl, s.x, s.y) : totalLength,
+        })
+      }
       const stationPositions = new Map<string, Pos>()
       const stationDistances = new Map<string, number>()
       for (const sid of cl.stationIds) {
@@ -1172,7 +1271,7 @@ export default function MapView({
     syncMinimap()
 
     if (closingLines.length > 0) runRaf()
-  }, [closingLines, animated])
+  }, [closingLines, transferGhosts, animated])
 
   // 駅名変更: 古い駅名から新しい駅名に差し替えた直後は、画面に出る前に隠しておく(そのあと1文字ずつ出す)
   useLayoutEffect(() => {
@@ -1288,6 +1387,12 @@ export default function MapView({
 
         {/* 乗換駅の印(駅のまとまりごとに1つ。座標が複数あれば、それらをつないだ形) */}
         <TransferMarks units={su.units} stationMap={stationMap} style={st} isSuspended={u => isSuspended(u.labelStationId)} />
+        {/* 廃止で解除される乗換駅の、古い印(消去の先端が来たら消える)。新しい印より後に描く */}
+        {transferGhosts.map(g => (
+          <g key={g.id} data-transfer-ghost={g.id} style={{ pointerEvents: 'none' }}>
+            <TransferMark unit={g.unit} stationMap={stationMap} style={st} suspended={isSuspended(g.unit.labelStationId)} />
+          </g>
+        ))}
       </g>
     </svg>
 
