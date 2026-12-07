@@ -7,8 +7,8 @@ export interface MapStyle {
   scale: number            // 路線全体のスケール(操作用の印や丸みの基準にも掛ける)
   lineWidth: number        // 路線の太さ
   casedInnerWidth: number  // 枠線(cased)の白抜き部分の太さ
-  stationR: number         // 通常駅の丸(路線色)の半径。直径が路線の太さ
-  stationStroke: number    // 通常駅の白枠の太さ(丸の外側に付く)
+  stationR: number         // 通常駅の半径(白枠を含む)。直径が路線の太さ
+  stationStroke: number    // 通常駅の白枠の太さ(半径の内側に付く)
   transferR: number        // 乗換駅の半径
   transferStroke: number   // 乗換駅の縁取りの幅
   fontSize: number         // 駅名の文字サイズ
@@ -40,7 +40,7 @@ export function getMapStyle(scale?: number): MapStyle {
     transferStroke: lineWidth * 0.3,
     fontSize: 13 * s,
     readingSize: 7.5 * s,
-    labelOffsetSingle: 9 * s,
+    labelOffsetSingle: 8 * s,
     labelOffsetTransfer: 10.5 * s,
   }
 }
@@ -66,9 +66,10 @@ export function runLayers(run: LineRun, color: string, st: MapStyle): StrokeLaye
     case 'suspended':
       return [{ d: run.d, stroke: SUSPENDED_COLOR, width: w, cap: 'round' }]
     case 'partial':
-      // 中心軸を境に、片側が休止線の灰色・もう片側が路線色(灰色の線の上に、半分の太さの路線色を片側へ寄せて重ねる)
+      // 中心軸を境に、片側が休止線の灰色・もう片側が路線色(灰色の線の上に、半分の太さの路線色を片側へ寄せて重ねる)。
+      // 線端はどちらも平らにして、灰色の先端まで路線色が届くようにする
       return [
-        { d: run.d, stroke: SUSPENDED_COLOR, width: w, cap: 'round' },
+        { d: run.d, stroke: SUSPENDED_COLOR, width: w, cap: 'butt' },
         { d: run.side ?? run.d, stroke: color, width: w / 2, cap: 'butt' },
       ]
     default:

@@ -1,16 +1,17 @@
 'use client'
 
 interface Props {
-  year: number
-  minYear: number
-  maxYear: number
+  months: string[]        // 再生する月の一覧 (YYYY-MM)。最初のイベントの月 〜 最後のイベントの月
+  monthIdx: number        // 現在の月(months の何番目か)
   isPlaying: boolean
-  onYearChange: (year: number) => void
+  onMonthChange: (idx: number) => void
   onPlayPause: () => void
 }
 
-export default function Timeline({ year, minYear, maxYear, isPlaying, onYearChange, onPlayPause }: Props) {
+const fmt = (m: string | undefined) => (m ? m.replace('-', '/') : '')
 
+// 再生バー(月単位)
+export default function Timeline({ months, monthIdx, isPlaying, onMonthChange, onPlayPause }: Props) {
   return (
     <div className="flex items-center gap-4 px-6 py-3 bg-slate-900 border-t border-slate-700">
       <button
@@ -21,18 +22,21 @@ export default function Timeline({ year, minYear, maxYear, isPlaying, onYearChan
         {isPlaying ? '⏸' : '▶'}
       </button>
 
-      <span className="text-slate-400 text-sm tabular-nums">{minYear}</span>
+      <span className="text-slate-400 text-sm tabular-nums">{fmt(months[0])}</span>
 
       <input
         type="range"
-        min={minYear}
-        max={maxYear}
-        value={year}
-        onChange={e => onYearChange(parseInt(e.target.value))}
+        min={0}
+        max={Math.max(0, months.length - 1)}
+        step={1}
+        value={monthIdx}
+        onChange={e => onMonthChange(parseInt(e.target.value))}
+        aria-label="再生位置(月)"
+        aria-valuetext={fmt(months[monthIdx])}
         className="flex-1 accent-blue-500 cursor-pointer"
       />
 
-      <span className="text-slate-400 text-sm tabular-nums">{maxYear}</span>
+      <span className="text-slate-400 text-sm tabular-nums">{fmt(months[months.length - 1])}</span>
     </div>
   )
 }

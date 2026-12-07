@@ -5,6 +5,8 @@ import { createPortal } from 'react-dom'
 import type { RailwayData, RailwayEvent, Line, LineStyleKind, StationStateKind, LineSegmentGeometry } from '@/lib/types'
 import { LINE_STYLE_KINDS, LINE_STYLE_LABELS } from '@/lib/types'
 import { computeMapState, stationsAt, geometriesAt } from '@/lib/engine'
+import { buildLinePoints, nearestOnLine } from '@/lib/geometry'
+import { getMapStyle } from '@/lib/mapStyle'
 import MapEditor, { type PendingStation, type MapEditorMode, type SegmentRef } from './MapEditor'
 
 // ── Helpers ────────────────────────────────────────────────────
@@ -350,6 +352,14 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
   })()
 
   function handlePlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) {
+    // 駅開業で路線の途中に置く場合は、駅を線の上にぴったり乗せる(線の形を変えずに駅を置ける)
+    if (w.type === 'station_open' && seg) {
+      const al = mapState.activeLines.find(l => l.line.id === seg.lineId)
+      if (al) {
+        const pts = buildLinePoints(al.stationIds, new Map(allStations.map(st => [st.id, st])), geometries.find(g => g.lineId === seg.lineId))
+        ;({ x, y } = nearestOnLine(pts, { x, y }, getMapStyle(data.styleScale).scale))
+      }
+    }
     // linkTo: 既存の駅と同じ駅として扱う(座標違いの乗換駅)
     const s: PendingStation = { id: genId(), name, x, y, reading, linkedTo: linkTo }
     switch (w.type) {

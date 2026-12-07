@@ -1,7 +1,7 @@
 'use client'
 
+import { useEffect, useRef } from 'react'
 import type { RailwayEvent } from '@/lib/types'
-import { getEventsForYear } from '@/lib/engine'
 
 const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   line_open:       '路線開業',
@@ -29,33 +29,64 @@ const TYPE_COLORS: Record<RailwayEvent['type'], string> = {
 
 interface Props {
   events: RailwayEvent[]
-  currentYear: number
+  // 今再生している(または最後に再生した)イベントのまとまり。ハイライトする
+  current?: { date: string; orderIndex: number }
+  // イベントを選んだとき(そのイベントから再生する)
+  onSelect: (event: RailwayEvent) => void
 }
 
-export default function EventLog({ events, currentYear }: Props) {
-  const yearEvents = getEventsForYear(events, currentYear)
+// イベントの一覧(時系列順)。クリックすると、そのイベントから再生する
+export default function EventLog({ events, current, onSelect }: Props) {
+  const sorted = [...events].sort((a, b) => a.date.localeCompare(b.date) || a.orderIndex - b.orderIndex)
+  const isCurrent = (e: RailwayEvent) => !!current && e.date === current.date && e.orderIndex === current.orderIndex
+  const currentId = sorted.find(isCurrent)?.id
+
+  // 再生中のイベントが見える位置まで、一覧を自動でスクロールする
+  const listRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!currentId) return
+    listRef.current?.querySelector('[data-current="true"]')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [currentId])
 
   return (
     <aside className="w-64 bg-slate-900 border-l border-slate-700 flex flex-col">
       <div className="px-4 py-3 border-b border-slate-700">
-        <h2 className="text-slate-100 font-bold">{currentYear}年</h2>
+        <h2 className="text-slate-100 font-bold">イベント</h2>
         <p className="text-slate-400 text-xs mt-0.5">
-          {yearEvents.length === 0 ? 'イベントなし' : `${yearEvents.length}件のイベント`}
+          {sorted.length === 0 ? 'イベントなし' : `${sorted.length}件 ／ クリックでそのイベントから再生`}
         </p>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-3 space-y-2">
-        {yearEvents.map(event => (
-          <div key={event.id} className="bg-slate-800 rounded-lg p-3 space-y-1.5">
-            <div className="flex items-center gap-2">
-              <span className={`inline-block text-xs px-2 py-0.5 rounded font-medium ${TYPE_COLORS[event.type]}`}>
-                {TYPE_LABELS[event.type]}
-              </span>
-              <span className="text-slate-500 text-xs font-mono">{event.date.slice(5)}</span>
+      <div ref={listRef} className="flex-1 overflow-y-auto p-3 space-y-2">
+        {sorted.map((event, i) => {
+          const active = isCurrent(event)
+          const year = event.date.slice(0, 4)
+          return (
+            <div key={event.id}>
+              {/* 年が変わるところに見出しを入れる */}
+              {(i === 0 || sorted[i - 1].date.slice(0, 4) !== year) && (
+                <p className="text-slate-400 text-xs font-bold pt-1 pb-1.5">{year}年</p>
+              )}
+              <button
+                type="button"
+                onClick={() => onSelect(event)}
+                data-current={active}
+                aria-current={active ? 'true' : undefined}
+                title="このイベントから再生"
+                className={`block w-full text-left rounded-lg p-3 space-y-1.5 transition-colors
+                  ${active ? 'bg-blue-900/70 ring-2 ring-blue-400' : 'bg-slate-800 hover:bg-slate-700'}`}
+              >
+                <div className="flex items-center gap-2">
+                  <span className={`inline-block text-xs px-2 py-0.5 rounded font-medium ${TYPE_COLORS[event.type]}`}>
+                    {TYPE_LABELS[event.type]}
+                  </span>
+                  <span className={`text-xs font-mono ${active ? 'text-blue-200' : 'text-slate-500'}`}>{event.date.slice(5)}</span>
+                </div>
+                <p className={`text-sm leading-snug ${active ? 'text-white font-medium' : 'text-slate-200'}`}>{event.label}</p>
+              </button>
             </div>
-            <p className="text-slate-200 text-sm leading-snug">{event.label}</p>
-          </div>
-        ))}
+          )
+        })}
       </div>
     </aside>
   )

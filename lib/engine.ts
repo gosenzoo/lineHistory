@@ -64,7 +64,7 @@ function fold(
             if (idx !== -1) list.splice(idx + 1, 0, event.stationId)
           }
           if (withGeo) {
-            // 既定では、元の駅間の形を新しい駅の手前・先に振り分ける
+            // 既定では、線の形はそのままで、新しい駅が元の線の上に乗る(中間点は駅の手前・先に振り分ける)
             const idx = list.indexOf(event.stationId)
             const prev = list[idx - 1], next = list[idx + 1]
             const p = posOf(event.stationId)
@@ -99,8 +99,19 @@ function fold(
           if (list) {
             const idx = list.indexOf(event.stationId)
             if (idx !== -1) {
-              // 既定では、両隣の駅間の形をつないで1つの駅間にする
-              if (withGeo) segs.set(lineId, mergeSegments(getSegs(lineId), list, event.stationId))
+              // 既定では、両隣の駅間の形をつないで1つの駅間にする(駅の跡に通過点を残し、線の形は保つ)
+              if (withGeo) {
+                const old = getSegs(lineId)
+                segs.set(lineId, [
+                  ...mergeSegments(old, list, event.stationId, posOf(event.stationId)),
+                  // 廃止された駅の前後の駅間の形も残しておく(廃止前の路線を描く画面で使う)
+                  ...old.filter(s => {
+                    const i = list.indexOf(event.stationId)
+                    return (s.fromStationId === list[i - 1] && s.toStationId === event.stationId)
+                      || (s.fromStationId === event.stationId && s.toStationId === list[i + 1])
+                  }),
+                ])
+              }
               list.splice(idx, 1)
             }
           }
@@ -156,6 +167,7 @@ function fold(
         for (let k = i; k < j; k++) {
           const cur = getSegs(event.lineId).find(s => s.fromStationId === list[k] && s.toStationId === list[k + 1])
           setSeg(event.lineId, {
+            ...cur,
             fromStationId: list[k], toStationId: list[k + 1],
             // 区間の途中での切り替えは無くし、区間全体を新しいタイプにする
             waypoints: (cur?.waypoints ?? []).map(w => (w.style ? { ...w, style: undefined } : w)),

@@ -9,6 +9,8 @@ import { newPairsBetween } from '@/lib/migrate'
 import MapEditor, { type SegmentRef } from './MapEditor'
 import ShapeEditor, { type EditSegment } from './ShapeEditor'
 import { splitSegment, mergeSegments } from '@/lib/geometryEdit'
+import { buildLinePoints, nearestOnLine } from '@/lib/geometry'
+import { getMapStyle } from '@/lib/mapStyle'
 import { pruneOrphans, replaceStationOnLine } from '@/lib/cleanup'
 
 const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
@@ -302,6 +304,12 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     event.type === 'line_extend' && extDir === 'start' ? [id, ...ids] : [...ids, id]
 
   function handlePlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) {
+    const onLine = !!seg && seg.lineId === editLineId
+    if (onLine) {
+      // 路線上をクリック: 駅を線の上にぴったり乗せる(線の形を変えずに駅を置ける)
+      const pts = buildLinePoints(editLineStationIds, new Map(pvStations.map(st => [st.id, st])), pvGeometries.find(g => g.lineId === editLineId))
+      ;({ x, y } = nearestOnLine(pts, { x, y }, getMapStyle(data.styleScale).scale))
+    }
     const s: Station = { id: genId(), name, x, y, reading, linkedTo: linkTo }
     setAddedStations(prev => [...prev, s])
     if (seg && seg.lineId === editLineId) {
@@ -434,7 +442,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             segmentFilter={seg => seg.lineId === editLineId && (stIds.includes(seg.fromStationId) || stIds.includes(seg.toStationId))}
             allowLink
             movableIds={stIds}
-            onStationMove={(id, x, y) => patchStation(id, { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 })}
+            onStationMove={(id, x, y) => patchStation(id, { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 })}
             hint={linkingId
               ? '同じ駅として扱う相手の駅をクリックしてください'
               : '路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 駅をドラッグ: 移動'}

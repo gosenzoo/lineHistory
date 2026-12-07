@@ -39,8 +39,8 @@ export const PARAM_FIELDS: ParamField[] = [
     help: '前のイベントからの画面移動が終わってから、アニメーションを始めるまでの一拍' },
   { key: 'pauseAfterAnimMs', label: 'イベント間の待ち時間', unit: 'ms', min: 0, max: 10000, step: 100,
     help: 'アニメーションが終わってから、次のイベントに進むまでの時間' },
-  { key: 'yearDurationMs', label: '路線の動きがない年の表示時間', unit: 'ms', min: 50, max: 5000, step: 50,
-    help: '開業・廃止などがない年を表示しておく時間' },
+  { key: 'yearDurationMs', label: '路線の動きがない1年の表示時間', unit: 'ms', min: 50, max: 5000, step: 50,
+    help: '開業・廃止などがない期間を進める速さ(1年あたりの時間)。再生は月単位で進み、1か月はこの 1/12 です' },
   { key: 'defaultTension', label: '曲がり点のデフォルト曲率', unit: '', min: 0, max: 3, step: 0.1,
     help: 'イベント編集で曲がり点を追加したときに入る、曲がりの丸みの初期値(0 = 角、大きいほど丸い)' },
 ]

@@ -9,6 +9,8 @@ import { getMapStyle } from '@/lib/mapStyle'
 import { stationUnits } from '@/lib/stationGroups'
 import { StationDot, StationLabel, LineStroke, TransferMarks } from '@/components/StationMarks'
 import BackgroundImages from '@/components/BackgroundImages'
+import { snapPoint, useSnapSetting, SNAP_RANGE_BASE, type SnapResult } from '@/lib/snap'
+import { SnapToggle, SnapGuides } from './SnapOverlay'
 
 const VB_W = 800
 const VB_H = 550
@@ -54,6 +56,9 @@ export default function ShapeEditor({
   const svgRef = useRef<SVGSVGElement>(null)
   const dragMovedRef = useRef(false)
   const dragStartRef = useRef({ x: 0, y: 0 })   // ドラッグ開始時のポインタ位置(画面px)
+  // 吸着: ドラッグ中の曲がり点の x・y を、近くの駅・曲がり点の座標にそろえる
+  const [snapOn, setSnapOn] = useSnapSetting()
+  const [guide, setGuide] = useState<SnapResult | null>(null)
 
   const stationMap = new Map(stations.map(s => [s.id, s]))
 
@@ -109,7 +114,26 @@ export default function ShapeEditor({
       if (moved < DRAG_START_PX) return
     }
     dragMovedRef.current = true
-    const coords = toSVGCoords(e)
+    let coords = toSVGCoords(e)
+    if (snapOn) {
+      // 吸着の相手: 駅と、ほかの曲がり点(動かしている点は除く)。範囲は路線スケールに比例
+      const dragged = segments[dragState.segmentIdx]
+      const isEdit = (lineId: string, from: string, to: string) =>
+        segments.some(sg => sg.lineId === lineId && sg.fromStationId === from && sg.toStationId === to)
+      const candidates = [
+        ...activeStations,
+        ...segments.flatMap(sg => sg.waypoints.filter((_, wi) => !(sg === dragged && wi === dragState.waypointIdx))),
+        ...mapState.activeLines.flatMap(({ line, stationIds }) => {
+          const segs = geometries.find(g => g.lineId === line.id)?.segments ?? []
+          return stationIds.slice(0, -1).flatMap((from, i) =>
+            isEdit(line.id, from, stationIds[i + 1]) ? []
+              : segs.find(sg => sg.fromStationId === from && sg.toStationId === stationIds[i + 1])?.waypoints ?? [])
+        }),
+      ]
+      const r = snapPoint(coords, candidates, SNAP_RANGE_BASE * st.scale)
+      setGuide(r.guideX !== undefined || r.guideY !== undefined ? r : null)
+      coords = { x: r.x, y: r.y }
+    }
     updateSeg(dragState.segmentIdx, seg => {
       const wps = [...seg.waypoints]
       wps[dragState.waypointIdx] = { ...wps[dragState.waypointIdx], ...coords }
@@ -118,6 +142,7 @@ export default function ShapeEditor({
   }
 
   function handleSVGPointerUp() {
+    setGuide(null)
     if (dragState && !dragMovedRef.current) {
       const { segmentIdx, waypointIdx } = dragState
       setSelectedSeg(null)
@@ -284,7 +309,8 @@ export default function ShapeEditor({
                       <circle
                         cx={wp.x} cy={wp.y}
                         r={(isSelected ? 4 : wp.style ? 3.2 : 2.5) * st.scale}
-                        fill={isSelected ? '#7DD3FC' : wp.style ? '#F59E0B' : '#000'}
+                        // 水色 = 選択中 / 緑 = 通過点(廃止された駅の跡。線がここを通る) / 橙 = ここで路線タイプが変わる
+                        fill={isSelected ? '#7DD3FC' : wp.pass ? '#10B981' : wp.style ? '#F59E0B' : '#000'}
                         stroke={isSelected ? '#000' : 'none'}
                         strokeWidth={isSelected ? 1.5 * st.scale : 0}
                         style={{ pointerEvents: 'none' }}
@@ -297,7 +323,7 @@ export default function ShapeEditor({
                         onPointerDown={e => handleWpPointerDown(e, si, wi)}
                         onDoubleClick={e => handleWpDoubleClick(e, si, wi)}
                       />
-                      {tension !== 1.0 && (
+                      {!wp.pass && tension !== 1.0 && (
                         <text
                           x={wp.x} y={wp.y - 14 * st.scale}
                           textAnchor="middle" fontSize={10 * st.scale}
@@ -338,7 +364,10 @@ export default function ShapeEditor({
               </g>
             )
           })}
+          <SnapGuides guide={guide} scale={st.scale} />
         </svg>
+
+        <SnapToggle on={snapOn} onChange={setSnapOn} />
 
         {panZoom.isTransformed && (
           <button
@@ -406,7 +435,9 @@ export default function ShapeEditor({
                 <div className="shrink-0 w-28">
                   <p className="text-xs text-slate-400 mb-0.5">曲がりの丸み</p>
                   <p className="text-xs text-slate-500">
-                    {active && selectedWP ? `区間 ${selectedWP.segIdx + 1} — WP ${selectedWP.wpIdx + 1}` : '中間点を未選択'}
+                    {!active || !selectedWP ? '中間点を未選択'
+                      : selectedWpData?.pass ? '通過点(丸みは使いません)'
+                      : `区間 ${selectedWP.segIdx + 1} — WP ${selectedWP.wpIdx + 1}`}
                   </p>
                 </div>
                 <div className="flex-1 flex items-center gap-3">

@@ -8,6 +8,8 @@ import { getMapStyle } from '@/lib/mapStyle'
 import { stationUnits } from '@/lib/stationGroups'
 import { StationDot, StationLabel, LineStroke, TransferMarks } from '@/components/StationMarks'
 import BackgroundImages from '@/components/BackgroundImages'
+import { snapPoint, useSnapSetting, SNAP_RANGE_BASE, type SnapResult } from '@/lib/snap'
+import { SnapToggle, SnapGuides } from './SnapOverlay'
 
 export interface PendingStation {
   id: string
@@ -118,6 +120,9 @@ export default function MapEditor({
   const dragStartRef = useRef({ x: 0, y: 0 })   // ドラッグ開始時のポインタ位置(画面px)
   const dragMovedRef = useRef(false)
   const dragEndAtRef = useRef(-1000)            // 最後にドラッグを終えた時刻(event.timeStamp)
+  // 吸着: ドラッグ中の駅の x・y を、近くの駅・曲がり点の座標にそろえる
+  const [snapOn, setSnapOn] = useSnapSetting()
+  const [guide, setGuide] = useState<SnapResult | null>(null)
   // ドラッグの終わりに出るクリックは無視する
   const justDragged = (e: { timeStamp: number }) => e.timeStamp - dragEndAtRef.current < 300
 
@@ -137,10 +142,23 @@ export default function MapEditor({
       dragMovedRef.current = true
     }
     const p = toSVGCoords(e)
-    onStationMove(dragId, p.x, p.y)
+    if (!snapOn) { onStationMove(dragId, p.x, p.y); return }
+    // 吸着の相手: ほかの駅と、表示中の路線の曲がり点。範囲は路線スケールに比例
+    const candidates = [
+      ...allDisplayStations.filter(st => st.id !== dragId),
+      ...mapState.activeLines.flatMap(({ line, stationIds }) => {
+        const segs = geometries.find(g => g.lineId === line.id)?.segments ?? []
+        return stationIds.slice(0, -1).flatMap((from, i) =>
+          segs.find(sg => sg.fromStationId === from && sg.toStationId === stationIds[i + 1])?.waypoints ?? [])
+      }),
+    ]
+    const r = snapPoint(p, candidates, SNAP_RANGE_BASE * st.scale)
+    setGuide(r.guideX !== undefined || r.guideY !== undefined ? r : null)
+    onStationMove(dragId, r.x, r.y)
   }
 
   function handleSVGPointerUp(e: React.PointerEvent) {
+    setGuide(null)
     if (!dragId) return
     if (dragMovedRef.current) dragEndAtRef.current = e.timeStamp
     setDragId(null)
@@ -180,10 +198,6 @@ export default function MapEditor({
     onPlace?.(placingAt.name.trim(), placingAt.x, placingAt.y, placingAt.reading.trim() || undefined, placingAt.seg)
     setPlacingAt(null)
   }
-
-  // 新規・選択中・ハイライト中の駅は、状態が分かるよう編集用のマーカーで描く
-  const isSpecial = (id: string) =>
-    pendingStations.some(p => p.id === id) || selectedIds.includes(id) || highlightStationIds.includes(id)
 
   const allDisplayStations = [
     ...stations.filter(s => mapState.activeStationIds.has(s.id) || highlightStationIds.includes(s.id)),
@@ -266,7 +280,7 @@ export default function MapEditor({
 
             const special = isPending || isSelected || isHighlighted
             const transfer = su.isTransfer(station.id)
-            const labelOffset = special ? 10 * s : undefined
+            const labelOffset = special ? st.labelOffsetSingle : undefined
             const fill = isPending ? '#FBBF24' : isSelected ? '#3B82F6' : isHighlighted ? '#A78BFA' : 'white'
 
             return (
@@ -280,10 +294,13 @@ export default function MapEditor({
               >
                 <circle cx={station.x} cy={station.y} r={Math.max(12 / panZoom.pxPerUnit, st.transferR, 10 * s)} fill="transparent" />
                 {special
-                  ? <circle cx={station.x} cy={station.y} r={7 * s} fill={fill} stroke="#334155" strokeWidth={1.5 * s} />
+                  // 状態を表す色の印。大きさは、実際に描画される駅と同じ
+                  ? <circle cx={station.x} cy={station.y} r={st.stationR - st.stationStroke / 2} fill={fill} stroke="#334155" strokeWidth={st.stationStroke} />
                   : !transfer && <StationDot x={station.x} y={station.y} color={su.color(station.id) ?? '#334155'} style={st} suspended={station.suspended} />}
                 {isSelected && (
-                  <text x={station.x} y={station.y + 3.2 * s} textAnchor="middle" fontSize={9 * s} fill="white" fontWeight="bold" style={{ pointerEvents: 'none' }}>
+                  // 選んだ順番(駅の印の右に出す)
+                  <text x={station.x + st.stationR + 1.5 * s} y={station.y + 2.6 * s} fontSize={7.5 * s} fill="#1D4ED8" fontWeight="bold"
+                    style={{ pointerEvents: 'none', paintOrder: 'stroke', stroke: 'white', strokeWidth: 2 * s, strokeLinejoin: 'round' }}>
                     {selIdx + 1}
                   </text>
                 )}
@@ -297,8 +314,10 @@ export default function MapEditor({
           })}
 
           {placingAt && (
-            <circle cx={placingAt.x} cy={placingAt.y} r={7 * s} fill="#FBBF24" stroke="#F59E0B" strokeWidth={2 * s} />
+            <circle cx={placingAt.x} cy={placingAt.y} r={st.stationR - st.stationStroke / 2} fill="#FBBF24" stroke="#F59E0B" strokeWidth={st.stationStroke} />
           )}
+
+          <SnapGuides guide={guide} scale={s} />
         </svg>
 
         {panZoom.isTransformed && (
@@ -310,6 +329,8 @@ export default function MapEditor({
             表示をリセット
           </button>
         )}
+
+        {onStationMove && (movableIds?.length ?? 0) > 0 && <SnapToggle on={snapOn} onChange={setSnapOn} />}
 
         {hint && (
           <div className="absolute top-2 left-2 bg-slate-800/80 text-slate-300 text-xs px-2 py-1 rounded pointer-events-none">

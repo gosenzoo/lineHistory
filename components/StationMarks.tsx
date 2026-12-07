@@ -8,12 +8,12 @@ import { type StationUnit, transferShape, roundedRectPath } from '@/lib/stationG
 // 色の切り替え(営業 ⇄ 休止)をなめらかにする
 const COLOR_FADE = { transition: 'fill 0.4s' } as const
 
-// 通常駅のアイコン: 路線色の丸(直径 = 路線の太さ)に白枠。休止駅は灰色
+// 通常駅のアイコン: 路線色の丸に白枠(白枠を含めた直径 = 路線の太さ)。休止駅は灰色
 export function StationDot({ x, y, color, style, suspended = false }: {
   x: number; y: number; color: string; style: MapStyle; suspended?: boolean
 }) {
-  // 白枠は丸の外側に付ける(線の中心が丸のふちに来るので、半径を枠の半分だけ広げる)
-  return <circle cx={x} cy={y} r={style.stationR + style.stationStroke / 2}
+  // 枠線は円周の内外に半分ずつ付くので、外側のふちが stationR になるよう半径を枠の半分だけ縮める
+  return <circle cx={x} cy={y} r={style.stationR - style.stationStroke / 2}
     fill={suspended ? SUSPENDED_COLOR : color} stroke={STATION_FILL} strokeWidth={style.stationStroke} style={COLOR_FADE} />
 }
 

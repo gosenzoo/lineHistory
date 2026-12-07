@@ -144,6 +144,8 @@ export interface Waypoint {
   x: number
   y: number
   tension?: number
+  // 通過点: 中間点のように角を作るのではなく、駅と同じように線がこの点を通る(廃止された駅の跡など)
+  pass?: boolean
   style?: LineStyleKind   // 指定すると、この点から先(次の駅まで)の線種を切り替える
 }
 
@@ -153,6 +155,9 @@ export interface LineSegmentGeometry {
   toStationId: string
   waypoints: Waypoint[]
   style?: LineStyleKind   // この駅間の始点側の線種(未指定 = normal)
+  // 終点側の駅が「線の上に置かれた駅」で、線の形が次の駅間へそのまま続く
+  // (路線の途中に駅を開業したとき。駅が線から離れている場合は、線が通る通常の駅として描く)
+  through?: boolean
 }
 
 // 路線ごとの描画設定。segments(駅間の形)はイベントから求めたもの(geometriesAt)が入る。

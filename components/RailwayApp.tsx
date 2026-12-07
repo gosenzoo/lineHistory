@@ -13,45 +13,56 @@ import ParamsDialog, { useAnimParams } from './ParamsDialog'
 import { lineBadge, MAP_FONT } from '@/lib/mapStyle'
 
 // ── Play steps ────────────────────────────────────────────────────────────────
-// A "step" is one event group (same date + orderIndex) or a year-end marker.
-// The play loop advances through steps in order.
+// 再生は月単位で進む。範囲は、最初のイベントの月 〜 最後のイベントの月。
+// 「ステップ」は、イベントのまとまり(同じ日付・順番)か、月の区切り(その月の終わり)。
+// 先頭には、最初の月が始まる前(まだ何もない状態)のステップを置く。
 
 interface PlayStep {
-  date: string
-  orderIndex?: number   // undefined = year-end step (no same-date filter)
+  date: string          // この日付までのイベントを反映する(月の区切りは、その月のどの日付よりも後になる値)
+  orderIndex?: number   // undefined = 月の区切り(同じ日付での絞り込みなし)
+  monthIdx: number      // 何番目の月か
   hasLineAnim: boolean
 }
 
-function buildPlaySteps(events: RailwayEvent[], minYear: number, maxYear: number): PlayStep[] {
-  const steps: PlayStep[] = []
+// 最初のイベントの月から最後のイベントの月までの一覧 (YYYY-MM)
+function buildMonths(events: RailwayEvent[]): string[] {
+  if (events.length === 0) return [new Date().toISOString().slice(0, 7)]
+  const keys = events.map(e => e.date.slice(0, 7)).sort()
+  const [y0, m0] = keys[0].split('-').map(Number)
+  const [y1, m1] = keys[keys.length - 1].split('-').map(Number)
+  const out: string[] = []
+  for (let y = y0, m = m0; y < y1 || (y === y1 && m <= m1); m === 12 ? (y++, m = 1) : m++) {
+    out.push(`${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}`)
+  }
+  return out
+}
 
-  for (let y = minYear; y <= maxYear; y++) {
-    const yearStr = String(y)
-    const yearEvts = events
-      .filter(e => e.date.slice(0, 4) === yearStr)
-      .sort((a, b) => {
-        const d = a.date.localeCompare(b.date)
-        return d !== 0 ? d : a.orderIndex - b.orderIndex
-      })
+function buildPlaySteps(events: RailwayEvent[], months: string[]): PlayStep[] {
+  // 最初の月が始まる前(どのイベントよりも前)
+  const steps: PlayStep[] = [{ date: `${months[0]}-00`, orderIndex: undefined, monthIdx: 0, hasLineAnim: false }]
+  const sorted = [...events].sort((a, b) => a.date.localeCompare(b.date) || a.orderIndex - b.orderIndex)
+
+  months.forEach((month, monthIdx) => {
+    const monthEvts = sorted.filter(e => e.date.slice(0, 7) === month)
 
     // Unique (date, orderIndex) groups in sorted order
     const seen = new Set<string>()
-    for (const e of yearEvts) {
+    for (const e of monthEvts) {
       const key = `${e.date}\t${e.orderIndex}`
       if (seen.has(key)) continue
       seen.add(key)
-      const hasLineAnim = yearEvts.some(
+      const hasLineAnim = monthEvts.some(
         ev => ev.date === e.date && ev.orderIndex === e.orderIndex
           && (ev.type === 'line_open' || ev.type === 'line_extend' || ev.type === 'line_close' || ev.type === 'section_close'
             || ev.type === 'line_style_change'
             || ev.type === 'station_change')   // 駅の変更も、駅名・状態のアニメーションが終わるまで待つ
       )
-      steps.push({ date: e.date, orderIndex: e.orderIndex, hasLineAnim })
+      steps.push({ date: e.date, orderIndex: e.orderIndex, monthIdx, hasLineAnim })
     }
 
-    // Year-end step: ensures every year is reachable via the slider
-    steps.push({ date: `${y}-12-31`, orderIndex: undefined, hasLineAnim: false })
-  }
+    // 月の区切り: バーでどの月にも移動できるようにする
+    steps.push({ date: `${month}-99`, orderIndex: undefined, monthIdx, hasLineAnim: false })
+  })
 
   return steps
 }
@@ -108,30 +119,21 @@ export default function RailwayApp() {
     setData(stored)
   }, [])
 
-  const minYear = data.events.length > 0
-    ? Math.min(...data.events.map(e => parseInt(e.date.slice(0, 4)))) - 5
-    : 1895
-  const maxYear = data.events.length > 0
-    ? Math.max(...data.events.map(e => parseInt(e.date.slice(0, 4)))) + 5
-    : 1965
+  const months = useMemo(() => buildMonths(data.events), [data.events])
+  const playSteps = useMemo(() => buildPlaySteps(data.events, months), [data.events, months])
 
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const playSteps = useMemo(
-    () => buildPlaySteps(data.events, minYear, maxYear),
-    [data.events, minYear, maxYear]
-  )
-
-  // Initialize to step 0 (minYear-end) once playSteps is ready
+  // 最初のステップ(最初の月が始まる前)から始める。データが変わってステップが減った場合も範囲内に収める
   useEffect(() => {
-    if (stepIdx < 0 && playSteps.length > 0) setStepIdx(0)
+    if (playSteps.length > 0 && (stepIdx < 0 || stepIdx >= playSteps.length)) setStepIdx(0)
   }, [playSteps, stepIdx])
 
   const currentStep = stepIdx >= 0 && stepIdx < playSteps.length ? playSteps[stepIdx] : null
-  const year = currentStep ? parseInt(currentStep.date.slice(0, 4)) : 0
+  const monthIdx = currentStep?.monthIdx ?? 0
+  const [curYear, curMonth] = (months[monthIdx] ?? '').split('-').map(Number)
 
   // ── Play loop ─────────────────────────────────────────────────────────────
   // - 路線アニメーションのあるステップ: 描画の完了(MapView からの通知)を待ち、少し間を置いて次へ
-  // - 年末ステップ・路線の動きがないイベント: 短い時間で次へ
+  // - 月の区切り・路線の動きがないイベント: 短い時間で次へ(動きのない1年が yearDurationMs になる速さ)
   useEffect(() => {
     if (!isPlaying || stepIdx < 0) return
     if (stepIdx >= playSteps.length - 1) {
@@ -141,7 +143,9 @@ export default function RailwayApp() {
 
     const step = playSteps[stepIdx]
     if (step.hasLineAnim && animDoneStep !== stepIdx) return   // 描画完了待ち
-    const delay = step.hasLineAnim ? params.pauseAfterAnimMs : params.yearDurationMs
+    const delay = step.hasLineAnim ? params.pauseAfterAnimMs
+      : step.orderIndex === undefined ? params.yearDurationMs / 12   // 月の区切り: 1か月ぶん
+      : 0                                                            // 動きのないイベント: すぐ次へ
 
     const timer = setTimeout(() => setStepIdx(i => i + 1), delay)
     return () => clearTimeout(timer)
@@ -155,12 +159,21 @@ export default function RailwayApp() {
     ? computeMapState(data.stations, data.lines, data.events, currentStep.date, currentStep.orderIndex)
     : { activeLines: [], activeStationIds: new Set<string>() }
 
-  const handleYearChange = useCallback((y: number) => {
-    // Jump to the year-end step for year y (full year state, no anim)
-    const idx = playSteps.findIndex(
-      s => parseInt(s.date.slice(0, 4)) === y && s.orderIndex === undefined
-    )
-    if (idx >= 0) setStepIdx(idx)
+  const handleMonthChange = useCallback((idx: number) => {
+    // その月の終わりの状態へ移動する(アニメーションなし)
+    const i = playSteps.findIndex(st => st.monthIdx === idx && st.orderIndex === undefined && !st.date.endsWith('-00'))
+    if (i >= 0) { setIsPlaying(false); setStepIdx(i) }
+  }, [playSteps])
+
+  // 一覧でイベントを選んだ: そのイベントから再生する。
+  // 先に(アニメーションなしで)イベントの直前の状態を描画させ、その後に再生を始める
+  const handleEventSelect = useCallback((e: RailwayEvent) => {
+    const i = playSteps.findIndex(st => st.date === e.date && st.orderIndex === e.orderIndex)
+    if (i < 1) return
+    setIsPlaying(false)
+    setStepIdx(i - 1)
+    setAnimDoneStep(-1)   // 同じイベントをもう一度再生する場合も、描画の完了を待つ
+    setTimeout(() => { setStepIdx(i); setIsPlaying(true) }, 0)
   }, [playSteps])
 
   const handlePlayPause = useCallback(() => {
@@ -229,14 +242,19 @@ export default function RailwayApp() {
       })
   })()
 
-  if (year === 0) return null
+  if (!currentStep) return null
+
+  // 一覧でハイライトするイベント: 今のステップがイベントならそれ(再生中・再生直後のイベント)
+  const currentEvent = currentStep.orderIndex !== undefined
+    ? { date: currentStep.date, orderIndex: currentStep.orderIndex }
+    : undefined
 
   return (
     <div className="flex flex-col h-screen bg-slate-950">
       <header className="flex items-center justify-between px-6 py-3 bg-slate-900 border-b border-slate-700 shrink-0">
         <h1 className="text-slate-100 font-bold text-lg tracking-wide">路線歴史アニメーション</h1>
         <div className="flex items-center gap-4">
-          <span className="text-blue-400 font-mono text-2xl font-bold tabular-nums">{year}年</span>
+          <span className="text-blue-400 font-mono text-2xl font-bold tabular-nums">{curYear}年{curMonth}月</span>
           <button
             onClick={() => setShowParams(true)}
             className="text-xs text-slate-400 hover:text-white border border-slate-600 hover:border-slate-400 px-3 py-1 rounded transition-colors"
@@ -298,15 +316,14 @@ export default function RailwayApp() {
             </div>
           )}
         </main>
-        <EventLog events={data.events} currentYear={year} />
+        <EventLog events={data.events} current={currentEvent} onSelect={handleEventSelect} />
       </div>
 
       <Timeline
-        year={year}
-        minYear={minYear}
-        maxYear={maxYear}
+        months={months}
+        monthIdx={monthIdx}
         isPlaying={isPlaying}
-        onYearChange={handleYearChange}
+        onMonthChange={handleMonthChange}
         onPlayPause={handlePlayPause}
       />
 
