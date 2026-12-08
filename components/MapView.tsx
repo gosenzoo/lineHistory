@@ -13,6 +13,7 @@ import { stationUnits, makeGroupKey, type StationUnit } from '@/lib/stationGroup
 
 // 速さ・時間などの調整値は AnimParams(画面の「設定」で編集)から受け取る
 const MIN_DRAW_MS           = 400    // 短い線でも最低これだけかけて描く
+const TIP_REACH_EPS         = 0.5    // 線の先端が駅に届いたとみなす距離の誤差(SVG座標単位)
 const CAMERA_FOLLOW_TAU_MS  = 120    // 先端を追うときのカメラの追従の速さ(小さいほど機敏)
 const CAMERA_TRAVEL_TAU_MS  = 300    // 次の開始地点へ移動するとき、着く手前で減速するなめらかさ
 
@@ -741,7 +742,8 @@ export default function MapView({
           if (tp) {
             a.trigger.seen = true
             const tip = tp.ahead ? tp.ahead(leadMs) : tp.tip
-            fire = tp.moving && a.trigger.dist !== undefined && (tip - a.trigger.dist) * tp.dir >= 0
+            // 区間の終点の駅は、位置の求め方のわずかな誤差で先端が届かない扱いにならないよう、少し手前で届いたとみなす
+            fire = tp.moving && a.trigger.dist !== undefined && (tip - a.trigger.dist) * tp.dir >= -TIP_REACH_EPS
           } else {
             // 線のアニメーションが終わった(または始まらなかった) → すぐ始める
             fire = !!a.trigger.seen || now - a.createdAt > 800
@@ -1672,6 +1674,19 @@ export default function MapView({
         const pt = pathEl.getPointAtLength(dist)
         if (Math.hypot(pt.x - pos.x, pt.y - pos.y) > st.lineWidth || dist < lo - 1 || dist > hi + 1) continue
         a.trigger = { animKey: key, dist }
+        // 駅の変化は、線の先端が届く瞬間にちょうど終わらせる。変化にかかる時間より先端が早く届く駅
+        // (区間の始点の駅など)があれば、そのぶん線が動き出すのを遅らせる
+        {
+          const need = 'outMs' in a ? ((a as LabelAnim).stateOnly ? 0 : (a as LabelAnim).outMs + (a as LabelAnim).inMs) : P.stationArriveMs
+          const dir = la.range ? Math.sign(la.range[1] - la.range[0]) || 1 : la.kind === 'extend' && la.extAnimFrom === 'tip' ? -1 : 1
+          const reached = (ms: number) => (visibleState(la, trapezoidProgress(ms, la.durationMs, P.animRampMs)).tip - dist) * dir >= -TIP_REACH_EPS
+          // 線が動き出してから、先端がこの駅に届くまでの時間
+          let lo2 = 0, hi2 = la.durationMs
+          if (reached(0)) hi2 = 0
+          else for (let n = 0; n < 20; n++) { const mid = (lo2 + hi2) / 2; if (reached(mid)) hi2 = mid; else lo2 = mid }
+          const wait = need - hi2 - (la.phaseAMs + la.beatMs)
+          if (wait > 0) la.beatMs += wait
+        }
         break
       }
       // 消えていく線(廃止)が通る駅: 線の準備ができてから、線の上での位置を求める
@@ -1762,12 +1777,14 @@ export default function MapView({
         // 古い線のパスは今の線と同じ形なので、同じ距離がそのまま使える
         const a = Math.min(cl.restyle.a, totalLength), b = Math.min(cl.restyle.b, totalLength)
         const startPt = pathEl.getPointAtLength(a)
+        // 新しい見た目の線が動き出すのを待つ場合(始点の駅の変化を先に済ませる)は、同じだけ待つ
+        const fresh = lineAnimRef.current.get(cl.lineId)
         const anim: LineAnim = {
           kind: 'restyleOld', lineId: cl.lineId, started: false, createdAt: now, startTime: 0, upgradeStationIds: new Set(),
           totalLength, durationMs: drawDurationMs(Math.abs(b - a)),
           forwardPathD: cl.pathD, reversed: false,
           existingLen: 0, extAnimFrom: 'junction',
-          startStationId: '', phaseAMs: 0, beatMs: 0, stationArriveAt: new Map(),
+          startStationId: '', phaseAMs: 0, beatMs: fresh?.kind === 'restyle' ? fresh.phaseAMs + fresh.beatMs : 0, stationArriveAt: new Map(),
           stationPositions, affectedStationIds: new Set(),
           stationDistances, stationAppearTimes: new Map(),
           startPoint: { x: startPt.x, y: startPt.y },
