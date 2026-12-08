@@ -135,7 +135,24 @@ export default function MapEditor({
   // ドラッグの終わりに出るクリックは無視する
   const justDragged = (e: { timeStamp: number }) => e.timeStamp - dragEndAtRef.current < 300
 
-  function handleStationPointerDown(e: React.PointerEvent, id: string) {
+  // 乗換駅は路線ごとに別の駅で、同じ位置に重なっている。重なった駅をクリックしたときは、
+  // 選択中の路線の駅 → 選べる駅として目立たせている駅 → 選択済みの駅 の順に優先し、どれでもなければ一番上の駅にする
+  function resolveStation(id: string): string {
+    const hit = stationMap.get(id)
+    if (!hit) return id
+    const stack = allDisplayStations.filter(o => o.x === hit.x && o.y === hit.y).map(o => o.id)   // 地図に出ている駅だけ
+    if (stack.length < 2) return id
+    const onLine = highlightLineId ? mapState.activeLines.find(al => al.line.id === highlightLineId)?.stationIds : undefined
+    return stack.find(x => onLine?.includes(x))
+      ?? stack.find(x => highlightStationIds?.includes(x))
+      ?? stack.find(x => selectedIds?.includes(x))
+      ?? id
+  }
+
+  function handleStationPointerDown(e: React.PointerEvent, top: string) {
+    // 重なった駅では、動かせる駅のうち優先する駅をつかむ
+    const pick = resolveStation(top)
+    const id = movableIds?.includes(pick) ? pick : top
     if (!onStationMove || !movableIds?.includes(id) || panZoom.wasGesturing()) return
     e.stopPropagation()
     dragMovedRef.current = false
@@ -189,10 +206,11 @@ export default function MapEditor({
     else if (segmentMode === 'select') onSegmentClick?.(seg, toSVGCoords(e))
   }
 
-  function handleStationClick(e: React.MouseEvent, id: string) {
+  function handleStationClick(e: React.MouseEvent, top: string) {
     e.stopPropagation()
     if (mode === 'readonly') return
     if (panZoom.wasGesturing() || justDragged(e)) return
+    const id = resolveStation(top)
     // 新駅の配置中に既存の駅をクリック → 置こうとしている駅を、その駅と同じ駅として扱う
     const target = stations.find(st => st.id === id)
     if (placingAt && allowLink && onPlace && target) {
