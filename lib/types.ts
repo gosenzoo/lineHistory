@@ -45,6 +45,30 @@ interface BaseEvent {
   // このイベントで決める駅名ラベルの位置(駅ID → 既定の位置からのずらし量。路線スケール 1 のときの値)。
   // 駅ができるイベントで最初の位置を決め、以降は動かすイベントだけが持つ
   labelOffsets?: Record<string, { dx: number; dy: number }>
+  // このイベントで動かす駅の移動先(駅ID → 新しい座標)。前からある駅が対象で、以降はこの座標になる。
+  // 再生時は、イベント本体のアニメーションの前に、元の位置から新しい位置へ動く
+  stationMoves?: Record<string, { x: number; y: number }>
+  // このイベントで形を変える、前からある駅間(全路線が対象。lineId は必須)。
+  // 曲がり点の位置・丸み・路線タイプを差し替える。再生時は、駅の移動と同時に形が変わる
+  moveSegments?: LineSegmentGeometry[]
+  // 再生時のカメラ。follow = 動いている場所を拡大して追跡 / overview = 全体表示。
+  // 未指定 = 追跡できるイベントは追跡、できないイベントは全体(lib/camera.ts)
+  camera?: CameraMode
+}
+
+export type CameraMode = 'follow' | 'overview'
+
+// 別の路線の区間を、このイベントの路線に置き換える(塗り替える)。
+// 元の路線 lineId は、区間 fromStationId〜toStationId を失う(区間廃止と同じ扱い)。
+// 区間の途中の駅は、そのままこのイベントの路線の駅になる。
+// 区間の端は、元の路線がその先に残るなら乗換駅(元の路線の駅と、このイベントの路線の駅が別々にある)、
+// 残らないなら元の路線の駅がそのままこのイベントの路線の駅になる
+export interface Takeover {
+  lineId: string                    // 元の路線
+  fromStationId: string             // 置き換える区間の両端(元の路線の駅)
+  toStationId: string
+  tailLineId?: string               // 区間の両側に元の路線が残る場合、後ろ側が名乗る路線ID
+  as: [string, string]              // 区間の両端にあたる、このイベントの路線の駅(from 側, to 側)
 }
 
 // 開業する駅1つ: どの路線の、どの駅の次に入れるか(afterStationId = null は先頭)
@@ -80,6 +104,7 @@ export interface LineOpenEvent extends LineBaseEvent {
   type: 'line_open'
   stationIds: string[]
   suspendedStationIds?: string[]   // 開業する駅のうち、休止駅として開業する駅
+  takeovers?: Takeover[]           // 別の路線の区間をなぞって、この路線に置き換える
 }
 
 // 駅開業: 1駅目はイベント本体、同時に開業する2駅目以降は more に持つ
@@ -96,6 +121,7 @@ export interface LineExtendEvent extends LineBaseEvent {
   type: 'line_extend'
   stationIds: string[]
   suspendedStationIds?: string[]   // 延伸で開業する駅のうち、休止駅として開業する駅
+  takeovers?: Takeover[]           // 別の路線の区間をなぞって、この路線に置き換える
   direction: 'start' | 'end'
   extAnimFrom?: 'junction' | 'tip'  // アニメーション開始端（junction=接続点, tip=新端駅）
 }
@@ -147,6 +173,17 @@ export interface SectionCloseEvent extends LineBaseEvent {
   eraseFrom?: 'start' | 'end'       // 消去アニメーションの開始側(start = fromStationId 側)
 }
 
+// 路線の塗り替え(一括): 別の路線の区間を、まとめて路線 lineId に置き換える(線をなぞるアニメーションはしない)。
+// lineId がその時点に無ければ、区間の駅(stationIds)でできた路線になる(新しい路線、または既存路線の離れた区間)。
+// direction があれば、すでにある路線 lineId の端(start = 始点側 / end = 終点側)に stationIds を足す
+export interface LineRepaintEvent extends BaseEvent {
+  type: 'line_repaint'
+  lineId: string
+  stationIds: string[]
+  direction?: 'start' | 'end'
+  takeovers: Takeover[]
+}
+
 // 路線のイベント(同時に行う駅の操作 stationOps を持てる)
 export type LineEvent = LineOpenEvent | LineExtendEvent | LineCloseEvent | SectionCloseEvent | LineStyleChangeEvent
 
@@ -160,6 +197,7 @@ export type RailwayEvent =
   | StationChangeEvent
   | LineStyleChangeEvent
   | SectionReplaceEvent
+  | LineRepaintEvent
 
 // 路線タイプ:
 //   normal    = 通常の塗りつぶし線
@@ -193,6 +231,10 @@ export interface LineSegmentGeometry {
   toStationId: string
   waypoints: Waypoint[]
   style?: LineStyleKind   // この駅間の始点側の線種(未指定 = normal)
+  // 始点の駅を出る向き・終点の駅へ入る向き(曲線の接線)。指定があれば、隣の駅間から決まる向きの代わりに使う。
+  // 区間を別の路線に置き換えたとき、線の形が変わらないようにエンジンが付ける(データには保存しない)
+  fromTangent?: { x: number; y: number }
+  toTangent?: { x: number; y: number }
   // 終点側の駅が「線の上に置かれた駅」で、線の形が次の駅間へそのまま続く
   // (路線の途中に駅を開業したとき。駅が線から離れている場合は、線が通る通常の駅として描く)
   through?: boolean
@@ -235,7 +277,11 @@ export interface BackgroundImage {
   opacity: number  // 0–1
 }
 
+// 保存データの形式の版。これより古い(version が無い)データは、読み込み時に lib/legacy.ts で今の形式に直す
+export const DATA_VERSION = 2
+
 export interface RailwayData {
+  version?: number
   stations: Station[]
   lines: Line[]
   events: RailwayEvent[]

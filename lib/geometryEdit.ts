@@ -40,8 +40,8 @@ export function splitSegment(
   return [
     // 同じ駅間の古い形が残っていれば置き換える
     ...segments.filter(s => s !== seg && !isKey(s, from, newId) && !isKey(s, newId, to)),
-    { fromStationId: from, toStationId: newId, waypoints: left, style: seg.style, through: true },
-    { fromStationId: newId, toStationId: to, waypoints: right, style, through: seg.through },
+    { fromStationId: from, toStationId: newId, waypoints: left, style: seg.style, through: true, fromTangent: seg.fromTangent },
+    { fromStationId: newId, toStationId: to, waypoints: right, style, through: seg.through, toTangent: seg.toTangent },
   ]
 }
 
@@ -77,6 +77,36 @@ export function mergeSegments(
       waypoints: [...(before?.waypoints ?? []), ...middle, ...(after?.waypoints ?? [])],
       style: before?.style,
       through: after?.through,
+      fromTangent: before?.fromTangent, toTangent: after?.toTangent,
     },
   ]
+}
+
+// 連続する駅間 s0→s1→…→sk の形を、逆向き sk→…→s0 の形に直す(線の形・路線タイプの付き方は変えない)
+export function reverseChain(chain: LineSegmentGeometry[]): LineSegmentGeometry[] {
+  const out: LineSegmentGeometry[] = []
+  for (let k = chain.length - 1; k >= 0; k--) {
+    const seg = chain[k]
+    const n = seg.waypoints.length
+    // 中間点で区切った各部分の線種(legs[m] = m 番目の中間点の手前の部分)
+    const legs: LineStyleKind[] = [seg.style ?? 'normal']
+    for (const w of seg.waypoints) legs.push(w.style ?? legs[legs.length - 1])
+    const styled = legs.some(l => l !== 'normal')
+    out.push({
+      ...seg,
+      fromStationId: seg.toStationId, toStationId: seg.fromStationId,
+      // 逆向きでは、各中間点の「先」は元の「手前」の部分になる
+      waypoints: [...seg.waypoints].reverse().map((w, m) => {
+        const after = legs[n - 1 - m], before = legs[n - m]
+        return { ...w, style: after !== before ? after : undefined }
+      }),
+      style: styled ? legs[n] : seg.style,
+      // 逆向きの終点側の駅(元の始点側の駅)が線の上の駅かどうかは、元の1つ手前の駅間が持っている
+      through: chain[k - 1]?.through,
+      // 接線は、向きを逆にして入れ替える
+      fromTangent: seg.toTangent && { x: -seg.toTangent.x, y: -seg.toTangent.y },
+      toTangent: seg.fromTangent && { x: -seg.fromTangent.x, y: -seg.fromTangent.y },
+    })
+  }
+  return out
 }

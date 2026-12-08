@@ -26,6 +26,7 @@ const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
   station_change:  { label: '駅の変更',  cls: 'bg-sky-900 text-sky-200' },
   line_style_change: { label: 'タイプ変更', cls: 'bg-amber-900 text-amber-200' },
   section_replace: { label: '区間改編',  cls: 'bg-purple-800 text-purple-200' },
+  line_repaint:    { label: '塗り替え',  cls: 'bg-fuchsia-900 text-fuchsia-200' },
 }
 
 type LeftTab    = 'events' | 'lines' | 'stations' | 'canvas'
@@ -715,7 +716,7 @@ export default function AdminApp() {
             <StationLabelEditor
               // 廃止済みも含む全路線・全駅を、最新の駅名・駅名の位置で描く
               stations={stationsAt(data.stations, data.events)}
-              mapState={computeFullMapState(data.lines, data.events)}
+              mapState={computeFullMapState(data.lines, data.events, data.stations)}
               geometries={geometriesAt(data)}
               canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
               selectedId={selectedStationId}
@@ -734,7 +735,7 @@ export default function AdminApp() {
               pendingStations={[]}
               mapState={selectedEvent
                 ? computeMapState(data.stations, data.lines, data.events, selectedEvent.date, selectedEvent.orderIndex)
-                : computeFullMapState(data.lines, data.events)}
+                : computeFullMapState(data.lines, data.events, data.stations)}
               geometries={selectedEvent ? geometriesAt(data, selectedEvent.date, selectedEvent.orderIndex) : geometriesAt(data)}
               mode="readonly" selectedIds={[]}
               canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
@@ -745,7 +746,7 @@ export default function AdminApp() {
           {leftTab === 'lines' && (
             <MapEditor
               stations={stationsAt(data.stations, data.events)} pendingStations={[]}
-              mapState={computeFullMapState(data.lines, data.events)}
+              mapState={computeFullMapState(data.lines, data.events, data.stations)}
               geometries={geometriesAt(data)}
               mode="readonly" selectedIds={[]}
               highlightLineId={data.lines.some(l => l.id === editingLineId) ? editingLineId : undefined}

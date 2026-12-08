@@ -2,7 +2,7 @@
 
 import { useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { RailwayData, RailwayEvent, Line, LineStyleKind, LineSegmentGeometry, StationOpenItem, StationOpenEvent, StationChangeEvent, StationOp } from '@/lib/types'
+import type { RailwayData, RailwayEvent, Line, LineStyleKind, LineSegmentGeometry, StationOpenItem, StationOpenEvent, StationChangeEvent, StationOp, Takeover, CameraMode } from '@/lib/types'
 import { LINE_STYLE_KINDS, LINE_STYLE_LABELS } from '@/lib/types'
 import { computeMapState, stationsAt, geometriesAt } from '@/lib/engine'
 import { buildLinePoints, nearestOnLine, locateOnLine } from '@/lib/geometry'
@@ -10,6 +10,8 @@ import { getMapStyle } from '@/lib/mapStyle'
 import MapEditor, { type PendingStation, type MapEditorMode, type SegmentRef } from './MapEditor'
 import StationChangeRows, { type ChangeRow, rowsToItems, rowIsEmpty } from './StationChangeRows'
 import { withOpenItems, withChangeItems } from '@/lib/stationOps'
+import { makeGroupKey } from '@/lib/stationGroups'
+import { canFollow } from '@/lib/camera'
 
 // ── Helpers ────────────────────────────────────────────────────
 
@@ -19,7 +21,7 @@ function genId() {
 
 const EVENT_TYPES: RailwayEvent['type'][] = [
   'line_open', 'line_extend', 'station_open',
-  'line_close', 'station_close', 'station_change', 'line_style_change', 'section_replace',
+  'line_close', 'station_close', 'station_change', 'line_style_change', 'line_repaint', 'section_replace',
 ]
 
 const EVENT_TYPE_LABELS: Record<RailwayEvent['type'], string> = {
@@ -32,6 +34,7 @@ const EVENT_TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   station_change:  '駅の変更(駅名・状態)',
   line_style_change: '路線タイプ変更',
   section_replace: '区間改編',
+  line_repaint:    '路線の塗り替え(一括)',
 }
 
 // ── Wizard state ───────────────────────────────────────────────
@@ -44,8 +47,27 @@ interface SectionDef {
   newLineColor: string
 }
 
+// なぞって塗り替える区間: 別の路線 lineId の fromId〜toId を、いま作っている路線に置き換える
+interface TakeoverDraft {
+  lineId: string
+  fromId: string        // 区間の両端(元の路線の駅)。選んだ順
+  toId: string
+  fromOwn: string       // 区間の両端にあたる、いま作っている路線の駅(延伸の起点、または選んだときに作った駅)
+  toOwn: string
+  interior: string[]    // 区間の途中の駅(元の路線の駅。選んだ向きの並び)
+}
+
 interface WizardState {
   date: string
+  camera: CameraMode                // 再生時のカメラ
+  cloneSrc: Record<string, string>  // 別の路線の駅を選んで作った駅 → 元の駅
+  lineTakeovers: TakeoverDraft[]    // なぞって塗り替える区間
+
+  rpUseExisting: boolean            // 路線の塗り替え: 既存の路線にする
+  rpExistingId: string              // 塗り替え後の路線(既存)
+  rpNewName: string                 // 塗り替え後の路線(新規)
+  rpNewColor: string
+
   type: RailwayEvent['type'] | ''
   label: string
   pendingStations: PendingStation[]
@@ -90,6 +112,13 @@ interface WizardState {
 function initState(date?: string): WizardState {
   return {
     date: date ?? new Date().toISOString().slice(0, 10),
+    camera: 'follow',
+    cloneSrc: {},
+    lineTakeovers: [],
+    rpUseExisting: false,
+    rpExistingId: '',
+    rpNewName: '',
+    rpNewColor: '#10B981',
     type: '',
     label: '',
     pendingStations: [],
@@ -249,6 +278,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
   // 駅名はその日付の時点のもの(それまでの駅名変更を反映)
   const datedStations = stationsAt(data.stations, data.events, previewDate)
   const allStations = [...datedStations, ...w.pendingStations]
+  const baseStations = [...data.stations, ...w.pendingStations]   // 置いたときの位置の駅(路線の形を求めるのに使う)
+  const keyOf = makeGroupKey(allStations)
   const scale = getMapStyle(data.styleScale).scale
 
   // 駅開業: 置いた駅を順に路線へ入れていき、それぞれの挿入位置(直前の駅)を駅の位置から決める。
@@ -259,7 +290,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     const events = items.length > 0 ? [...data.events, soEvent(items)] : data.events
     return {
       mapState: computeMapState(allStations, data.lines, events, previewDate),
-      geometries: geometriesAt({ stations: allStations, events, geometries: data.geometries }, previewDate),
+      geometries: geometriesAt({ stations: baseStations, events, geometries: data.geometries }, previewDate),
     }
   }
   // 路線 lineId の線の上で、点 p にいちばん近い位置と、その直前の駅(state = その時点の路線)
@@ -294,10 +325,70 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
       .filter(al => al.stationIds[0] === stationId || al.stationIds[al.stationIds.length - 1] === stationId)
       .map(al => al.line.id)
 
-  const toggleLineStation = (id: string) =>
-    patch({ lineStationIds: w.lineStationIds.includes(id)
-      ? w.lineStationIds.filter(x => x !== id)
-      : [...w.lineStationIds, id] })
+  // 別の路線の駅と同じ位置に、いま作っている路線の駅を作る(乗換駅は、路線ごとに別の駅を持つ)
+  const ownStationAt = (id: string): PendingStation | null => {
+    const src = allStations.find(st => st.id === id)
+    return src ? { id: genId(), name: src.name, reading: src.reading, x: src.x, y: src.y, linkedTo: id } : null
+  }
+
+  // 路線開業・延伸: 駅を選ぶ(選択済みの駅をもう一度クリックすると外す)
+  function pickLineStation(id: string) {
+    if (w.lineStationIds.includes(id)) { removeLineStation(id); return }
+    const ownLine = w.type === 'line_extend' ? activeStationsOnLine(w.lineExistingId) : []
+    // 置いた新駅、または同じ路線の駅(環状線・ループ線の合流地点は、同じ駅を2回通る)
+    if (!mapState.activeStationIds.has(id) || ownLine.includes(id)) {
+      patch({ lineStationIds: [...w.lineStationIds, id] })
+      return
+    }
+    // 別の路線の駅: 同じ位置に、この路線の駅を作る
+    const own = ownStationAt(id)
+    const other = mapState.activeLines.find(al => al.stationIds.includes(id))
+    if (!own || !other) return
+    const xs = other.stationIds
+    // 直前に選んだ駅が同じ路線の別の駅なら、その間の区間を、なぞって塗り替える
+    const last = w.lineStationIds[w.lineStationIds.length - 1] as string | undefined
+    const lastOwn = last ?? (w.type === 'line_extend' ? w.lineJunctionId ?? undefined : undefined)
+    const lastSrc = last ? w.cloneSrc[last]
+      : lastOwn ? xs.find(sid => keyOf(sid) === keyOf(lastOwn)) : undefined
+    const takes = !!lastOwn && !!lastSrc && lastSrc !== id && xs.includes(lastSrc)
+      && !w.lineTakeovers.some(t => t.fromOwn === lastOwn || t.toOwn === lastOwn)
+    const i = takes ? xs.indexOf(lastSrc!) : -1, j = xs.indexOf(id)
+    const interior = !takes ? [] : i < j ? xs.slice(i + 1, j) : xs.slice(j + 1, i).reverse()
+    if (takes && interior.some(sid => w.lineStationIds.includes(sid))) return   // すでに選んだ区間と重なる
+    setW(prev => ({
+      ...prev,
+      pendingStations: [...prev.pendingStations, own],
+      cloneSrc: { ...prev.cloneSrc, [own.id]: id },
+      lineStationIds: [...prev.lineStationIds, ...interior, own.id],
+      lineTakeovers: takes
+        ? [...prev.lineTakeovers, { lineId: other.line.id, fromId: lastSrc!, toId: id, fromOwn: lastOwn!, toOwn: own.id, interior }]
+        : prev.lineTakeovers,
+    }))
+  }
+
+  // 塗り替える区間のうち、駅の並びが崩れたもの(途中の駅を外した・順番を変えた)をやめる。途中の駅は一覧から外す
+  function settleTakeovers(ids: string[], takeovers: TakeoverDraft[], dropped: TakeoverDraft[] = []) {
+    let out = ids
+    const kept: TakeoverDraft[] = []
+    for (const t of takeovers) {
+      const run = [...(out.includes(t.fromOwn) ? [t.fromOwn] : []), ...t.interior, t.toOwn]
+      const at = out.indexOf(run[0])
+      const ok = !dropped.includes(t) && at !== -1 && run.every((sid, k) => out[at + k] === sid)
+        && (out.includes(t.fromOwn) || at === 0)
+      if (ok) kept.push(t)
+      else out = out.filter(sid => !t.interior.includes(sid))
+    }
+    return { lineStationIds: out, lineTakeovers: kept }
+  }
+
+  function removeLineStation(id: string) {
+    const hit = w.lineTakeovers.filter(t => t.fromOwn === id || t.toOwn === id || t.interior.includes(id))
+    patch({
+      ...settleTakeovers(w.lineStationIds.filter(x => x !== id), w.lineTakeovers, hit),
+      // 別の路線の駅を選んで作った駅は、外したら無くす
+      pendingStations: id in w.cloneSrc ? w.pendingStations.filter(st => st.id !== id) : w.pendingStations,
+    })
+  }
 
   // 区間改編: 対象路線を選ぶ(全駅をひとまず区間1に割り当てる)
   function selectOldLine(lineId: string) {
@@ -313,23 +404,29 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     switch (w.type) {
       case 'line_open':
         // 新規路線: 駅を順番に選択
-        toggleLineStation(id)
+        pickLineStation(id)
         break
       case 'line_extend': {
         if (!w.lineJunctionId) {
           // まず端駅をクリック → 延伸する路線と起点が決まる
           const cands = linesEndingAt(id).filter(lid => !w.lineExistingId || lid === w.lineExistingId)
-          if (cands.length > 0) patch({ lineExistingId: cands[0], lineJunctionId: id, lineStationIds: [] })
+          if (cands.length > 0) patch({ lineExistingId: cands[0], lineJunctionId: id, lineStationIds: [], lineTakeovers: [] })
         } else if (id !== w.lineJunctionId) {
           // 次に、延伸先の駅を順番に選択
-          toggleLineStation(id)
+          pickLineStation(id)
         }
         break
       }
       case 'station_open':
         // 既存の駅をクリック: 選んだ路線にその駅を開業する(すでにその路線にある駅は対象外)
         if (!w.soLineId || activeStationsOnLine(w.soLineId).includes(id)) break
-        patch({ soItems: [...w.soItems, { stationId: id, lineId: w.soLineId }] })
+        if (mapState.activeStationIds.has(id)) {
+          // 別の路線の駅: 同じ位置に、この路線の駅を作って開業する(乗換駅になる)
+          const own = ownStationAt(id)
+          if (own) setW(prev => ({ ...prev, pendingStations: [...prev.pendingStations, own], soItems: [...prev.soItems, { stationId: own.id, lineId: prev.soLineId }] }))
+        } else {
+          patch({ soItems: [...w.soItems, { stationId: id, lineId: w.soLineId }] })
+        }
         break
       case 'station_close':
         patch({ scStationId: id })
@@ -348,9 +445,9 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           : [...w.rows, { stationId: id, newName: '', newReading: cur?.reading ?? '', newState: '' }] })
         break
       }
-      case 'line_close': {
-        // 一部区間の廃止: 区間の両端の駅を順にクリック
-        if (!w.clPartial || !w.clLineId || !activeStationsOnLine(w.clLineId).includes(id)) break
+      case 'line_close': case 'line_repaint': {
+        // 一部区間の廃止・塗り替える区間: 区間の両端の駅を順にクリック
+        if ((w.type === 'line_close' && !w.clPartial) || !w.clLineId || !activeStationsOnLine(w.clLineId).includes(id)) break
         if (!w.clFromId || w.clToId) patch({ clFromId: id, clToId: null })
         else if (id !== w.clFromId) patch({ clToId: id })
         break
@@ -374,6 +471,10 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         patch(w.clPartial
           ? { clLineId: seg.lineId, clFromId: seg.fromStationId, clToId: seg.toStationId }
           : { clLineId: seg.lineId, clFromId: null, clToId: null })
+        break
+      case 'line_repaint':
+        // クリックした駅間を、そのまま塗り替える区間にする(駅クリックで広げられる)
+        patch({ clLineId: seg.lineId, clFromId: seg.fromStationId, clToId: seg.toStationId })
         break
       case 'line_style_change':
       {
@@ -435,7 +536,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
 
   // 一部区間の廃止: 選んだ2駅を路線上の並び順にそろえた区間
   const clSection = (() => {
-    if (w.type !== 'line_close' || !w.clPartial || !w.clFromId || !w.clToId) return null
+    if (!((w.type === 'line_close' && w.clPartial) || w.type === 'line_repaint') || !w.clFromId || !w.clToId) return null
     const ids = activeStationsOnLine(w.clLineId)
     const a = ids.indexOf(w.clFromId), b = ids.indexOf(w.clToId)
     if (a === -1 || b === -1 || a === b) return null
@@ -550,6 +651,10 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         if (!w.lsLineId) return '路線タイプを変更する路線を選択してください'
         if (!lsSection) return '路線タイプを変更する区間の両端(駅、または線の途中)を地図で選択してください'
         break
+      case 'line_repaint':
+        if (!w.clLineId || !clSection) return '塗り替える路線と、区間の両端の駅を地図で選択してください'
+        if (w.rpUseExisting ? !w.rpExistingId : !w.rpNewName.trim()) return '塗り替え後の路線を指定してください'
+        break
       case 'section_replace':
         if (!w.srOldLineId) return '改編する路線を選択してください'
         if (w.srSections.some(s => !s.useExisting && !s.newLineName.trim())) return '各区間の路線名を入力してください'
@@ -564,7 +669,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     const err = validate()
     if (err) { alert(err); return }
 
-    const newStations = [...data.stations, ...w.pendingStations]
+    let newStations = [...data.stations, ...w.pendingStations]
     let newLines = [...data.lines]
     let newEvents = [...data.events]
     let newGeometries = [...data.geometries]
@@ -607,6 +712,11 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           return `${data.lines.find(l => l.id === w.lsLineId)?.name} ${lsFromName}〜${lsToName} ${LINE_STYLE_LABELS[w.lsStyle]}に変更`
         }
         case 'section_replace': return `${data.lines.find(l => l.id === w.srOldLineId)?.name} 区間改編`
+        case 'line_repaint': {
+          const nm = (id: string) => allStations.find(st => st.id === id)?.name ?? ''
+          const to = w.rpUseExisting ? data.lines.find(l => l.id === w.rpExistingId)?.name : w.rpNewName.trim()
+          return `${data.lines.find(l => l.id === w.clLineId)?.name} ${nm(clSection!.fromId)}〜${nm(clSection!.toId)} を ${to} に変更`
+        }
         default: return '(イベント)'
       }
     }
@@ -619,29 +729,75 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
       const list = w.lineSuspendedIds.filter(id => ids.includes(id))
       return list.length > 0 ? list : undefined
     }
-    const styledSegments = (ids: string[]): LineSegmentGeometry[] | undefined =>
-      w.lineStyle === 'normal'
-        ? undefined
-        : ids.slice(0, -1).map((id, i) => ({ fromStationId: id, toStationId: ids[i + 1], waypoints: [], style: w.lineStyle }))
+    // 区間の先に元の路線が残る場合の、後ろ側の路線(元の路線と同じ名前・色の別路線)を作る
+    const makeTailLine = (srcLineId: string): string | undefined => {
+      const src = data.lines.find(l => l.id === srcLineId)
+      if (!src) return undefined
+      const id = genId()
+      newLines = [...newLines, { ...src, id, parentLineId: src.parentLineId ?? src.id }]
+      // アニメーションの向きの設定を引き継ぐ(路線の形は、元の路線のものがそのまま使われる)
+      const srcGeo = newGeometries.find(g => g.lineId === srcLineId)
+      if (srcGeo) newGeometries = [...newGeometries, { ...srcGeo, lineId: id, segments: [] }]
+      return id
+    }
+
+    // なぞって塗り替える区間を、イベントに持たせる形にする。
+    // 区間の端は、元の路線がその先に残るなら乗換駅(選んだときに作った駅を使う)、
+    // 残らないなら元の路線の駅をそのままこの路線の駅にする(作った駅は使わない)
+    let lineIds = w.lineStationIds
+    const takenRuns: Set<string>[] = []   // 塗り替える区間ごとの、この路線の駅
+    const takeovers: Takeover[] = []
+    if (w.type === 'line_open' || w.type === 'line_extend') {
+      for (const t of w.lineTakeovers) {
+        const xs = activeStationsOnLine(t.lineId)
+        const i = xs.indexOf(t.fromId), j = xs.indexOf(t.toId)
+        if (i === -1 || j === -1 || i === j) continue
+        const lo = Math.min(i, j), hi = Math.max(i, j)
+        const headKeeps = lo >= 1, tailKeeps = hi <= xs.length - 2
+        const keepsAt = (idx: number) => (idx === lo ? headKeeps : tailKeeps)
+        const takeSource = (own: string, src: string) => {
+          lineIds = lineIds.map(x => (x === own ? src : x))
+          newStations = newStations.filter(st => st.id !== own)
+          return src
+        }
+        const asFrom = !keepsAt(i) && lineIds.includes(t.fromOwn) ? takeSource(t.fromOwn, t.fromId) : t.fromOwn
+        const asTo = !keepsAt(j) ? takeSource(t.toOwn, t.toId) : t.toOwn
+        takeovers.push({
+          lineId: t.lineId, fromStationId: t.fromId, toStationId: t.toId, as: [asFrom, asTo],
+          tailLineId: headKeeps && tailKeeps ? makeTailLine(t.lineId) : undefined,
+        })
+        takenRuns.push(new Set([asFrom, ...t.interior, asTo]))
+      }
+    }
+    // 塗り替える区間は元の路線の形と路線タイプを引き継ぐので、ここでは設定しない
+    const styledSegments = (ids: string[]): LineSegmentGeometry[] | undefined => {
+      if (w.lineStyle === 'normal') return undefined
+      const segs = ids.slice(0, -1)
+        .map((id, i) => ({ fromStationId: id, toStationId: ids[i + 1], waypoints: [], style: w.lineStyle }))
+        .filter(sg => !takenRuns.some(run => run.has(sg.fromStationId) && run.has(sg.toStationId)))
+      return segs.length > 0 ? segs : undefined
+    }
 
     switch (w.type) {
       case 'line_open': {
         // 新規路線を開業
         const lineId = genId()
         newLines = [...newLines, { id: lineId, name: w.lineNewName.trim(), color: w.lineNewColor }]
-        event = { id: genId(), date, orderIndex, type: 'line_open', lineId, stationIds: w.lineStationIds, label,
-          suspendedStationIds: suspendedOf(w.lineStationIds), stationOps: stationOps(),
-          segments: styledSegments(w.lineStationIds) }
+        event = { id: genId(), date, orderIndex, type: 'line_open', lineId, stationIds: lineIds, label,
+          suspendedStationIds: suspendedOf(lineIds), stationOps: stationOps(),
+          takeovers: takeovers.length > 0 ? takeovers : undefined,
+          segments: styledSegments(lineIds) }
         updateGeo(lineId, { animDirection: w.lineAnimDir })
         break
       }
       case 'line_extend': {
         // 既存路線を延伸。駅は起点から近い順に選んでいるので、始点側への延伸では並びを逆にする
-        const lineIds = activeStationsOnLine(w.lineExistingId)
-        const direction = w.lineJunctionId === lineIds[0] ? 'start' : 'end'
-        const stationIds = direction === 'start' ? [...w.lineStationIds].reverse() : w.lineStationIds
+        const curIds = activeStationsOnLine(w.lineExistingId)
+        const direction = w.lineJunctionId === curIds[0] ? 'start' : 'end'
+        const stationIds = direction === 'start' ? [...lineIds].reverse() : lineIds
         event = { id: genId(), date, orderIndex, type: 'line_extend', lineId: w.lineExistingId, stationIds, direction, label,
           suspendedStationIds: suspendedOf(stationIds), stationOps: stationOps(),
+          takeovers: takeovers.length > 0 ? takeovers : undefined,
           // 新しくできる駅間: 起点の駅と、延伸する駅(路線の並び順)
           segments: styledSegments(direction === 'start' ? [...stationIds, w.lineJunctionId!] : [w.lineJunctionId!, ...stationIds]) }
         updateGeo(w.lineExistingId, { extAnimFrom: w.lineExtAnimFrom })
@@ -653,17 +809,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
       case 'line_close':
         if (clSection && !clSection.whole) {
           // 一部区間の廃止。両側が路線として残るなら、後ろ側は同じ名前・色の別路線として扱う
-          let tailLineId: string | undefined
-          if (clSection.headKeeps && clSection.tailKeeps) {
-            const src = data.lines.find(l => l.id === w.clLineId)
-            if (src) {
-              tailLineId = genId()
-              newLines = [...newLines, { ...src, id: tailLineId, parentLineId: src.parentLineId ?? src.id }]
-              // アニメーションの向きの設定を引き継ぐ(路線の形は、元の路線のものがそのまま使われる)
-              const srcGeo = newGeometries.find(g => g.lineId === w.clLineId)
-              if (srcGeo) newGeometries = [...newGeometries, { ...srcGeo, lineId: tailLineId, segments: [] }]
-            }
-          }
+          const tailLineId = clSection.headKeeps && clSection.tailKeeps ? makeTailLine(w.clLineId) : undefined
           event = {
             id: genId(), date, orderIndex, type: 'section_close', lineId: w.clLineId,
             fromStationId: clSection.fromId, toStationId: clSection.toId,
@@ -689,6 +835,66 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           fromPoint: lsSection!.fromPoint, toPoint: lsSection!.toPoint, stationOps: stationOps(),
         }
         break
+      case 'line_repaint': {
+        // 塗り替える区間(元の路線の並び)
+        const xs = activeStationsOnLine(w.clLineId)
+        const section = xs.slice(xs.indexOf(clSection!.fromId), xs.indexOf(clSection!.toId) + 1)
+        const first = section[0], last = section[section.length - 1]
+        const tailLineId = clSection!.headKeeps && clSection!.tailKeeps ? makeTailLine(w.clLineId) : undefined
+        // 区間の端: 元の路線がその先に残るなら、同じ位置に塗り替え後の路線の駅を作る(乗換駅)。残らないなら元の駅を使う
+        const endNode = (sid: string, keeps: boolean): string => {
+          const own = keeps ? ownStationAt(sid) : null
+          if (!own) return sid
+          newStations = [...newStations, own]
+          return own.id
+        }
+        let lineId: string
+        let direction: 'start' | 'end' | undefined
+        let stationIds: string[]
+        let as: [string, string]
+        // 塗り替え後が既存の路線で、その端が区間の端と同じ駅(乗換駅)なら、その路線を区間のぶん延ばす
+        const pieces = w.rpUseExisting
+          ? mapState.activeLines.filter(al => al.line.id === w.rpExistingId || al.line.parentLineId === w.rpExistingId)
+          : []
+        type Join = { al: typeof pieces[number]; dir: 'start' | 'end'; node: string; at: 'first' | 'last' }
+        let join: Join | undefined
+        for (const al of pieces) {
+          const ends: [Join['dir'], string][] = [['end', al.stationIds[al.stationIds.length - 1]], ['start', al.stationIds[0]]]
+          for (const [dir, node] of ends) {
+            if (join) break
+            if (keyOf(node) === keyOf(first)) join = { al, dir, node, at: 'first' }
+            else if (keyOf(node) === keyOf(last)) join = { al, dir, node, at: 'last' }
+          }
+        }
+        if (join) {
+          lineId = join.al.line.id
+          direction = join.dir
+          as = join.at === 'first' ? [join.node, endNode(last, clSection!.tailKeeps)] : [endNode(first, clSection!.headKeeps), join.node]
+          const full = [as[0], ...section.slice(1, -1), as[1]]
+          // つなぐ駅から外側へ向かう並び
+          const outward = join.at === 'first' ? full.slice(1) : full.slice(0, -1).reverse()
+          stationIds = direction === 'end' ? outward : [...outward].reverse()
+        } else {
+          if (!w.rpUseExisting) {
+            lineId = genId()
+            newLines = [...newLines, { id: lineId, name: w.rpNewName.trim(), color: w.rpNewColor }]
+          } else if (pieces.length === 0) {
+            lineId = w.rpExistingId   // その時点に無い路線: 区間がそのままその路線になる
+          } else {
+            // その時点にある路線とつながらない: 同じ名前・色の、離れた区間として扱う
+            const src = data.lines.find(l => l.id === w.rpExistingId)!
+            lineId = genId()
+            newLines = [...newLines, { ...src, id: lineId, parentLineId: src.parentLineId ?? src.id }]
+          }
+          as = [endNode(first, clSection!.headKeeps), endNode(last, clSection!.tailKeeps)]
+          stationIds = [as[0], ...section.slice(1, -1), as[1]]
+        }
+        event = {
+          id: genId(), date, orderIndex, type: 'line_repaint', lineId, stationIds, direction, label,
+          takeovers: [{ lineId: w.clLineId, fromStationId: first, toStationId: last, tailLineId, as }],
+        }
+        break
+      }
       case 'section_replace': {
         const subLines: { lineId: string; stationIds: string[] }[] = []
         const oldStationIds = activeStationsOnLine(w.srOldLineId)
@@ -705,6 +911,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
       }
       default: return
     }
+
+    if (w.camera === 'overview' && canFollow(event)) event = { ...event, camera: 'overview' }
 
     newEvents = [...newEvents, event].sort((a, b) => {
       const d = a.date.localeCompare(b.date)
@@ -746,7 +954,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     switch (w.type) {
       case 'line_open':
         return { mode: 'multi-select', selectedIds: w.lineStationIds, canPlace: true,
-          hint: '駅をクリックして順番に選択 / 空白をクリックして新駅を配置' }
+          hint: '駅をクリックして順番に選択 / 空白をクリックして新駅を配置 / 別の路線の駅を2つ続けて選ぶと、その間をなぞって塗り替え' }
       case 'line_extend':
         if (!w.lineJunctionId) {
           return { mode: 'single-select', selectedIds: [], highlightStationIds: extEndpoints,
@@ -756,7 +964,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           previewFromId: w.lineJunctionId,   // 起点の既存駅から、延伸先の駅へ点線をつなぐ
           highlightStationIds: [w.lineJunctionId],
           highlightLineId: w.lineExistingId || undefined, canPlace: true,
-          hint: '延伸先の駅を起点から近い順にクリック / 空白をクリックして新駅を配置' }
+          hint: '延伸先の駅を起点から近い順にクリック / 空白をクリックして新駅を配置 / 別の路線の駅を2つ続けて選ぶと、その間をなぞって塗り替え' }
       case 'station_open':
         // 路線を選ぶまでは駅を置けない(地図で路線をクリックして選ぶ)。選んだ後は、クリックした位置に近い線の上に駅を置く
         if (!w.soLineId) {
@@ -777,6 +985,10 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           markPoints: w.lsEnds.flatMap(e => ('point' in e ? [e.point] : [])),
           highlightLineId: w.lsLineId || undefined, segmentMode: 'select',
           hint: '区間の両端を順にクリック(駅、または線の途中のどこでも)' }
+      case 'line_repaint':
+        return { mode: 'multi-select', selectedIds: [w.clFromId, w.clToId].filter((id): id is string => !!id),
+          highlightLineId: w.clLineId || undefined, segmentMode: 'select',
+          hint: '塗り替える区間をクリック / 区間の両端の駅を順にクリックして範囲を指定' }
       case 'line_close':
         if (w.clPartial) {
           return { mode: 'multi-select', selectedIds: [w.clFromId, w.clToId].filter((id): id is string => !!id),
@@ -873,7 +1085,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
                   <LineSelector
                     lines={activeLines}
                     value={w.lineExistingId}
-                    onChange={v => patch({ lineExistingId: v, lineJunctionId: null, lineStationIds: [] })}
+                    onChange={v => patch({ lineExistingId: v, lineJunctionId: null, lineStationIds: [], lineTakeovers: [] })}
                     placeholder="地図で端駅をクリック（または選択）"
                   />
                 </Field>
@@ -902,7 +1114,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-slate-400">延伸起点:</span>
                   <span className="text-sm text-white bg-purple-800 px-2 py-0.5 rounded">{junctionName}</span>
-                  <button onClick={() => patch({ lineExistingId: '', lineJunctionId: null, lineStationIds: [] })}
+                  <button onClick={() => patch({ lineExistingId: '', lineJunctionId: null, lineStationIds: [], lineTakeovers: [] })}
                     className="text-xs text-slate-400 hover:text-white">変更</button>
                 </div>
               )}
@@ -911,12 +1123,37 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
               {(!isExtend || w.lineJunctionId) && (
                 <Field label={isExtend ? '延伸先の駅（右の地図で、起点から近い順にクリック）' : '経由駅（右の地図で順番にクリック）'}>
                   <StationOrderList stationIds={w.lineStationIds} allStations={datedStations} pendingStations={w.pendingStations}
-                    onReorder={ids => patch({ lineStationIds: ids })}
-                    onRemove={id => patch({ lineStationIds: w.lineStationIds.filter(x => x !== id) })}
+                    onReorder={ids => patch(settleTakeovers(ids, w.lineTakeovers))}
+                    onRemove={removeLineStation}
                     suspendedIds={w.lineSuspendedIds}
                     onToggleSuspended={id => patch({ lineSuspendedIds: w.lineSuspendedIds.includes(id)
                       ? w.lineSuspendedIds.filter(x => x !== id) : [...w.lineSuspendedIds, id] })} />
                   <p className="text-xs text-slate-500 mt-1">「休止」を押した駅は、休止駅(灰色)として開業します</p>
+                </Field>
+              )}
+
+              {/* なぞって塗り替える区間 */}
+              {w.lineTakeovers.length > 0 && (
+                <Field label="なぞって塗り替える区間(別の路線から、この路線に置き換える)">
+                  <ul className="space-y-1">
+                    {w.lineTakeovers.map(t => {
+                      const nm = (id: string) => allStations.find(st => st.id === id)?.name ?? ''
+                      return (
+                        <li key={t.toOwn} className="flex items-center gap-2 bg-fuchsia-900/40 rounded px-2 py-1">
+                          <span className="flex-1 text-sm text-white">
+                            {data.lines.find(l => l.id === t.lineId)?.name} {nm(t.fromId)}〜{nm(t.toId)}
+                          </span>
+                          <button onClick={() => patch(settleTakeovers(w.lineStationIds, w.lineTakeovers, [t]))}
+                            title="この区間を置き換えず、2つの駅を新しい線路で結びます"
+                            className="text-xs text-slate-300 hover:text-white underline">塗り替えをやめる</button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                  <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                    この区間は元の路線から外れ、この路線の区間になります(形と路線タイプは引き継ぎます)。
+                    区間の端に元の路線が残る場合、その駅は乗換駅になります。再生時は、元の線の上をなぞって伸びます。
+                  </p>
                 </Field>
               )}
 
@@ -1060,6 +1297,62 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           </>
         )}
 
+        {/* ──── line_repaint (路線の塗り替え・一括) ──── */}
+        {w.type === 'line_repaint' && (
+          <>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              路線の一部(または全部)を、まとめて別の路線に切り替えます。線をなぞるアニメーションはせず、全体表示のまま一度に切り替わります。
+            </p>
+            <Field label="塗り替える路線（右の地図で路線をクリック）">
+              <LineSelector lines={activeLines} value={w.clLineId}
+                onChange={v => patch({ clLineId: v, clFromId: null, clToId: null })} />
+            </Field>
+            {w.clLineId && (
+              <Field label="塗り替える区間（右の地図で区間か、両端の駅をクリック）">
+                {clSection ? (
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm text-white bg-fuchsia-900/70 px-2 py-0.5 rounded">
+                      {allStations.find(s => s.id === clSection.fromId)?.name} 〜 {allStations.find(s => s.id === clSection.toId)?.name}
+                    </span>
+                    <button onClick={() => patch({ clFromId: null, clToId: null })}
+                      className="text-xs text-slate-400 hover:text-white">選び直す</button>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">{w.clFromId ? 'もう一方の端の駅をクリックしてください' : '未選択'}</p>
+                )}
+              </Field>
+            )}
+            <Field label="塗り替え後の路線">
+              <div className="flex gap-2 mb-2">
+                {([false, true] as const).map(ue => (
+                  <button key={String(ue)} onClick={() => patch({ rpUseExisting: ue })}
+                    className={`flex-1 text-sm py-1.5 rounded ${w.rpUseExisting === ue ? 'bg-blue-600' : 'bg-slate-700'}`}>
+                    {ue ? '既存の路線' : '新しい路線'}
+                  </button>
+                ))}
+              </div>
+              {w.rpUseExisting ? (
+                <>
+                  <LineSelector
+                    lines={data.lines.filter(l => !l.parentLineId && l.id !== (data.lines.find(x => x.id === w.clLineId)?.parentLineId ?? w.clLineId))}
+                    value={w.rpExistingId} onChange={v => patch({ rpExistingId: v })} />
+                  <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                    選んだ路線の端が、区間の端と同じ駅(乗換駅)なら、その路線を区間のぶん延ばします。つながっていなければ、同じ名前・色の離れた区間になります。
+                  </p>
+                </>
+              ) : (
+                <div className="flex gap-2">
+                  <div className="flex-1">
+                    <Inp value={w.rpNewName} onChange={v => patch({ rpNewName: v })} placeholder="路線名" />
+                  </div>
+                  <input type="color" value={w.rpNewColor} onChange={e => patch({ rpNewColor: e.target.value })}
+                    className="w-10 h-9 rounded cursor-pointer bg-transparent border border-slate-600" />
+                </div>
+              )}
+            </Field>
+          </>
+        )}
+
         {/* ──── station_close ──── */}
         {w.type === 'station_close' && (
           <>
@@ -1193,6 +1486,20 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
               </>
             )}
           </>
+        )}
+
+        {/* 再生時のカメラ */}
+        {w.type && w.type !== 'line_repaint' && w.type !== 'section_replace' && (
+          <Field label="再生時のカメラ">
+            <div className="flex gap-2">
+              {(['follow', 'overview'] as const).map(v => (
+                <button key={v} onClick={() => patch({ camera: v })}
+                  className={`flex-1 text-sm py-1.5 rounded ${w.camera === v ? 'bg-blue-600' : 'bg-slate-700'}`}>
+                  {v === 'follow' ? '追跡(拡大して追う)' : '全体表示'}
+                </button>
+              ))}
+            </div>
+          </Field>
         )}
 
         {/* Actions */}

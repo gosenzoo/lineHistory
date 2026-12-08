@@ -5,7 +5,8 @@ import { normalizeParams, type AnimParams } from './params'
 import { normalizeData } from './store'
 
 export const EXPORT_FORMAT = 'line-history'
-export const EXPORT_VERSION = 1
+// 2: 乗換駅を路線ごとの別の駅にした形式(data.version = 2)。1 のファイルも読み込める(lib/legacy.ts が直す)
+export const EXPORT_VERSION = 2
 
 export interface ExportFile {
   format: typeof EXPORT_FORMAT

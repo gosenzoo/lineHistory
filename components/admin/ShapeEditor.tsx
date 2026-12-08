@@ -40,6 +40,9 @@ interface Props {
   segments: EditSegment[]        // このイベントで新しくできる駅間(= 形と路線タイプを編集できる駅間)
   onSegmentChange: (seg: EditSegment) => void
   defaultTension: number         // 曲がり点を追加したときの丸みの初期値
+  // ドラッグで動かせる駅と、動かしたときの通知(線・駅の移動の編集で使う)
+  movableStationIds?: string[]
+  onStationMove?: (id: string, x: number, y: number) => void
   canvas?: CanvasExpansion
   styleScale?: number
   backgrounds?: BackgroundImage[]
@@ -47,9 +50,10 @@ interface Props {
 
 // イベントで新しくできる駅間の形(曲がり点)と路線タイプを編集する地図
 export default function ShapeEditor({
-  stations, mapState, geometries, segments, onSegmentChange, defaultTension, canvas, styleScale, backgrounds,
+  stations, mapState, geometries, segments, onSegmentChange, defaultTension, movableStationIds, onStationMove, canvas, styleScale, backgrounds,
 }: Props) {
   const [dragState, setDragState] = useState<DragState | null>(null)
+  const [dragStation, setDragStation] = useState<string | null>(null)   // ドラッグ中の駅
   const [selectedWP, setSelectedWP] = useState<SelectedWP | null>(null)
   // 線種を設定するために選択した駅間(その始点側の駅をクリックして選ぶ)
   const [selectedSeg, setSelectedSeg] = useState<number | null>(null)
@@ -109,7 +113,38 @@ export default function ShapeEditor({
     setDragState({ segmentIdx: segIdx, waypointIdx: wpIdx })
   }
 
+  function handleStationPointerDown(e: React.PointerEvent, id: string) {
+    e.preventDefault()
+    e.stopPropagation()
+    if (panZoom.wasGesturing()) return
+    dragMovedRef.current = false
+    dragStartRef.current = { x: e.clientX, y: e.clientY }
+    setDragStation(id)
+  }
+
+  // 駅のドラッグ: 吸着の相手は、ほかの駅と曲がり点
+  function moveStation(e: React.PointerEvent<SVGSVGElement>, id: string) {
+    if (!dragMovedRef.current) {
+      if (Math.hypot(e.clientX - dragStartRef.current.x, e.clientY - dragStartRef.current.y) < DRAG_START_PX) return
+    }
+    dragMovedRef.current = true
+    let coords = toSVGCoords(e)
+    if (snapOn) {
+      const self = stationMap.get(id)
+      const candidates = [
+        // 同じ位置に重なっている駅(乗換駅の、ほかの路線の駅)は一緒に動くので、相手にしない
+        ...activeStations.filter(o => o.id !== id && !(self && o.x === self.x && o.y === self.y)),
+        ...geometries.flatMap(g => g.segments.flatMap(sg => sg.waypoints)),
+      ]
+      const r = snapPoint(coords, candidates, SNAP_RANGE_BASE * st.scale)
+      setGuide(r.guideX !== undefined || r.guideY !== undefined ? r : null)
+      coords = { x: r.x, y: r.y }
+    }
+    onStationMove?.(id, coords.x, coords.y)
+  }
+
   function handleSVGPointerMove(e: React.PointerEvent<SVGSVGElement>) {
+    if (dragStation) { moveStation(e, dragStation); return }
     if (!dragState) return
     // 少し動くまではドラッグ扱いにしない(タップでの選択や、2本指操作の1本目の指で動かないように)
     if (!dragMovedRef.current) {
@@ -146,6 +181,17 @@ export default function ShapeEditor({
 
   function handleSVGPointerUp(e: React.PointerEvent) {
     setGuide(null)
+    if (dragStation) {
+      dragEndAtRef.current = e.timeStamp
+      if (!dragMovedRef.current) {
+        // 動かさずに離した: その駅から先の路線タイプを設定する駅間として選ぶ
+        const si = segments.findIndex(sg => sg.fromStationId === dragStation)
+        setSelectedWP(null)
+        setSelectedSeg(prev => (si === -1 || prev === si ? null : si))
+      }
+      setDragStation(null)
+      return
+    }
     if (dragState) dragEndAtRef.current = e.timeStamp
     if (dragState && !dragMovedRef.current) {
       const { segmentIdx, waypointIdx } = dragState
@@ -196,7 +242,7 @@ export default function ShapeEditor({
   const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, {
     wheelPan: 'always',
     storeKey: 'admin',
-    onGestureStart: () => setDragState(null),
+    onGestureStart: () => { setDragState(null); setDragStation(null) },
   })
   const wpHitR = Math.max(WP_HIT_PX / panZoom.pxPerUnit, 6 * st.scale)
 
@@ -227,7 +273,7 @@ export default function ShapeEditor({
           className="w-full h-full"
           style={{
             background: OUTSIDE_BG,
-            cursor: dragState ? 'grabbing' : 'default',
+            cursor: dragState || dragStation ? 'grabbing' : 'default',
             userSelect: 'none',
             display: 'block',
             touchAction: 'none',
@@ -368,6 +414,16 @@ export default function ShapeEditor({
               </g>
             )
           })}
+          {/* 動かせる駅: ドラッグで移動(クリックだけなら、その駅から先の路線タイプの設定) */}
+          {onStationMove && activeStations.filter(s => movableStationIds?.includes(s.id)).map(s => (
+            <circle
+              key={`mv-${s.id}`}
+              cx={s.x} cy={s.y} r={Math.max(12 / panZoom.pxPerUnit, st.transferR)}
+              fill="transparent" style={{ cursor: dragStation === s.id ? 'grabbing' : 'grab' }}
+              onPointerDown={e => handleStationPointerDown(e, s.id)}
+              onClick={e => e.stopPropagation()}
+            />
+          ))}
           <SnapGuides guide={guide} scale={st.scale} />
         </svg>
 
@@ -499,7 +555,7 @@ export default function ShapeEditor({
           <p className="text-xs text-slate-500 leading-relaxed">
             {segments.length === 0
               ? 'このイベントで新しくできる駅間はありません'
-              : '路線上クリック: 曲がり点を追加　／　曲がり点クリック: 選択(丸み・路線タイプ・削除)　／　駅クリック: その駅から先の路線タイプ　／　ドラッグ: 移動'}
+              : `路線上クリック: 曲がり点を追加　／　曲がり点クリック: 選択(丸み・路線タイプ・削除)　／　駅クリック: その駅から先の路線タイプ　／　ドラッグ: ${onStationMove ? '駅・曲がり点を移動' : '移動'}`}
           </p>
           <p className="text-xs text-slate-500 shrink-0">
             曲がり点: {segments.reduce((n, s) => n + s.waypoints.length, 0)}個

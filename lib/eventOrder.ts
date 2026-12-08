@@ -55,6 +55,9 @@ export function eventProblems(data: Pick<RailwayData, 'stations' | 'lines' | 'ev
       case 'line_extend': case 'line_close':
         needLine(e.lineId)
         break
+      case 'line_repaint':
+        if (e.direction) needLine(e.lineId)
+        break
       case 'section_close': case 'line_style_change': {
         const ids = needLine(e.lineId)
         if (ids) { needOn(ids, e.fromStationId, e.lineId); needOn(ids, e.toStationId, e.lineId) }
@@ -86,6 +89,14 @@ export function eventProblems(data: Pick<RailwayData, 'stations' | 'lines' | 'ev
           if (!activeKeys.has(keyOf(c.stationId))) bad(`「${stName(c.stationId)}」がまだ無い(または廃止済みの)時点になります`)
         }
         break
+    }
+
+    // 置き換える(塗り替える)区間が、元の路線にあるか
+    if (e.type === 'line_open' || e.type === 'line_extend' || e.type === 'line_repaint') {
+      for (const t of e.takeovers ?? []) {
+        const ids = needLine(t.lineId)
+        if (ids) { needOn(ids, t.fromStationId, t.lineId); needOn(ids, t.toStationId, t.lineId) }
+      }
     }
 
     // 路線のイベントと同時に行う駅の操作

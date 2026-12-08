@@ -13,6 +13,7 @@ const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   station_change:  '駅の変更',
   line_style_change: '路線タイプ変更',
   section_replace: '区間改編',
+  line_repaint:    '路線の塗り替え',
 }
 
 const TYPE_COLORS: Record<RailwayEvent['type'], string> = {
@@ -25,6 +26,7 @@ const TYPE_COLORS: Record<RailwayEvent['type'], string> = {
   station_change:  'bg-sky-800 text-sky-100',
   line_style_change: 'bg-amber-800 text-amber-100',
   section_replace: 'bg-purple-700 text-purple-100',
+  line_repaint:    'bg-fuchsia-800 text-fuchsia-100',
 }
 
 interface Props {

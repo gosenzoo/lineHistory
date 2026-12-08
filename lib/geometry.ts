@@ -5,7 +5,9 @@ import { LINE_WIDTH_BASE } from './mapStyle'
 // pass=true: 通過点(廃止された駅の跡など。駅と同じように線が通る)
 // on=true: 線の上に置かれた駅(線の形は変えず、元の形の上に乗っている。路線タイプの境目にはなる)
 // style: この点から先の線種(駅 = その駅間の始点側の線種、中間点・通過点 = 指定があれば切り替え)
-type Pt = { x: number; y: number; tension?: number; wp?: boolean; pass?: boolean; on?: boolean; style?: LineStyleKind }
+// tOut / tIn: この駅を出る・この駅へ入る曲線の接線(指定があれば、隣の点から決まる向きの代わりに使う)
+type Pt = { x: number; y: number; tension?: number; wp?: boolean; pass?: boolean; on?: boolean; style?: LineStyleKind
+  tOut?: { x: number; y: number }; tIn?: { x: number; y: number } }
 
 // 路線の点の並び。restyles = 線の上の2点の間だけ路線タイプを上書きする指定(lineRuns が使う)
 export type LinePts = Pt[] & { restyles?: LineRestyle[] }
@@ -29,7 +31,8 @@ export function buildLinePoints(
     const seg = segOf(i)
     // 手前の駅間が「形を次の駅間へ続ける」設定なら、この駅は線の上に乗っているだけ(路線の端では通常の駅)
     const on = pts.length > 0 && i < stationIds.length - 1 && !!segOf(i - 1)?.through
-    pts.push({ x: s.x, y: s.y, style: seg?.style ?? 'normal', ...(on ? { on: true } : {}) })
+    const tOut = seg?.fromTangent, tIn = segOf(i - 1)?.toTangent
+    pts.push({ x: s.x, y: s.y, style: seg?.style ?? 'normal', ...(on ? { on: true } : {}), ...(tOut ? { tOut } : {}), ...(tIn ? { tIn } : {}) })
     if (seg) {
       for (const wp of seg.waypoints) {
         pts.push(wp.pass
@@ -139,6 +142,31 @@ function stationTangent(pts: Pt[], i: number, chord: number): { x: number; y: nu
   const a = prev ?? p
   const b = next ?? p
   return { x: (b.x - a.x) / 2, y: (b.y - a.y) / 2 }
+}
+
+// 駅間 stationIds[k]〜stationIds[k+1] の、始点の駅を出る曲線・終点の駅へ入る曲線の接線
+// (その端が直線(中間点へ向かう線)なら無し)。区間を別の路線へ移しても形が変わらないようにするのに使う
+export function segmentTangents(
+  stationIds: string[],
+  stationMap: Map<string, { x: number; y: number }>,
+  geo: LineGeometry | undefined,
+  k: number,
+): { from?: { x: number; y: number }; to?: { x: number; y: number } } {
+  if (stationIds.some(id => !stationMap.has(id))) return {}
+  const pts = buildLinePoints(stationIds, stationMap, geo)
+  const stationPts = pts.filter(p => !p.wp && !p.pass)
+  const shape = pts.filter(p => !p.on)
+  const a = shape.indexOf(stationPts[k]), b = shape.indexOf(stationPts[k + 1])
+  const out: { from?: { x: number; y: number }; to?: { x: number; y: number } } = {}
+  if (a !== -1 && shape[a + 1] && !shape[a + 1].wp) {
+    const n = shape[a + 1]
+    out.from = shape[a].tOut ?? stationTangent(shape, a, Math.hypot(n.x - shape[a].x, n.y - shape[a].y))
+  }
+  if (b > 0 && !shape[b - 1].wp) {
+    const q = shape[b - 1]
+    out.to = shape[b].tIn ?? stationTangent(shape, b, Math.hypot(shape[b].x - q.x, shape[b].y - q.y))
+  }
+  return out
 }
 
 export interface LineRun {
@@ -258,8 +286,8 @@ function buildItems(shape: Pt[], scale: number): { items: Item[]; bounds: number
       } else {
         // 駅 → 駅: 滑らかな曲線
         const chord = Math.hypot(p.x - prev.x, p.y - prev.y)
-        const m1 = stationTangent(shape, i - 1, chord)
-        const m2 = stationTangent(shape, i, chord)
+        const m1 = prev.tOut ?? stationTangent(shape, i - 1, chord)
+        const m2 = p.tIn ?? stationTangent(shape, i, chord)
         cubicTo(
           { x: prev.x + m1.x / 3, y: prev.y + m1.y / 3 },
           { x: p.x - m2.x / 3, y: p.y - m2.y / 3 },

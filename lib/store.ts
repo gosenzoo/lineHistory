@@ -1,12 +1,13 @@
-import type { RailwayData, RailwayEvent, BackgroundImage } from './types'
+import { DATA_VERSION, type RailwayData } from './types'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from './data'
 import { cleanupLoadedData } from './cleanup'
-import { migrateData } from './migrate'
+import { upgradeLegacyData } from './legacy'
 
 const STORAGE_KEY = 'railway-data-v1'
 
 function defaultData(): RailwayData {
   return {
+    version: DATA_VERSION,
     stations: [...defaultStations],
     lines: [...defaultLines],
     events: [...defaultEvents],
@@ -14,41 +15,21 @@ function defaultData(): RailwayData {
   }
 }
 
-// 旧フォーマット (年のみ "1950") を YYYY-MM-DD に変換し、orderIndex を付番
-function migrateEvents(events: RailwayEvent[]): RailwayEvent[] {
-  // 既存の順序を保ったまま date を正規化
-  const normalized = events.map(e => ({
-    ...e,
-    date: /^\d{4}$/.test(e.date) ? `${e.date}-01-01` : e.date,
-  }))
-  // date → orderIndex でソート
-  normalized.sort((a, b) => {
-    const d = a.date.localeCompare(b.date)
-    return d !== 0 ? d : (a.orderIndex ?? 0) - (b.orderIndex ?? 0)
-  })
-  // orderIndex が欠けている場合は同日内での連番を振り直す
-  const countByDate: Record<string, number> = {}
-  return normalized.map(e => {
-    if (e.orderIndex !== undefined) return e
-    countByDate[e.date] = (countByDate[e.date] ?? 0)
-    const idx = countByDate[e.date]++
-    return { ...e, orderIndex: idx }
-  })
-}
-
-// 保存されていたデータ(ブラウザの保存内容、ダウンロードしたファイル)を、今の形式に直して整える
-// background: 画像が1枚だった頃の旧形式
-export function normalizeData(parsed: Partial<RailwayData> & { background?: Omit<BackgroundImage, 'id'> }): RailwayData {
-  return cleanupLoadedData(migrateData({
+// 保存されていたデータ(ブラウザの保存内容、ダウンロードしたファイル)を読み込める形に整える
+export function normalizeData(input: Partial<RailwayData>): RailwayData {
+  // 旧形式のデータは、今の形式に直す。
+  // (この変換が不要になったら、次の1行を `const parsed = input` にし、import と lib/legacy.ts を削除する)
+  const parsed = upgradeLegacyData(input)
+  return cleanupLoadedData({
+    version:    DATA_VERSION,
     stations:   parsed.stations   ?? defaultData().stations,
     lines:      parsed.lines      ?? defaultData().lines,
-    events:     parsed.events     ? migrateEvents(parsed.events as RailwayEvent[]) : defaultData().events,
+    events:     parsed.events     ?? defaultData().events,
     geometries: parsed.geometries ?? [],
-    backgrounds: parsed.backgrounds
-      ?? (parsed.background ? [{ ...parsed.background, id: 'bg-legacy' }] : []),
+    backgrounds: parsed.backgrounds ?? [],
     canvas:     parsed.canvas,
     styleScale: parsed.styleScale,
-  }))
+  })
 }
 
 export function loadData(): RailwayData {

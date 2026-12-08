@@ -4,9 +4,10 @@ import { useState, useCallback, useEffect, useMemo } from 'react'
 import Link from 'next/link'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import { loadData } from '@/lib/store'
-import { computeMapState, stationsAt, geometriesAt } from '@/lib/engine'
+import { computeMapState, stationsAt, geometriesAt, hasMoves } from '@/lib/engine'
+import { cameraOf } from '@/lib/camera'
 import type { RailwayData, RailwayEvent, Line } from '@/lib/types'
-import MapView, { type SectionCloseHint, type StyleChangeHint } from './MapView'
+import MapView, { type SectionCloseHint, type StyleChangeHint, type SectionSwapHint } from './MapView'
 import Timeline from './Timeline'
 import EventLog from './EventLog'
 import ParamsDialog, { useAnimParams } from './ParamsDialog'
@@ -22,6 +23,8 @@ interface PlayStep {
   orderIndex?: number   // undefined = 月の区切り(同じ日付での絞り込みなし)
   monthIdx: number      // 何番目の月か
   hasLineAnim: boolean
+  // イベントの前半: 線や駅の移動だけを反映した状態(このあと、同じイベントの本体のステップが続く)
+  movesOnly?: boolean
 }
 
 // 最初のイベントの月から最後のイベントの月までの一覧 (YYYY-MM)
@@ -54,12 +57,16 @@ function buildPlaySteps(events: RailwayEvent[], months: string[]): PlayStep[] {
       const hasLineAnim = monthEvts.some(
         ev => ev.date === e.date && ev.orderIndex === e.orderIndex
           && (ev.type === 'line_open' || ev.type === 'line_extend' || ev.type === 'line_close' || ev.type === 'section_close'
-            || ev.type === 'line_style_change'
+            || ev.type === 'line_style_change' || ev.type === 'line_repaint'
             || ev.type === 'station_open'      // 駅開業も、駅の出現アニメーションが終わるまで待つ
             || ev.type === 'station_close'     // 廃駅も、駅が消えるアニメーションが終わるまで待つ
             || !!ev.labelOffsets               // 駅名の位置の移動が終わるまで待つ
             || ev.type === 'station_change')   // 駅の変更も、駅名・状態のアニメーションが終わるまで待つ
       )
+      // 線や駅を動かすイベント: まず移動だけを見せ、動き終わってから本体のアニメーションに進む
+      if (monthEvts.some(ev => ev.date === e.date && ev.orderIndex === e.orderIndex && hasMoves(ev))) {
+        steps.push({ date: e.date, orderIndex: e.orderIndex, monthIdx, hasLineAnim: true, movesOnly: true })
+      }
       steps.push({ date: e.date, orderIndex: e.orderIndex, monthIdx, hasLineAnim })
     }
 
@@ -92,7 +99,7 @@ function LineBadge({ line, size = 28 }: { line: Line; size?: number }) {
 function eventLineId(e: RailwayEvent): string | undefined {
   switch (e.type) {
     case 'line_open': case 'line_extend': case 'line_close': case 'station_open': case 'section_close':
-    case 'line_style_change': return e.lineId
+    case 'line_style_change': case 'line_repaint': return e.lineId
     case 'section_replace': return e.oldLineId
     default: return undefined
   }
@@ -146,7 +153,8 @@ export default function RailwayApp() {
 
     const step = playSteps[stepIdx]
     if (step.hasLineAnim && animDoneStep !== stepIdx) return   // 描画完了待ち
-    const delay = step.hasLineAnim ? params.pauseAfterAnimMs
+    const delay = step.movesOnly ? 0                                 // 移動が終わったら、すぐ本体のアニメーションへ
+      : step.hasLineAnim ? params.pauseAfterAnimMs
       : step.orderIndex === undefined ? params.yearDurationMs / 12   // 月の区切り: 1か月ぶん
       : 0                                                            // 動きのないイベント: すぐ次へ
 
@@ -159,7 +167,7 @@ export default function RailwayApp() {
   // ── Derived state ─────────────────────────────────────────────────────────
 
   const mapState = currentStep
-    ? computeMapState(data.stations, data.lines, data.events, currentStep.date, currentStep.orderIndex)
+    ? computeMapState(data.stations, data.lines, data.events, currentStep.date, currentStep.orderIndex, currentStep.movesOnly)
     : { activeLines: [], activeStationIds: new Set<string>() }
 
   const handleMonthChange = useCallback((idx: number) => {
@@ -203,24 +211,34 @@ export default function RailwayApp() {
     return []
   })()
 
-  // 今のステップで起きる「一部区間の廃止」(消去アニメーションの向きを地図に伝える)
-  const sectionCloses: SectionCloseHint[] = currentStep && currentStep.orderIndex !== undefined
-    ? data.events.flatMap(e =>
-        e.type === 'section_close' && e.date === currentStep.date && e.orderIndex === currentStep.orderIndex
-          ? [{ lineId: e.lineId, tailLineId: e.tailLineId, eraseFrom: e.eraseFrom ?? 'end' }]
-          : [])
+  // 今のステップのイベント(月の区切りでは無し)
+  const groupEvents = currentStep && currentStep.orderIndex !== undefined
+    ? data.events.filter(e => e.date === currentStep.date && e.orderIndex === currentStep.orderIndex)
     : []
+  // 今のステップで本体のアニメーションをするイベント(移動だけのステップでは無し)
+  const stepEvents = currentStep?.movesOnly ? [] : groupEvents
+
+  // 今のステップで起きる「一部区間の廃止」(消去アニメーションの向きを地図に伝える)
+  const sectionCloses: SectionCloseHint[] = stepEvents.flatMap(e =>
+    e.type === 'section_close' ? [{ lineId: e.lineId, tailLineId: e.tailLineId, eraseFrom: e.eraseFrom ?? 'end' }] : [])
 
   // 今のステップで起きる「路線タイプの変更」(塗り替えアニメーションの区間を地図に伝える)
-  const styleChanges: StyleChangeHint[] = currentStep && currentStep.orderIndex !== undefined
-    ? data.events.flatMap(e =>
-        e.type === 'line_style_change' && e.date === currentStep.date && e.orderIndex === currentStep.orderIndex
-          ? [{ lineId: e.lineId, fromStationId: e.fromStationId, toStationId: e.toStationId, fromPoint: e.fromPoint, toPoint: e.toPoint }]
-          : [])
-    : []
+  const styleChanges: StyleChangeHint[] = stepEvents.flatMap(e =>
+    e.type === 'line_style_change'
+      ? [{ lineId: e.lineId, fromStationId: e.fromStationId, toStationId: e.toStationId, fromPoint: e.fromPoint, toPoint: e.toPoint }]
+      : [])
+
+  // 今のステップで起きる「区間の置き換え(塗り替え)」
+  const sectionSwaps: SectionSwapHint[] = stepEvents.flatMap(e =>
+    e.type === 'line_open' || e.type === 'line_extend' || e.type === 'line_repaint'
+      ? (e.takeovers ?? []).map(t => ({ lineId: t.lineId, tailLineId: t.tailLineId, byLineId: e.lineId, instant: e.type === 'line_repaint' }))
+      : [])
+
+  // カメラ: 全体表示のイベントが1つでもあれば全体表示
+  const cameraMode = groupEvents.some(e => cameraOf(e) === 'overview') ? 'overview' : 'follow'
 
   // その時点の路線の形・路線タイプ(イベントから求める)
-  const geometries = currentStep ? geometriesAt(data, currentStep.date, currentStep.orderIndex) : data.geometries
+  const geometries = currentStep ? geometriesAt(data, currentStep.date, currentStep.orderIndex, currentStep.movesOnly) : data.geometries
 
   // 凡例: 現在ある路線を、最初に登場した順に並べる
   const legendLines = (() => {
@@ -229,6 +247,8 @@ export default function RailwayApp() {
     sorted.forEach((e, i) => {
       const ids = e.type === 'section_replace' ? e.newLines.map(n => n.lineId)
         : e.type === 'section_close' ? [e.lineId, e.tailLineId]
+        : e.type === 'line_open' || e.type === 'line_extend' || e.type === 'line_repaint'
+          ? [e.lineId, ...(e.takeovers ?? []).map(t => t.tailLineId)]
         : [eventLineId(e)]
       for (const id of ids) if (id && !firstSeen.has(id)) firstSeen.set(id, i)
     })
@@ -273,7 +293,7 @@ export default function RailwayApp() {
       <div className="flex flex-1 overflow-hidden">
         <main className="flex-1 overflow-hidden relative" style={{ fontFamily: MAP_FONT }}>
           <MapView
-            stations={currentStep ? stationsAt(data.stations, data.events, currentStep.date, currentStep.orderIndex) : data.stations}
+            stations={currentStep ? stationsAt(data.stations, data.events, currentStep.date, currentStep.orderIndex, currentStep.movesOnly) : data.stations}
             mapState={mapState}
             geometries={geometries}
             backgrounds={data.backgrounds}
@@ -284,6 +304,8 @@ export default function RailwayApp() {
             showMinimap
             sectionCloses={sectionCloses}
             styleChanges={styleChanges}
+            sectionSwaps={sectionSwaps}
+            cameraMode={cameraMode}
             animParams={params}
           />
 

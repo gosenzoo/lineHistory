@@ -1,8 +1,8 @@
 'use client'
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { MapState, Station, LineGeometry, BackgroundImage, CanvasExpansion } from '@/lib/types'
-import { buildLinePoints, linePath, lineRuns } from '@/lib/geometry'
+import type { MapState, Station, LineGeometry, LineSegmentGeometry, Waypoint, BackgroundImage, CanvasExpansion, CameraMode } from '@/lib/types'
+import { buildLinePoints, linePath, lineRuns, segmentTangents } from '@/lib/geometry'
 import { type AnimParams, DEFAULT_PARAMS } from '@/lib/params'
 import BackgroundImages from './BackgroundImages'
 import { StationDot, StationLabel, TransferMarks, TransferMark, LayerPath } from './StationMarks'
@@ -98,6 +98,107 @@ function scaleTransform(x: number, y: number, s: number): string {
 }
 
 const LABEL_MOVE_MS = 700   // 駅名の位置の移動にかける時間
+const FADE_MS = 900         // 一括の塗り替えで、元の路線の区間が消えていくのにかける時間
+
+// ── 線や駅の移動: 元の位置・形から、新しい位置・形へ少しずつ動かした状態を作る ─────────
+
+function lerpStations(stations: Station[], from: Map<string, Pos>, t: number): Station[] {
+  return stations.map(s => {
+    const f = from.get(s.id)
+    return f && (f.x !== s.x || f.y !== s.y) ? { ...s, x: f.x + (s.x - f.x) * t, y: f.y + (s.y - f.y) * t } : s
+  })
+}
+
+// 曲がり点の数を n 個にそろえる: いちばん長い辺の中点に、線の形を変えない点を足していく
+function padWaypoints(list: Waypoint[], n: number, a: Pos, b: Pos): Waypoint[] {
+  const out = [...list]
+  while (out.length < n) {
+    const pts = [a, ...out, b]
+    let best = 0, len = -1
+    for (let i = 0; i < pts.length - 1; i++) {
+      const d = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+      if (d > len) { len = d; best = i }
+    }
+    out.splice(best, 0, { x: (pts[best].x + pts[best + 1].x) / 2, y: (pts[best].y + pts[best + 1].y) / 2, tension: 0 })
+  }
+  return out
+}
+
+// 駅間の形を、元の形(prev)から今の形(cur)へ t (0→1) だけ動かしたもの。
+// posPrev / posCur = 元の・今の駅の位置(曲がり点の数が違うとき、足す点の位置を決めるのに使う)
+function lerpGeometries(
+  cur: LineGeometry[], prev: LineGeometry[], t: number,
+  posPrev: (id: string) => Pos | undefined, posCur: (id: string) => Pos | undefined,
+): LineGeometry[] {
+  return cur.map(g => {
+    const old = prev.find(x => x.lineId === g.lineId)
+    if (!old) return g
+    const keyOf = (sg: LineSegmentGeometry) => `${sg.fromStationId}|${sg.toStationId}`
+    const curKeys = new Set(g.segments.map(keyOf))
+    // 曲がり点が無くなった駅間も、動いている間は元の曲がり点から動かす
+    const segments = [
+      ...g.segments,
+      ...old.segments.filter(sg => !curKeys.has(keyOf(sg)) && sg.waypoints.length > 0)
+        .map(sg => ({ fromStationId: sg.fromStationId, toStationId: sg.toStationId, waypoints: [] as Waypoint[] })),
+    ]
+    return {
+      ...g,
+      segments: segments.map(sg => {
+        const o = old.segments.find(x => keyOf(x) === keyOf(sg))
+        let a = o?.waypoints ?? [], b = sg.waypoints
+        if (a.length === 0 && b.length === 0) return sg
+        const n = Math.max(a.length, b.length)
+        const pa0 = posPrev(sg.fromStationId), pa1 = posPrev(sg.toStationId)
+        const pb0 = posCur(sg.fromStationId), pb1 = posCur(sg.toStationId)
+        if (!pa0 || !pa1 || !pb0 || !pb1) return sg
+        const padded = b.length < n   // 今の形に足した点は、動き終わったら無くなる
+        a = padWaypoints(a, n, pa0, pa1)
+        b = padWaypoints(b, n, pb0, pb1)
+        return {
+          ...sg,
+          waypoints: b.map((w, i) => ({
+            ...(padded ? {} : w),
+            x: a[i].x + (w.x - a[i].x) * t,
+            y: a[i].y + (w.y - a[i].y) * t,
+            tension: (a[i].tension ?? 1) + ((w.tension ?? 1) - (a[i].tension ?? 1)) * t,
+          })),
+        }
+      }),
+    }
+  })
+}
+
+// 駅間の曲がり点の並び(位置と丸み)。形が変わったかどうかの比較に使う
+const shapeSig = (sg: LineSegmentGeometry | undefined) =>
+  (sg?.waypoints ?? []).map(w => `${w.x},${w.y},${w.pass ? 'p' : w.tension ?? 1}`).join(' ')
+
+// ── カメラの追跡経路: 先端の移動経路を一定の間隔で拾い、その点をなめらかにつないだ線 ──────
+
+interface CamPath { lo: number; hi: number; pts: Pos[] }
+
+function buildCamPath(path: SVGPathElement, lo: number, hi: number, step: number): CamPath {
+  const n = Math.max(1, Math.min(400, Math.round((hi - lo) / Math.max(1e-6, step))))
+  const pts: Pos[] = []
+  for (let i = 0; i <= n; i++) {
+    const p = path.getPointAtLength(lo + (hi - lo) * i / n)
+    pts.push({ x: p.x, y: p.y })
+  }
+  return { lo, hi, pts }
+}
+
+// 先端が路線パス上の距離 dist にあるときの、カメラの位置(拾った点を通るなめらかな曲線の上)
+function camPathPoint(cp: CamPath, dist: number): Pos {
+  const n = cp.pts.length - 1
+  const u = cp.hi > cp.lo ? Math.max(0, Math.min(1, (dist - cp.lo) / (cp.hi - cp.lo))) * n : 0
+  const i = Math.min(n - 1, Math.floor(u))
+  const t = u - i
+  const p1 = cp.pts[i], p2 = cp.pts[i + 1]
+  const p0 = cp.pts[i - 1] ?? p1, p3 = cp.pts[i + 2] ?? p2
+  // Catmull-Rom
+  const f = (a: number, b: number, c: number, d: number) =>
+    0.5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t * t + (3 * b - a - 3 * c + d) * t * t * t)
+  return { x: f(p0.x, p1.x, p2.x, p3.x), y: f(p0.y, p1.y, p2.y, p3.y) }
+}
 
 type Range = [number, number]
 
@@ -163,6 +264,7 @@ interface LineAnim {
   startPoint: Pos            // 描画が始まる地点(カメラの移動先)
   runs: Map<number, RunMetric>
   range?: Range              // restyle のみ: 路線タイプが変わる区間(路線パス上の距離)
+  camPath?: CamPath          // カメラが追う経路(先端の移動経路をなめらかにしたもの)
 }
 
 // 駅ごとのアニメーション(駅の開業・廃止・変更)の始め方。
@@ -205,6 +307,9 @@ interface ClosingLine {
   stationIds: string[]       // stations that disappear
   pathStationIds?: string[]  // 消える線が通っていた駅すべて(残る駅も含む。乗換駅の解除の検出用)
   restyle?: { a: number; b: number }   // 路線タイプ変更で消えていく古い見た目の線(塗り替える範囲。路線パス上の距離)
+  // 別の路線に置き換えられる区間の、元の線。置き換える路線(値 = その路線 id)が上をなぞって伸び終わるまで、下に出しておく
+  holdFor?: string
+  fade?: boolean             // 一括の塗り替え: 元の線を、新しい線の上でだんだん薄くして消す
 }
 
 // 廃止で解除される乗換駅の、古い印。消去の先端がその駅に来たら、出現の逆のアニメーションで消す。
@@ -241,8 +346,20 @@ interface Props {
   sectionCloses?: SectionCloseHint[]
   // 今回の変化に含まれる「路線タイプの変更」。その区間を、新しい見た目で塗り替えるアニメーションをする
   styleChanges?: StyleChangeHint[]
+  // 今回の変化に含まれる「区間の置き換え(塗り替え)」
+  sectionSwaps?: SectionSwapHint[]
+  // カメラ: follow = 動いている場所を拡大して追跡 / overview = 全体表示のまま
+  cameraMode?: CameraMode
   // 速さ・時間などの調整値(省略時は既定値)
   animParams?: AnimParams
+}
+
+// 路線 lineId の区間が、路線 byLineId に置き換わる
+export interface SectionSwapHint {
+  lineId: string
+  tailLineId?: string            // 元の路線の、区間の先に残る側の路線
+  byLineId: string
+  instant?: boolean              // 一括の塗り替え(線をなぞらず、全体を一度に切り替える)
 }
 
 export interface StyleChangeHint {
@@ -261,12 +378,20 @@ export interface SectionCloseHint {
 }
 
 export default function MapView({
-  stations, mapState, geometries, backgrounds, canvas, styleScale, animated = false, onAnimationsDone, showMinimap = false, sectionCloses, styleChanges, animParams,
+  stations: stationsNow, mapState, geometries: geometriesNow, backgrounds, canvas, styleScale, animated = false, onAnimationsDone, showMinimap = false,
+  sectionCloses, styleChanges, sectionSwaps, cameraMode = 'follow', animParams,
 }: Props) {
   const st = getMapStyle(styleScale)
   const P = animParams ?? DEFAULT_PARAMS
   // 再生中のカメラの拡大率: 路線スケールに反比例させ、線の見た目の太さをそろえる(キャンバス全体より引くことはしない)
   const zoom = Math.max(1, P.cameraZoom / st.scale)
+
+  // 線や駅の移動中: 元の位置・形(from, geos)から、今の位置・形へ t (0→1) だけ動かした状態を描く
+  const [morph, setMorph] = useState<{ from: Map<string, Pos>; geos: LineGeometry[]; t: number } | null>(null)
+  const stations = morph ? lerpStations(stationsNow, morph.from, morph.t) : stationsNow
+  const geometries = morph
+    ? lerpGeometries(geometriesNow, morph.geos, morph.t, id => morph.from.get(id), id => stationsNow.find(s => s.id === id))
+    : geometriesNow
   const stationMap = new Map(stations.map(s => [s.id, s]))
 
   const pathRefs         = useRef<Map<string, SVGPathElement>>(new Map())
@@ -289,6 +414,12 @@ export default function MapView({
   // stationId → 駅名の位置の移動(dx, dy = 新しい位置から見た、元の位置へのずれ。0 へ向かって動く)
   const labelMoveRef      = useRef<Map<string, { dx: number; dy: number; start: number }>>(new Map())
   const prevOffsetsRef    = useRef<Map<string, { dx: number; dy: number }>>(new Map())   // 直前の駅名の位置
+  const prevPosRef        = useRef<Map<string, Pos>>(new Map())                          // 直前の駅の位置
+  // 線や駅の移動の進み具合(カメラが着いてから動かし始める)
+  const morphRef = useRef<{ started: boolean; createdAt: number; arrivedAt?: number; startTime: number; focus: { x: number; y: number; z: number } } | null>(null)
+  // 一括の塗り替えで消えていく元の線(animId → 進み具合)
+  const fadeRef = useRef<Map<string, { started: boolean; createdAt: number; arrivedAt?: number; startTime: number }>>(new Map())
+  const cameraModeRef = useRef(cameraMode)
   const rafRef        = useRef<number | null>(null)
   const lastFrameRef  = useRef(0)
   const onDoneRef     = useRef(onAnimationsDone)
@@ -310,6 +441,7 @@ export default function MapView({
   const vbRef          = useRef({ vbX: 0, vbY: 0, vbW: 800, vbH: 550 })
 
   useEffect(() => { onDoneRef.current = onAnimationsDone })
+  useLayoutEffect(() => { cameraModeRef.current = cameraMode })
 
   function setRef<K>(map: Map<K, SVGPathElement>, key: K, el: SVGPathElement | null) {
     if (el) map.set(key, el); else map.delete(key)
@@ -561,8 +693,11 @@ export default function MapView({
       const now = performance.now()
       const dt = Math.min(100, now - lastFrameRef.current)
       lastFrameRef.current = now
-      const { vbW } = vbRef.current
+      const { vbX, vbY, vbW, vbH } = vbRef.current
       const cam = camRef.current
+      // 全体表示: カメラはキャンバス全体を映したまま動かさない
+      const overview = cameraModeRef.current === 'overview'
+      const center = { x: vbX + vbW / 2, y: vbY + vbH / 2 }
 
       let anyActive = false
       let anyWaiting = false
@@ -574,6 +709,7 @@ export default function MapView({
 
       // カメラが point に着き、一拍置いたら開始する。開始したら true
       const tryStart = (a: { started: boolean; createdAt: number; arrivedAt?: number; startTime: number }, point: Pos, z = zoom) => {
+        if (overview) { point = center; z = 1 }
         const dist = Math.hypot(cam.x - point.x, cam.y - point.y)
         const arrived = dist < 0.04 * (vbW / cam.z) && Math.abs(cam.z - z) < 0.08 * z
         if (a.arrivedAt === undefined && (arrived || now - a.createdAt > P.cameraTravelMaxMs)) a.arrivedAt = now
@@ -662,8 +798,16 @@ export default function MapView({
           applyLine(pathEl, anim, progress)
           applyRuns(anim, runEls, visible)
           try {
-            const pt = pathEl.getPointAtLength(Math.max(0, Math.min(tip, anim.totalLength)))
-            targets.push({ x: pt.x, y: pt.y })
+            const at = Math.max(0, Math.min(tip, anim.totalLength))
+            // カメラは、先端そのものではなく、先端の移動経路をなめらかにした線の上を動く
+            const smooth = P.cameraSmoothStep * vbW / zoom
+            if (smooth > 0 && !anim.camPath) {
+              const [lo, hi] = anim.range ? [Math.min(...anim.range), Math.max(...anim.range)]
+                : anim.kind === 'extend' ? [anim.existingLen, anim.totalLength] : [0, anim.totalLength]
+              anim.camPath = buildCamPath(pathEl, lo, hi, smooth)
+            }
+            if (smooth > 0 && anim.camPath) targets.push(camPathPoint(anim.camPath, at))
+            else { const pt = pathEl.getPointAtLength(at); targets.push({ x: pt.x, y: pt.y }) }
           } catch { /* ignore */ }
         }
 
@@ -722,10 +866,51 @@ export default function MapView({
           }
           for (const sid of anim.upgradeStationIds) setTransferT(sid, 1)
           dropHolds(elemId)
+          // この路線がなぞり終えた、元の路線の区間を取り除く
+          if (!ghost) setClosingLines(prev => (prev.some(cl => cl.holdFor === elemId) ? prev.filter(cl => cl.holdFor !== elemId) : prev))
           lineAnimRef.current.delete(elemId)
         } else {
           anyActive = true
         }
+      }
+
+      // ── 線や駅の移動: カメラが着いたら、元の位置・形から新しい位置・形へ動かす ────────
+      const mo = morphRef.current
+      if (mo) {
+        targets.push(mo.focus)
+        zTarget = Math.min(zTarget, mo.focus.z)
+        if (!mo.started && !tryStart(mo, mo.focus, mo.focus.z)) {
+          anyActive = true
+          anyWaiting = true
+        } else {
+          const t = P.moveMs > 0 ? Math.min(1, (now - mo.startTime) / P.moveMs) : 1
+          if (t >= 1) {
+            morphRef.current = null
+            setMorph(null)
+          } else {
+            const k = t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2   // ease-in-out
+            setMorph(m => (m ? { ...m, t: k } : m))
+            anyActive = true
+          }
+        }
+      }
+
+      // ── 一括の塗り替え: 元の路線の区間を、新しい線の上でだんだん薄くして消す ──────────
+      for (const [id, fa] of fadeRef.current) {
+        if (!fa.started && !tryStart(fa, center, 1)) {
+          targets.push(center)
+          zTarget = 1
+          anyActive = true
+          anyWaiting = true
+          continue
+        }
+        const t = (now - fa.startTime) / FADE_MS
+        const el = cameraGroupRef.current?.querySelector<SVGGElement>(`[data-closing="${id}"]`)
+        if (el) el.style.opacity = String(Math.max(0, 1 - t))
+        if (t >= 1) {
+          fadeRef.current.delete(id)
+          setClosingLines(prev => prev.filter(cl => cl.animId !== id))
+        } else anyActive = true
       }
 
       // ── 駅名変更: カメラが駅に着いたら、新しい駅名を1文字ずつ出す ──────────
@@ -786,10 +971,11 @@ export default function MapView({
 
       // ── Camera: 拡大したまま、描画の先端(または次の開始地点)を追う ──────────
       if (targets.length > 0) {
-        const tx = targets.reduce((s, p) => s + p.x, 0) / targets.length
-        const ty = targets.reduce((s, p) => s + p.y, 0) / targets.length
+        const tx = overview ? center.x : targets.reduce((s, p) => s + p.x, 0) / targets.length
+        const ty = overview ? center.y : targets.reduce((s, p) => s + p.y, 0) / targets.length
+        if (overview) zTarget = 1
         const kz = 1 - Math.exp(-dt / CAMERA_TRAVEL_TAU_MS)
-        if (anyWaiting) {
+        if (anyWaiting || overview) {
           // 次の開始地点への移動: 一定の速さ(路線スケールに比例)で進み、着く手前でなめらかに減速する
           const dx = tx - cam.x, dy = ty - cam.y
           const dist = Math.hypot(dx, dy)
@@ -825,7 +1011,9 @@ export default function MapView({
 
   // 線を描く時間: 画面に映る範囲に対して一定の速さ(路線スケールに比例)になるようにする
   function drawDurationMs(length: number): number {
-    const unitsPerMs = P.drawSpeed * (vbRef.current.vbW / P.cameraZoom) * st.scale / 1000
+    const followSpeed = P.drawSpeed * (vbRef.current.vbW / P.cameraZoom) * st.scale / 1000
+    // 全体表示では、キャンバス全体の横幅に対して同じ割合の速さにする
+    const unitsPerMs = cameraMode === 'overview' ? Math.max(followSpeed, P.drawSpeed * vbRef.current.vbW / 1000) : followSpeed
     return Math.max(MIN_DRAW_MS, length / unitsPerMs + P.animRampMs)
   }
 
@@ -855,14 +1043,16 @@ export default function MapView({
     const unitSig = new Map(su.units.map(u => [u.key, u.isTransfer ? `${u.memberIds.join('|')}#${u.colors.join('|')}` : '']))
     const currentOffsets = new Map(stations.filter(s => currentStationIds.has(s.id))
       .map(s => [s.id, s.labelOffset ?? { dx: 0, dy: 0 }]))
+    const currentPos = new Map(stationsNow.filter(s => currentStationIds.has(s.id)).map(s => [s.id, { x: s.x, y: s.y }]))
     const remember = () => {
+      prevPosRef.current        = currentPos
       prevUnitsRef.current      = su
       prevOffsetsRef.current    = currentOffsets
       prevLinesRef.current      = currentLines
       prevStationIdsRef.current = new Set(currentStationIds)
       prevNamesRef.current      = currentNames
       prevUnitSigRef.current    = unitSig
-      prevGeometriesRef.current = geometries
+      prevGeometriesRef.current = geometriesNow
     }
 
     if (!animated) {
@@ -894,6 +1084,9 @@ export default function MapView({
       setOldNames({})
       lineAnimRef.current = new Map()
       setClosingLines([])
+      fadeRef.current = new Map()
+      morphRef.current = null
+      setMorph(null)
       remember()
       syncMinimap()
       return
@@ -939,15 +1132,54 @@ export default function MapView({
       return m
     }
 
+    // ── 線や駅の移動: 前からある駅の位置や、前からある駅間の形が変わった → 元の状態から動かす ──
+    {
+      const pts: Pos[] = []   // 動くもの(元の位置と新しい位置)。カメラの行き先を決めるのに使う
+      for (const [sid, p] of currentPos) {
+        const b = prevPosRef.current.get(sid)
+        if (b && (b.x !== p.x || b.y !== p.y)) pts.push(b, p)
+      }
+      for (const al of mapState.activeLines) {
+        const prevIds = prevLinesRef.current.get(al.line.id)?.stationIds
+        if (!prevIds) continue
+        const cur = geometriesNow.find(g => g.lineId === al.line.id), old = prevGeometries.find(g => g.lineId === al.line.id)
+        al.stationIds.slice(0, -1).forEach((from, i) => {
+          const to = al.stationIds[i + 1]
+          const k = prevIds.indexOf(from)
+          if (k === -1 || prevIds[k + 1] !== to) return   // 前からある駅間だけ
+          const same = (sg: LineSegmentGeometry) => sg.fromStationId === from && sg.toStationId === to
+          const a = old?.segments.find(same), b = cur?.segments.find(same)
+          if (shapeSig(a) === shapeSig(b)) return
+          for (const w of [...(a?.waypoints ?? []), ...(b?.waypoints ?? [])]) pts.push({ x: w.x, y: w.y })
+          for (const id of [from, to]) { const p = currentPos.get(id); if (p) pts.push(p) }
+        })
+      }
+      if (pts.length > 0 && !morphRef.current) {
+        const xs = pts.map(p => p.x), ys = pts.map(p => p.y)
+        const bw = Math.max(...xs) - Math.min(...xs), bh = Math.max(...ys) - Math.min(...ys)
+        const pad = 90 * st.scale
+        const { vbW, vbH } = vbRef.current
+        const z = Math.max(1, Math.min(zoom, vbW / (bw + 2 * pad), vbH / (bh + 2 * pad)))
+        morphRef.current = {
+          started: false, createdAt: now, startTime: 0,
+          focus: { x: (Math.max(...xs) + Math.min(...xs)) / 2, y: (Math.max(...ys) + Math.min(...ys)) / 2, z },
+        }
+        setMorph({ from: new Map(prevPosRef.current), geos: prevGeometries, t: 0 })
+      }
+    }
+
     // 一部区間の廃止に関わる路線は、開業・延伸・廃線の判定から外して専用に扱う
     const partialCloses   = sectionCloses ?? []
-    const partialLineIds  = new Set(partialCloses.map(s => s.lineId))
-    const partialTailIds  = new Set(partialCloses.map(s => s.tailLineId).filter((id): id is string => !!id))
+    const swaps           = sectionSwaps ?? []
+    const partialLineIds  = new Set([...partialCloses, ...swaps].map(s => s.lineId))
+    const partialTailIds  = new Set([...partialCloses, ...swaps].map(s => s.tailLineId).filter((id): id is string => !!id))
+    // 一括の塗り替えでできる(伸びる)路線は、線を伸ばすアニメーションをしない
+    const instantLineIds  = new Set(swaps.filter(s => s.instant).map(s => s.byLineId))
 
     // ── New lines (open) ──────────────────────────────────────────────────────
     for (const al of mapState.activeLines) {
       const lineId = al.line.id
-      if (prevLinesRef.current.has(lineId) || partialTailIds.has(lineId)) continue
+      if (prevLinesRef.current.has(lineId) || partialTailIds.has(lineId) || instantLineIds.has(lineId)) continue
       const pathEl = pathRefs.current.get(lineId)
       if (!pathEl) continue
 
@@ -1005,7 +1237,7 @@ export default function MapView({
       const lineId = al.line.id
       const prevIds = prevLinesRef.current.get(lineId)?.stationIds
       // new line / 一部区間の廃止 は延伸ではない
-      if (!prevIds || partialLineIds.has(lineId)) continue
+      if (!prevIds || partialLineIds.has(lineId) || instantLineIds.has(lineId)) continue
       const added = al.stationIds.filter(id => !prevIds.includes(id))
       // 駅が増えていない(変化なし・駅の廃止など)。
       // 並びが長くなっていれば、既存の駅へつなぐだけの延伸(環状線の最後の区間など)なので、線を伸ばす
@@ -1141,6 +1373,53 @@ export default function MapView({
       }
     }
 
+    // ── 区間の置き換え(塗り替え): 元の路線から外れた区間の線を、しばらく残しておく ──────
+    // なぞる場合: 置き換える路線が上をなぞって伸び終わるまで、その下に出しておく
+    // 一括の場合: 新しい線の上に重ねて、だんだん薄くして消す
+    for (const sw of swaps) {
+      const prev = prevLinesRef.current.get(sw.lineId)
+      if (!prev) continue
+      if (!sw.instant && lineAnimRef.current.get(sw.byLineId)?.createdAt !== now) continue   // なぞる線が無ければ、すぐ切り替える
+      const linkKey = (a: string, b: string) => `${a}|${b}`
+      const kept = new Set<string>()
+      for (const al of mapState.activeLines) {
+        if (al.line.id !== sw.lineId && al.line.id !== sw.tailLineId) continue
+        for (let k = 0; k < al.stationIds.length - 1; k++) kept.add(linkKey(al.stationIds[k], al.stationIds[k + 1]))
+      }
+      const ids = prev.stationIds
+      const geo = prevGeometries.find(g => g.lineId === sw.lineId)
+      const gone = (k: number) => !kept.has(linkKey(ids[k], ids[k + 1]))
+      let k = 0
+      while (k < ids.length - 1) {
+        if (!gone(k)) { k++; continue }
+        let e = k
+        while (e < ids.length - 1 && gone(e)) e++
+        const sectionIds = ids.slice(k, e + 1)
+        // 区間だけを取り出しても、元の路線の中にあったときと同じ形で描く(両端の曲線の向きを引き継ぐ)
+        const headT = segmentTangents(ids, stationMap, geo, k).from, tailT = segmentTangents(ids, stationMap, geo, e - 1).to
+        const segOf = (i: number) => geo?.segments.find(sg => sg.fromStationId === ids[i] && sg.toStationId === ids[i + 1])
+          ?? { fromStationId: ids[i], toStationId: ids[i + 1], waypoints: [] }
+        const sectionGeo: LineGeometry = { ...(geo ?? { lineId: sw.lineId }), segments: sectionIds.slice(0, -1).map((_, n) => ({
+          ...segOf(k + n),
+          ...(n === 0 && headT ? { fromTangent: headT } : {}),
+          ...(k + n === e - 1 && tailT ? { toTangent: tailT } : {}),
+        })) }
+        const pts = buildLinePoints(sectionIds, stationMap, sectionGeo)
+        if (pts.length >= 2) {
+          const animId = `swap-${sw.lineId}-${k}-${Math.round(now)}`
+          newClosingLines.push({
+            animId, lineId: sw.lineId, color: prev.color,
+            pathD: linePath(pts, st.scale),
+            layers: lineRuns(pts, st.scale).flatMap(r => runLayers(r, prev.color, st)),
+            stationIds: [], pathStationIds: sectionIds,
+            ...(sw.instant ? { fade: true } : { holdFor: sw.byLineId }),
+          })
+          if (sw.instant) fadeRef.current.set(animId, { started: false, createdAt: now, startTime: 0 })
+        }
+        k = e
+      }
+    }
+
     for (const [lineId, prev] of prevLinesRef.current) {
       if (currentLines.has(lineId) || partialLineIds.has(lineId)) continue
       const geo = geometries.find(g => g.lineId === lineId)
@@ -1249,6 +1528,7 @@ export default function MapView({
       const ghosts: TransferGhost[] = []
       const taken = new Set<string>()
       for (const cl of newClosingLines) {
+        if (cl.holdFor || cl.fade) continue   // 置き換えられる区間の線は、消去のアニメーションをしない
         for (const sid of cl.pathStationIds ?? []) {
           const old = prevUnits?.unitOf(sid)
           if (!old?.isTransfer || taken.has(old.key)) continue
@@ -1315,7 +1595,7 @@ export default function MapView({
       // 消えていく線(廃止)が通る駅: 線の準備ができてから、線の上での位置を求める
       if (!a.trigger) {
         for (const c of newClosingLines) {
-          const m = c.restyle ? undefined : members.find(x => c.pathStationIds?.includes(x))
+          const m = c.restyle || c.holdFor || c.fade ? undefined : members.find(x => c.pathStationIds?.includes(x))
           const pos = m ? stationMap.get(m) : undefined
           if (pos) { a.trigger = { animKey: c.animId, at: { x: pos.x, y: pos.y } }; break }
         }
@@ -1347,10 +1627,12 @@ export default function MapView({
     remember()
     syncMinimap()
 
-    if (lineAnimRef.current.size > 0 || labelAnimRef.current.size > 0 || dotAnimRef.current.size > 0 || labelMoveRef.current.size > 0) runRaf()
+    const busy = () => lineAnimRef.current.size > 0 || labelAnimRef.current.size > 0 || dotAnimRef.current.size > 0
+      || labelMoveRef.current.size > 0 || !!morphRef.current || fadeRef.current.size > 0
+    if (busy()) runRaf()
     else if (newClosingLines.length === 0) {
       // 動かすものが何もない → すぐ完了を知らせる
-      queueMicrotask(() => { if (lineAnimRef.current.size === 0 && labelAnimRef.current.size === 0 && dotAnimRef.current.size === 0 && labelMoveRef.current.size === 0) onDoneRef.current?.() })
+      queueMicrotask(() => { if (!busy()) onDoneRef.current?.() })
     }
   }, [mapState, animated])
 
@@ -1362,6 +1644,7 @@ export default function MapView({
 
     for (const cl of closingLines) {
       if (lineAnimRef.current.has(cl.animId)) continue  // already set up
+      if (cl.holdFor || cl.fade) continue               // 置き換えられる区間の線は、消去のアニメーションをしない
       const pathEl = closingPathRefs.current.get(cl.animId)
       if (!pathEl) continue
 
@@ -1480,6 +1763,19 @@ export default function MapView({
     return (group.find(x => x.id === key) ?? group[0])?.id === sid
   }
 
+  // 乗換駅は路線ごとに別の駅で、座標が同じ駅が重なっている。丸は、同じ位置の駅のうち1つだけ描く
+  // (あとから加わった駅の丸が、前からある駅の丸の上に重なって色が変わって見えないようにする)
+  const showsDot = (s: Station) => {
+    const u = su.unitOf(s.id)
+    if (!u) return true
+    for (const m of u.memberIds) {
+      if (m === s.id) return true
+      const o = stationMap.get(m)
+      if (o && o.x === s.x && o.y === s.y) return false
+    }
+    return true
+  }
+
   const miniStroke = vbW / 55
 
   return (
@@ -1495,7 +1791,7 @@ export default function MapView({
 
         {/* 路線タイプ変更の、古い見た目の線。今の線の下に描く
             (新しい見た目の線が、古い線の上をなぞって伸びていくように見える) */}
-        {closingLines.filter(cl => cl.restyle).map(cl => (
+        {closingLines.filter(cl => cl.restyle || cl.holdFor).map(cl => (
           <g key={cl.animId}>
             <path
               ref={el => setRef(closingPathRefs.current, cl.animId, el)}
@@ -1526,8 +1822,8 @@ export default function MapView({
         })}
 
         {/* 消えていく線(廃止)。今の線の上に描く */}
-        {closingLines.filter(cl => !cl.restyle).map(cl => (
-          <g key={cl.animId}>
+        {closingLines.filter(cl => !cl.restyle && !cl.holdFor).map(cl => (
+          <g key={cl.animId} data-closing={cl.animId}>
             <path
               ref={el => setRef(closingPathRefs.current, cl.animId, el)}
               d={cl.pathD} fill="none" stroke="none" />
@@ -1548,7 +1844,7 @@ export default function MapView({
               ref={el => { if (el) stationRefs.current.set(station.id, el); else stationRefs.current.delete(station.id) }}>
               {/* 通常駅の丸。乗換駅ではこの上に乗換の印が重なる(印だけを出し入れできるよう、丸は常に描いておく) */}
               <g data-dot>
-                <StationDot x={station.x} y={station.y} color={stationColor(station.id)} style={st} suspended={suspended} />
+                {showsDot(station) && <StationDot x={station.x} y={station.y} color={stationColor(station.id)} style={st} suspended={suspended} />}
               </g>
               {showsLabel(station.id) && (
                 <g data-label>
@@ -1590,7 +1886,7 @@ export default function MapView({
                 strokeLinecap="round" strokeLinejoin="round" />
             )
           })}
-          {closingLines.filter(cl => !cl.restyle).map(cl => (
+          {closingLines.filter(cl => !cl.restyle && !cl.holdFor && !cl.fade).map(cl => (
             <path key={cl.animId}
               ref={el => setRef(miniClosingRefs.current, cl.animId, el)}
               d={cl.pathD}

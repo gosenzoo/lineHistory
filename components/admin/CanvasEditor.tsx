@@ -46,7 +46,7 @@ export default function CanvasEditor({ data, selectedId, onSelect, onUpdate }: P
   const selected = backgrounds.find(b => b.id === selectedId) ?? null
 
   // 参考表示用の路線(廃止済みも含む全路線)
-  const mapState = computeFullMapState(data.lines, data.events)
+  const mapState = computeFullMapState(data.lines, data.events, data.stations)
   const geometries = geometriesAt(data)   // 路線の形は、すべてのイベントを適用したもの
   const stations = stationsAt(data.stations, data.events)   // 最新の駅名で表示
   const stationMap = new Map(stations.map(s => [s.id, s]))
