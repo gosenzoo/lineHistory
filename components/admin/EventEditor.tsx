@@ -4,11 +4,12 @@ import { useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { RailwayData, RailwayEvent, Station, LineSegmentGeometry, LineStyleKind, StationOpenItem, StationOp, CameraMode } from '@/lib/types'
 import { LINE_STYLE_KINDS, LINE_STYLE_LABELS } from '@/lib/types'
-import { computeMapState, stationsAt, geometriesAt, ownLineId, newPairsBetween } from '@/lib/engine'
+import { computeMapState, stationsAt, geometriesAt, ownLineId, newPairsBetween, badgeOffsetsAt } from '@/lib/engine'
 import { cameraOf, canFollow } from '@/lib/camera'
 import MapEditor, { type SegmentRef } from './MapEditor'
 import ShapeEditor, { type EditSegment } from './ShapeEditor'
 import StationLabelEditor from './StationLabelEditor'
+import { makeGroupKey, syncLinkedNames } from '@/lib/stationGroups'
 import { splitSegment, mergeSegments } from '@/lib/geometryEdit'
 import { buildLinePoints, nearestOnLine, locateOnLine } from '@/lib/geometry'
 import StationChangeRows, { type ChangeRow, itemToRow, rowsToItems, rowIsEmpty } from './StationChangeRows'
@@ -27,6 +28,7 @@ const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   line_style_change: '路線タイプ変更',
   section_replace: '区間改編',
   line_repaint:    '路線の塗り替え',
+  line_rename:     '路線名変更',
 }
 
 const TYPE_BADGE: Record<RailwayEvent['type'], string> = {
@@ -40,6 +42,7 @@ const TYPE_BADGE: Record<RailwayEvent['type'], string> = {
   line_style_change: 'bg-amber-900 text-amber-200',
   section_replace: 'bg-purple-800 text-purple-200',
   line_repaint:    'bg-fuchsia-900 text-fuchsia-200',
+  line_rename:     'bg-indigo-900 text-indigo-200',
 }
 
 function genId() {
@@ -126,6 +129,9 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   const [labelMode, setLabelMode] = useState(false)
   const [labelSel, setLabelSel] = useState<string | null>(null)
   const labelOffsets = Object.keys(labelOffs).length > 0 ? labelOffs : undefined
+  // このイベントで決める路線記号の位置(「路線ID|start」「路線ID|end」→ ずらし量)
+  const [badgeOffs, setBadgeOffs] = useState<Record<string, { dx: number; dy: number }>>(event.badgeOffsets ?? {})
+  const badgeOffsets = Object.keys(badgeOffs).length > 0 ? badgeOffs : undefined
 
   // このイベントで開業する駅(駅開業イベントの各駅。路線のイベントでは、同時に開業する駅)
   const [opens, setOpens] = useState<StationOpenItem[]>(() => eventOpens(event))
@@ -246,7 +252,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     }
 
     updatedEvent = {
-      ...applyStationParts(updatedEvent), labelOffsets, stationMoves,
+      ...applyStationParts(updatedEvent), labelOffsets, badgeOffsets, stationMoves,
       moveSegments: keptMoveSegs.length > 0 ? keptMoveSegs : undefined,
       // 既定(追跡できるイベントは追跡)と同じなら持たない
       camera: canFollow(event) && camera === 'overview' ? 'overview' : undefined,
@@ -291,10 +297,11 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
 
   const applyMove = <T extends Station>(s: T): T => (patches[s.id] ? { ...s, ...patches[s.id] } : s)
   const patchStation = (id: string, p: Partial<Station>) => setPatches(prev => ({ ...prev, [id]: { ...prev[id], ...p } }))
-  const pvStations: Station[] = [...data.stations, ...addedStations].map(applyMove)
+  // 同じ駅として扱う駅は、大元の駅(最初にできた路線の駅)の駅名を引き継ぐ
+  const pvStations: Station[] = syncLinkedNames([...data.stations, ...addedStations].map(applyMove))
   // 編集中の内容を反映したイベント・パス設定(地図の表示と保存に使う)
   const pvEvents: RailwayEvent[] = data.events.map(e => (e.id === event.id
-    ? { ...applyStationParts(pvEvent(e)), labelOffsets, stationMoves, moveSegments: moveSegs.length > 0 ? moveSegs : undefined }
+    ? { ...applyStationParts(pvEvent(e)), labelOffsets, badgeOffsets, stationMoves, moveSegments: moveSegs.length > 0 ? moveSegs : undefined }
     : e))
   function pvEvent(e: RailwayEvent): RailwayEvent {
     const segments = segs.length > 0 ? segs : undefined
@@ -555,7 +562,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     const s = pvStations.find(x => x.id === id)
     if (!s) return
     const members = pvStations.filter(x => x.linkedTo === id)
-    const next: Record<string, Partial<Station>> = { [id]: { linkedTo: undefined } }
+    const next: Record<string, Partial<Station>> = { [id]: { linkedTo: undefined, ownName: undefined, transferLook: undefined } }
     members.forEach((m, i) => {
       next[m.id] = { linkedTo: s.linkedTo ?? (i === 0 ? undefined : members[0].id) }
     })
@@ -571,8 +578,22 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     const target = pvStations.find(x => x.id === targetId)
     if (!target || targetId === id) return
     const own = detachShared(id)   // 他路線と共有している駅なら、先にこの路線専用の駅にする
-    setPatches(prev => ({ ...prev, [own]: { ...prev[own], linkedTo: targetId, name: target.name, reading: target.reading } }))
+    setPatches(prev => ({ ...prev, [own]: { ...prev[own], linkedTo: targetId, name: target.name, reading: target.reading, ownName: undefined, transferLook: target.transferLook } }))
     setSelSt(own)
+  }
+
+  // 同じ乗換駅の駅(結ばれている駅すべて)
+  const groupOf = (id: string) => {
+    const keyOf = makeGroupKey(pvStations)
+    return pvStations.filter(s => keyOf(s.id) === keyOf(id))
+  }
+  // 乗換駅の見た目を切り替える(同じ乗換駅の駅すべてに同じ値を入れる)
+  function setTransferLook(id: string, look: 'link' | undefined) {
+    setPatches(prev => {
+      const out = { ...prev }
+      for (const m of groupOf(id)) out[m.id] = { ...out[m.id], transferLook: look }
+      return out
+    })
   }
 
   function handleStationClick(id: string) {
@@ -587,7 +608,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     // 別の路線の駅: 同じ位置に、この路線の駅を新しく作り(乗換駅になる)、終点から伸びる次の駅として加える
     const target = nowStations.find(st => st.id === id)
     if (!target) return
-    const own: Station = { id: genId(), name: target.name, reading: target.reading, x: target.x, y: target.y, linkedTo: id }
+    const own: Station = { id: genId(), name: target.name, reading: target.reading, x: target.x, y: target.y, linkedTo: id, transferLook: target.transferLook }
     setAddedStations(prev => [...prev, own])
     setStIds(appendOutward(stIds, own.id))
     setSelSt(own.id)
@@ -633,6 +654,14 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             })}
             canReset={id => id in labelOffs}
             resetLabel="の位置を、このイベントの前の位置に戻す"
+            badgeOffsets={badgeOffsetsAt(pvEvents, event.date, event.orderIndex)}
+            onBadgeMove={(key, offset) => setBadgeOffs(prev => {
+              const next = { ...prev }
+              if (offset) next[key] = offset
+              else delete next[key]
+              return next
+            })}
+            canResetBadge={key => key in badgeOffs}
           />
         ) : moveMode ? (
           // 線・駅の移動: 前からある駅をドラッグで動かし、全路線の駅間の形(曲がり点)を変える
@@ -751,13 +780,18 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             aria-pressed={labelMode}
             className={`text-sm px-3 py-1.5 rounded ${labelMode ? 'bg-blue-600 text-white font-medium' : 'bg-slate-700 text-slate-200 hover:bg-slate-600'}`}
           >
-            {labelMode ? '駅名の位置の編集を終える' : '駅名の位置を編集'}
+            {labelMode ? '駅名・路線記号の位置の編集を終える' : '駅名・路線記号の位置を編集'}
           </button>
-          {labelOffsets && <span className="text-xs text-slate-400">このイベントで {Object.keys(labelOffs).length} 駅の位置を指定</span>}
+          {(labelOffsets || badgeOffsets) && (
+            <span className="text-xs text-slate-400">
+              このイベントで {Object.keys(labelOffs).length} 駅・路線記号 {Object.keys(badgeOffs).length} 個の位置を指定
+            </span>
+          )}
         </div>
         <p className="text-xs text-slate-500 leading-relaxed">
-          右の地図で駅名をドラッグすると、このイベントの時点からの駅名の位置になります。
+          右の地図で駅名・路線記号(路線の両端に出る記号)をドラッグすると、このイベントの時点からの位置になります。
           前からある駅を動かした場合、再生時はこのイベントの始めに駅名が新しい位置へ移動します。
+          路線記号は、いったん消えてから新しい位置に出ます。
         </p>
       </div>
 
@@ -885,7 +919,30 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
                   {isSel && (
                     <div className="flex flex-wrap items-center gap-2 mt-1.5 pl-6" onClick={e => e.stopPropagation()}>
                       {/* このイベントでできる駅: 駅名・読みを編集できる(別座標の乗換駅は、相手の駅と駅名が共通) */}
-                      {arisesHere(id) && !linked && nameFields(id)}
+                      {arisesHere(id) && (!s?.linkedTo || s.ownName) && nameFields(id)}
+                      {/* 後からできた路線の駅: 結んだ先の駅の駅名を引き継ぐ。独自の駅名にすると、この駅の駅名も路線図に出る */}
+                      {arisesHere(id) && s?.linkedTo && (
+                        <label className="flex items-center gap-1.5 w-full text-xs text-slate-300">
+                          <input type="checkbox" checked={!!s.ownName}
+                            onChange={e => patchStation(id, { ownName: e.target.checked || undefined })} />
+                          独自の駅名を持つ
+                          {!s.ownName && <span className="text-slate-500 truncate">(オフ: 「{s.name}」を引き継ぎ、駅名は出さない)</span>}
+                        </label>
+                      )}
+                      {linked && (
+                        <div className="flex items-center gap-1 w-full">
+                          <span className="text-xs text-slate-400 mr-1">乗換駅の見た目</span>
+                          {([[undefined, 'まとめた印'], ['link', '黒縁の丸 + 黒線']] as const).map(([look, text]) => {
+                            const on = (groupOf(id).some(m => m.transferLook === 'link') ? 'link' : undefined) === look
+                            return (
+                              <button key={text} onClick={() => setTransferLook(id, look)} aria-pressed={on}
+                                className={`text-xs px-2 py-0.5 rounded ${on ? 'bg-blue-600 text-white font-medium' : 'bg-slate-600 text-slate-300 hover:text-white'}`}>
+                                {text}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
                       {(shared || linked) && (
                         <button
                           onClick={() => { setLinkingId(null); separateStation(id) }}
@@ -920,7 +977,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
           <p className="text-xs text-slate-500 mt-2 leading-relaxed">
             右の地図で、この路線の上をクリックするとその位置(両端の駅の間)に駅を追加し、
             それ以外の場所をクリックすると終点の先に駅を追加します。駅はドラッグで移動、一覧の ✕ で削除できます。
-            駅を選ぶと、このイベントでできる駅の駅名・読みの編集や、乗換駅の「分離」(他路線の駅を動かさずに、この路線の駅だけ動かせるようにする)や
+            乗換駅の駅名は、最初にできた路線の駅で決めます(後からできた路線の駅は引き継ぎます。「独自の駅名を持つ」で路線ごとの駅名も出せます)。
+            駅を選ぶと、このイベントでできる駅の駅名・読みの編集や、乗換駅の見た目の切り替え、乗換駅の「分離」(他路線の駅を動かさずに、この路線の駅だけ動かせるようにする)や
             「別座標の乗換駅にする」が使えます。変更は「保存」で反映されます。
           </p>
         </div>

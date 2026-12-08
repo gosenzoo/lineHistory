@@ -8,6 +8,12 @@ export interface Station {
   // 別の座標にある駅と「同じ駅」として扱う場合の、相手の駅 ID。
   // 路線ごとに乗り入れる座標が違う乗換駅になり、両方の座標をつないだ大きな乗換駅アイコンで描く
   linkedTo?: string
+  // 同じ駅として扱う駅(linkedTo で結んだ駅)は、ふつう結んだ先の大元の駅の駅名を引き継ぎ、自分の駅名は出さない。
+  // true なら、この駅だけの駅名を持ち、路線図にも出す
+  ownName?: boolean
+  // 乗換駅の見た目。'link' = 駅ごとの丸を黒く縁取り、結んだ駅どうしを黒い線でつなぐ。
+  // 未指定 = 1つにまとめた印(角丸の四角形)。同じ乗換駅の駅には同じ値を入れる
+  transferLook?: 'link'
   // 休止中か。保存はせず、その時点までの「駅の変更」イベントから求める(stationsAt)
   suspended?: boolean
   x: number
@@ -45,6 +51,9 @@ interface BaseEvent {
   // このイベントで決める駅名ラベルの位置(駅ID → 既定の位置からのずらし量。路線スケール 1 のときの値)。
   // 駅ができるイベントで最初の位置を決め、以降は動かすイベントだけが持つ
   labelOffsets?: Record<string, { dx: number; dy: number }>
+  // このイベントで決める路線記号の位置(「路線ID|start」「路線ID|end」→ 既定の位置からのずらし量。路線スケール 1 のときの値)。
+  // start = 路線の始点側の端、end = 終点側の端。以降のイベントで動かすまで、この位置になる
+  badgeOffsets?: Record<string, { dx: number; dy: number }>
   // このイベントで動かす駅の移動先(駅ID → 新しい座標)。前からある駅が対象で、以降はこの座標になる。
   // 再生時は、イベント本体のアニメーションの前に、元の位置から新しい位置へ動く
   stationMoves?: Record<string, { x: number; y: number }>
@@ -185,6 +194,16 @@ export interface LineRepaintEvent extends BaseEvent {
   takeovers: Takeover[]
 }
 
+// 路線名の変更: 路線 lineId(分かれた区間も含む)の路線名・路線記号・路線色を、この時点から変える。
+// 指定した項目だけが変わる(badge は '' で「路線名の先頭1文字」に戻す)
+export interface LineRenameEvent extends BaseEvent {
+  type: 'line_rename'
+  lineId: string
+  name?: string
+  badge?: string
+  color?: string
+}
+
 // 路線のイベント(同時に行う駅の操作 stationOps を持てる)
 export type LineEvent = LineOpenEvent | LineExtendEvent | LineCloseEvent | SectionCloseEvent | LineStyleChangeEvent
 
@@ -199,6 +218,7 @@ export type RailwayEvent =
   | LineStyleChangeEvent
   | SectionReplaceEvent
   | LineRepaintEvent
+  | LineRenameEvent
 
 // 路線タイプ:
 //   normal    = 通常の塗りつぶし線

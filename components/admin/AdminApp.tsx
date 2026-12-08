@@ -27,6 +27,7 @@ const TYPE_BADGE: Record<string, { label: string; cls: string }> = {
   line_style_change: { label: 'タイプ変更', cls: 'bg-amber-900 text-amber-200' },
   section_replace: { label: '区間改編',  cls: 'bg-purple-800 text-purple-200' },
   line_repaint:    { label: '塗り替え',  cls: 'bg-fuchsia-900 text-fuchsia-200' },
+  line_rename:     { label: '路線名変更', cls: 'bg-indigo-900 text-indigo-200' },
 }
 
 type LeftTab    = 'events' | 'lines' | 'stations' | 'canvas'
@@ -587,6 +588,10 @@ export default function AdminApp() {
                           <div className="flex items-center gap-2 mb-1">
                             <span className="text-slate-400 font-mono text-xs">{ev.date}</span>
                             <span className={`text-xs px-1.5 py-0.5 rounded ${badge.cls}`}>{badge.label}</span>
+                            {/* 同じ日付・順番のイベントは、再生時に同時に起こる */}
+                            {sortedEvents.some(x => x.id !== ev.id && x.date === ev.date && x.orderIndex === ev.orderIndex) && (
+                              <span className="text-xs px-1.5 py-0.5 rounded bg-slate-700 text-slate-300" title="同じ印のついた前後のイベントと、同時に起こります">同時</span>
+                            )}
                           </div>
                           <p className="text-sm text-slate-300 leading-snug">{ev.label}</p>
                         </div>

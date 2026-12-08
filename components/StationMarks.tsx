@@ -4,6 +4,7 @@ import {
 } from '@/lib/mapStyle'
 import type { LineRun } from '@/lib/geometry'
 import { type StationUnit, transferShape, roundedRectPath } from '@/lib/stationGroups'
+import { badgeWidth } from '@/lib/badges'
 
 // 色の切り替え(営業 ⇄ 休止)をなめらかにする
 const COLOR_FADE = { transition: 'fill 0.4s' } as const
@@ -27,6 +28,7 @@ export function TransferMark({ unit, stationMap, style, suspended = false }: {
   suspended?: boolean   // 休止駅: 中を灰色で塗る
 }) {
   const gradId = `tg${useId().replace(/[^a-zA-Z0-9]/g, '')}`
+  if (unit.look === 'link') return <LinkedTransferMark unit={unit} stationMap={stationMap} style={style} suspended={suspended} />
   const shape = transferShape(unit, stationMap, style.transferR)
   if (!shape) return null
   const d = roundedRectPath(shape.halfLen, shape.halfWid, style.transferR * 0.5)
@@ -46,6 +48,37 @@ export function TransferMark({ unit, stationMap, style, suspended = false }: {
       {/* 外枠。上辺の中央から時計回りに描けるよう、pathLength=1 で一周を 1 として扱う */}
       <path data-transfer-ring d={d} fill="none" stroke={TRANSFER_STROKE} strokeWidth={style.transferStroke}
         strokeLinejoin="round" pathLength={1} />
+    </g>
+  )
+}
+
+// 乗換駅のもう1つの見た目: 駅ごとの丸を黒く縁取り、結んだ駅どうしを黒い線でつなぐ。
+// 目印は TransferMark と同じ(中の色と黒線がフェードインし、黒い縁取りが順に描かれる)
+function LinkedTransferMark({ unit, stationMap, style, suspended }: {
+  unit: StationUnit
+  stationMap: Map<string, { id: string; x: number; y: number }>
+  style: MapStyle
+  suspended: boolean
+}) {
+  const sw = style.transferStroke * 0.8          // 黒い縁取りの太さ
+  const r = style.transferR - sw / 2             // 縁取りの中心線の半径
+  const pts = unit.memberIds.map((id, i) => ({ p: stationMap.get(id), color: unit.memberColors[i] }))
+    .filter((m): m is { p: { id: string; x: number; y: number }; color: string } => !!m.p)
+  const ring = pts.map(({ p }) =>
+    `M ${p.x} ${p.y - r} A ${r} ${r} 0 1 1 ${p.x} ${p.y + r} A ${r} ${r} 0 1 1 ${p.x} ${p.y - r} Z`).join(' ')
+  return (
+    <g data-transfer data-members={unit.memberIds.join(' ')}>
+      <g data-transfer-fill>
+        {unit.links.map(([a, b]) => {
+          const pa = stationMap.get(a), pb = stationMap.get(b)
+          return pa && pb && (pa.x !== pb.x || pa.y !== pb.y)
+            ? <line key={`${a}-${b}`} x1={pa.x} y1={pa.y} x2={pb.x} y2={pb.y}
+                stroke={TRANSFER_STROKE} strokeWidth={style.transferStroke * 1.3} strokeLinecap="round" />
+            : null
+        })}
+        {pts.map(({ p, color }) => <circle key={p.id} cx={p.x} cy={p.y} r={r} fill={suspended ? SUSPENDED_COLOR : color} />)}
+      </g>
+      <path data-transfer-ring d={ring} fill="none" stroke={TRANSFER_STROKE} strokeWidth={sw} pathLength={1} />
     </g>
   )
 }
@@ -133,6 +166,22 @@ export function LineStroke({ runs, color, style, opacity = 1 }: {
       {runs.flatMap(run => runLayers(run, color, style)).map((l, i) => (
         <LayerPath key={i} layer={l} />
       ))}
+    </g>
+  )
+}
+
+// 路線図の上に出す路線記号(角丸の四角に路線色、白い文字)
+export function MapLineBadge({ x, y, text, color, size }: { x: number; y: number; text: string; color: string; size: number }) {
+  const w = badgeWidth(text, size)
+  const n = [...text].length
+  return (
+    <g>
+      <rect x={x - w / 2} y={y - size / 2} width={w} height={size} rx={size * 0.22}
+        fill={color} stroke="#ffffff" strokeWidth={size * 0.1} />
+      <text x={x} y={y} textAnchor="middle" dominantBaseline="central"
+        fontSize={size * (n >= 3 ? 0.56 : 0.7)} fontWeight={700} fill="#ffffff" style={{ userSelect: 'none' }}>
+        {text}
+      </text>
     </g>
   )
 }

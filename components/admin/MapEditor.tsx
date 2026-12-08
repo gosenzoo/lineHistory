@@ -17,6 +17,7 @@ export interface PendingStation {
   reading?: string
   labelOffset?: { dx: number; dy: number }
   linkedTo?: string   // 同じ駅として扱う既存の駅(座標違いの乗換駅)
+  transferLook?: 'link'   // 乗換駅の見た目(結んだ相手に合わせる)
   suspended?: boolean
   x: number
   y: number

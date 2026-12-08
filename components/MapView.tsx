@@ -5,7 +5,8 @@ import type { MapState, Station, LineGeometry, LineSegmentGeometry, Waypoint, Ba
 import { buildLinePoints, linePath, lineRuns, segmentTangents } from '@/lib/geometry'
 import { type AnimParams, DEFAULT_PARAMS } from '@/lib/params'
 import BackgroundImages from './BackgroundImages'
-import { StationDot, StationLabel, TransferMarks, TransferMark, LayerPath } from './StationMarks'
+import { StationDot, StationLabel, TransferMarks, TransferMark, LayerPath, MapLineBadge } from './StationMarks'
+import { mapBadges, type MapBadge, type BadgeEnd } from '@/lib/badges'
 import { getMapStyle, runLayers, type StrokeLayer } from '@/lib/mapStyle'
 import { stationUnits, makeGroupKey, type StationUnit } from '@/lib/stationGroups'
 
@@ -100,6 +101,9 @@ function scaleTransform(x: number, y: number, s: number): string {
 
 const LABEL_MOVE_MS = 700   // 駅名の位置の移動にかける時間
 const FADE_MS = 900         // 一括の塗り替えで、元の路線の区間が消えていくのにかける時間
+const SWAP_OUTLINE_MS = 450 // 一括の塗り替えで、区間の縁取りが出る・消えるのにかける時間
+const BADGE_MS = 350        // 路線記号が出現するのにかける時間
+const BADGE_OUT_MS = 250    // 路線記号が消えるのにかける時間
 
 // ── 線や駅の移動: 元の位置・形から、新しい位置・形へ少しずつ動かした状態を作る ─────────
 
@@ -353,6 +357,10 @@ interface Props {
   styleChanges?: StyleChangeHint[]
   // 今回の変化に含まれる「区間の置き換え(塗り替え)」
   sectionSwaps?: SectionSwapHint[]
+  // 今回の変化に含まれる「路線名の変更」の対象の路線。路線全体を縁取って見せ、色が変わるなら縁取っている間に変える
+  lineRenames?: string[]
+  // 路線記号の位置(「路線ID|start」「路線ID|end」→ 既定の位置からのずらし量)
+  badgeOffsets?: Record<string, { dx: number; dy: number }>
   // カメラ: follow = 動いている場所を拡大して追跡 / overview = 全体表示のまま
   cameraMode?: CameraMode
   // 速さ・時間などの調整値(省略時は既定値)
@@ -384,7 +392,7 @@ export interface SectionCloseHint {
 
 export default function MapView({
   stations: stationsNow, mapState, geometries: geometriesNow, backgrounds, canvas, styleScale, animated = false, onAnimationsDone, showMinimap = false,
-  sectionCloses, styleChanges, sectionSwaps, cameraMode = 'follow', animParams,
+  sectionCloses, styleChanges, sectionSwaps, lineRenames, badgeOffsets, cameraMode = 'follow', animParams,
 }: Props) {
   const st = getMapStyle(styleScale)
   const P = animParams ?? DEFAULT_PARAMS
@@ -398,6 +406,8 @@ export default function MapView({
     ? lerpGeometries(geometriesNow, morph.geos, morph.t, id => morph.from.get(id), id => stationsNow.find(s => s.id === id))
     : geometriesNow
   const stationMap = new Map(stations.map(s => [s.id, s]))
+  // 路線記号(路線の両端のそばに出す)
+  const badges = mapBadges(mapState.activeLines, stationMap, geometries, badgeOffsets ?? {}, st.scale)
 
   const pathRefs         = useRef<Map<string, SVGPathElement>>(new Map())
   const runRefs          = useRef<Map<string, Map<number, SVGPathElement>>>(new Map())   // lineId → 枠線の白抜き区間
@@ -433,6 +443,13 @@ export default function MapView({
   const onDoneRef     = useRef(onAnimationsDone)
 
   const [closingLines, setClosingLines] = useState<ClosingLine[]>([])
+  // 路線記号: 出現を待っている(出現中の)記号と、消えていく古い記号
+  const badgeRefs      = useRef<Map<string, SVGGElement>>(new Map())
+  const prevBadgesRef  = useRef<Map<string, MapBadge>>(new Map())
+  const badgeAnimRef   = useRef<Map<string, { lineId: string; end: BadgeEnd; started: boolean; startTime: number }>>(new Map())
+  // swap = 一括の塗り替え・路線名の変更で入れ替わる記号(色の切り替えに合わせて消す)
+  const badgeGhostRef  = useRef<Map<string, { createdAt: number; swap: boolean }>>(new Map())
+  const [badgeGhosts, setBadgeGhosts] = useState<(MapBadge & { id: string })[]>([])
   const [transferGhosts, setTransferGhosts] = useState<TransferGhost[]>([])
   // 廃駅のアニメーション中、まだ描いておく駅(今の路線図にはもう無い)
   const [leavingStations, setLeavingStations] = useState<{ id: string; color: string }[]>([])
@@ -450,6 +467,18 @@ export default function MapView({
 
   useEffect(() => { onDoneRef.current = onAnimationsDone })
   useLayoutEffect(() => { cameraModeRef.current = cameraMode })
+
+  // 路線記号の出現の進み具合(0 = 見えない → 1 = 出現し終わった)。少し小さい状態から、広がりながら濃くなる
+  function setBadgeT(key: string, t: number) {
+    const el = badgeRefs.current.get(key)
+    if (!el) return
+    if (t >= 1) { el.style.opacity = ''; el.removeAttribute('transform'); return }
+    const u = Math.max(0, t)
+    const k = 0.5 + 0.5 * (1 - (1 - u) ** 3)
+    const cx = Number(el.dataset.cx), cy = Number(el.dataset.cy)
+    el.style.opacity = String(u)
+    el.setAttribute('transform', `translate(${cx} ${cy}) scale(${k}) translate(${-cx} ${-cy})`)
+  }
 
   function setRef<K>(map: Map<K, SVGPathElement>, key: K, el: SVGPathElement | null) {
     if (el) map.set(key, el); else map.delete(key)
@@ -870,12 +899,18 @@ export default function MapView({
 
         // ── Completion ────────────────────────────────────────────────────────
         if (elapsed >= TOTAL_MS) {
-          if (pathEl) {
-            if (anim.reversed) pathEl.setAttribute('d', anim.forwardPathD)
-            pathEl.style.strokeDasharray  = ''
-            pathEl.style.strokeDashoffset = ''
+          if (ghost) {
+            // 消えていく線は、このあと描画対象から外れる。外れるまでの間に線の全体がもう一度見えてしまわないよう、
+            // 描画範囲は戻さずに隠したままにする
+            for (const el of runEls?.values() ?? []) el.style.visibility = 'hidden'
+          } else {
+            if (pathEl) {
+              if (anim.reversed) pathEl.setAttribute('d', anim.forwardPathD)
+              pathEl.style.strokeDasharray  = ''
+              pathEl.style.strokeDashoffset = ''
+            }
+            clearRuns(runEls)
           }
-          clearRuns(runEls)
           if (ghost) {
             // remove ghost (消える駅も一緒に描画対象から外れる)
             setClosingLines(prev => prev.filter(cl => cl.animId !== elemId))
@@ -913,24 +948,79 @@ export default function MapView({
         }
       }
 
-      // ── 一括の塗り替え: 元の路線の区間を、新しい線の上でだんだん薄くして消す ──────────
-      for (const [id, fa] of fadeRef.current) {
-        if (!fa.started && !tryStart(fa, center, 1)) {
+      // ── 一括の塗り替え: 区間を縁取る → 元の路線の区間を、新しい線の上でだんだん薄くして消す → 縁取りを消す ──
+      // 同時に塗り替える区間は、すべて同じタイミングで進める
+      // 色の切り替えの進み具合(一括の塗り替え・路線名の変更が無ければ null)
+      let swapPhase: number | null = fadeRef.current.size > 0 ? 0 : null
+      const lead = fadeRef.current.values().next().value
+      if (lead) {
+        if (!lead.started && !tryStart(lead, center, 1)) {
           targets.push(center)
           zTarget = 1
           anyActive = true
           anyWaiting = true
-          continue
+        } else {
+          const clamp = (v: number) => Math.max(0, Math.min(1, v))
+          const el = now - lead.startTime
+          const tIn = clamp(el / SWAP_OUTLINE_MS)
+          const t = clamp((el - SWAP_OUTLINE_MS) / FADE_MS)
+          const tOut = clamp((el - SWAP_OUTLINE_MS - FADE_MS) / SWAP_OUTLINE_MS)
+          const outline = String(tIn * (1 - tOut))
+          swapPhase = t
+          const root = cameraGroupRef.current
+          for (const [id, fa] of fadeRef.current) {
+            fa.started = true
+            fa.startTime = lead.startTime
+            for (const g of root?.querySelectorAll<SVGGElement>(`[data-swap-outline="${id}"]`) ?? []) g.style.opacity = outline
+            // 元の線と、元の駅の見た目を一緒に薄くし、新しい乗換駅の印を出す
+            for (const g of root?.querySelectorAll<SVGGElement>(`[data-closing="${id}"]`) ?? []) g.style.opacity = String(1 - t)
+            for (const sid of fa.upgrades ?? []) setTransferT(sid, t)
+          }
+          if (tOut >= 1) {
+            const ids = new Set(fadeRef.current.keys())
+            fadeRef.current = new Map()
+            setClosingLines(prev => prev.filter(cl => !ids.has(cl.animId)))
+          } else anyActive = true
         }
-        const t = (now - fa.startTime) / FADE_MS
-        // 元の線と、元の駅の見た目を一緒に薄くし、新しい乗換駅の印を出す
-        for (const el of cameraGroupRef.current?.querySelectorAll<SVGGElement>(`[data-closing="${id}"]`) ?? []) {
-          el.style.opacity = String(Math.max(0, 1 - t))
+      }
+
+      // ── 路線記号: 線の先端が端の駅に届く瞬間に、ちょうど出現し終わる ──────────
+      const erasing = [...lineAnimRef.current.values()].some(a => a.kind === 'close')
+      for (const [key, ba] of badgeAnimRef.current) {
+        anyActive = true
+        if (!ba.started) {
+          const la = lineAnimRef.current.get(ba.lineId)
+          if (la && (la.kind === 'open' || la.kind === 'extend')) {
+            // 伸びていく線: 先端が向かう側の端の記号は、届く BADGE_MS 前から出し始める。
+            // 反対側(線が出ていく側)の記号は、線が動き出すときに出す
+            if (!la.started) continue
+            const tp = tips.get(ba.lineId)
+            const forward = (tp?.dir ?? 1) > 0
+            if (ba.end === (forward !== la.reversed ? 'end' : 'start')) {
+              const at = tp?.ahead ? tp.ahead(BADGE_MS) : tp?.tip ?? 0
+              if (forward ? at < la.totalLength - TIP_REACH_EPS : at > TIP_REACH_EPS) continue
+            }
+          } else if (swapPhase !== null) {
+            // 一括の塗り替え・路線名の変更: 色の切り替えに合わせて出す
+            setBadgeT(key, swapPhase)
+            if (swapPhase >= 1) badgeAnimRef.current.delete(key)
+            continue
+          } else if (erasing) continue   // 線が消え終わってから出す
+          ba.started = true
+          ba.startTime = now
         }
-        for (const sid of fa.upgrades ?? []) setTransferT(sid, t)
+        const t = (now - ba.startTime) / BADGE_MS
+        setBadgeT(key, t)
+        if (t >= 1) badgeAnimRef.current.delete(key)
+      }
+      // 消えていく古い路線記号(線が伸びる・消える前に、先に消える)
+      for (const [id, g] of badgeGhostRef.current) {
+        const t = g.swap ? swapPhase ?? 1 : (now - g.createdAt) / BADGE_OUT_MS
+        const el = cameraGroupRef.current?.querySelector<SVGGElement>(`[data-badge-ghost="${id.replace(/["\\]/g, '\\$&')}"]`)
+        if (el) el.style.opacity = String(Math.max(0, 1 - t))
         if (t >= 1) {
-          fadeRef.current.delete(id)
-          setClosingLines(prev => prev.filter(cl => cl.animId !== id))
+          badgeGhostRef.current.delete(id)
+          setBadgeGhosts(prev => prev.filter(x => x.id !== id))
         } else anyActive = true
       }
 
@@ -1060,6 +1150,7 @@ export default function MapView({
     const currentNames = new Map(stations.filter(s => currentStationIds.has(s.id))
       .map(s => [s.id, { name: s.name, reading: s.reading, suspended: !!s.suspended } as StationShown]))
     const prevGeometries = prevGeometriesRef.current
+    const prevBadges = prevBadgesRef.current
     // 乗換駅のまとまりと、その構成(どの駅で成り立っているか)
     const su = stationUnits(stations, mapState.activeLines)
     const unitSig = new Map(su.units.map(u => [u.key, u.isTransfer ? `${u.memberIds.join('|')}#${u.colors.join('|')}` : '']))
@@ -1075,6 +1166,7 @@ export default function MapView({
       prevNamesRef.current      = currentNames
       prevUnitSigRef.current    = unitSig
       prevGeometriesRef.current = geometriesNow
+      prevBadgesRef.current     = new Map(badges.map(b => [b.key, b]))
     }
 
     if (!animated) {
@@ -1108,6 +1200,10 @@ export default function MapView({
       setClosingLines([])
       for (const fa of fadeRef.current.values()) for (const sid of fa.upgrades ?? []) setTransferT(sid, 1)
       fadeRef.current = new Map()
+      for (const key of badgeAnimRef.current.keys()) setBadgeT(key, 1)
+      badgeAnimRef.current = new Map()
+      badgeGhostRef.current = new Map()
+      setBadgeGhosts([])
       overviewFitRef.current = null
       morphRef.current = null
       setMorph(null)
@@ -1219,6 +1315,10 @@ export default function MapView({
         const ids = mapState.activeLines.find(al => al.line.id === sc.lineId)?.stationIds ?? []
         const i = ids.indexOf(sc.fromStationId), j = ids.indexOf(sc.toStationId)
         if (i !== -1 && j !== -1) for (const sid of ids.slice(Math.min(i, j), Math.max(i, j) + 1)) add(sid)
+      }
+      // 路線名の変更: 路線の全区間
+      for (const al of mapState.activeLines) {
+        if (lineRenames?.includes(al.line.id)) addPairs(al.stationIds, undefined, geometriesNow.find(g => g.lineId === al.line.id))
       }
       for (const sid of newStationIds) add(sid)
       for (const sid of prevStationIdsRef.current) if (!currentStationIds.has(sid)) add(sid)
@@ -1446,14 +1546,34 @@ export default function MapView({
     // ── 区間の置き換え(塗り替え): 元の路線から外れた区間の線を、しばらく残しておく ──────
     // なぞる場合: 置き換える路線が上をなぞって伸び終わるまで、その下に出しておく
     // 一括の場合: 新しい線の上に重ねて、だんだん薄くして消す
+    // 一括の塗り替えは、元の路線ごとにまとめる。同じ路線の複数の区間を同時に塗り替えると、
+    // 2つ目からは、同じ変化の中でできた「残り側の路線」の区間として伝わってくるので、元の路線までたどる
+    const tailOwner = new Map(swaps.flatMap(sw => (sw.tailLineId ? [[sw.tailLineId, sw.lineId] as const] : [])))
+    const swapSource = (id: string) => {
+      for (let n = 0; n < 50 && !prevLinesRef.current.has(id) && tailOwner.has(id); n++) id = tailOwner.get(id)!
+      return id
+    }
+    const swapGroups: { lineId: string; own: Set<string>; by: string[]; instant: boolean }[] = []
     for (const sw of swaps) {
+      const lineId = sw.instant ? swapSource(sw.lineId) : sw.lineId
+      let g = sw.instant ? swapGroups.find(x => x.instant && x.lineId === lineId) : undefined
+      if (!g) { g = { lineId, own: new Set([lineId]), by: [], instant: !!sw.instant }; swapGroups.push(g) }
+      g.own.add(sw.lineId)
+      if (sw.tailLineId) g.own.add(sw.tailLineId)
+      g.by.push(sw.byLineId)
+    }
+    // 路線名の変更: 路線の全区間を、同じ路線の新しい見た目へ切り替える
+    for (const id of lineRenames ?? []) {
+      if (prevLinesRef.current.has(id) && !lineAnimRef.current.has(id)) swapGroups.push({ lineId: id, own: new Set(), by: [id], instant: true })
+    }
+    for (const sw of swapGroups) {
       const prev = prevLinesRef.current.get(sw.lineId)
       if (!prev) continue
-      if (!sw.instant && lineAnimRef.current.get(sw.byLineId)?.createdAt !== now) continue   // なぞる線が無ければ、すぐ切り替える
+      if (!sw.instant && lineAnimRef.current.get(sw.by[0])?.createdAt !== now) continue   // なぞる線が無ければ、すぐ切り替える
       const linkKey = (a: string, b: string) => `${a}|${b}`
       const kept = new Set<string>()
       for (const al of mapState.activeLines) {
-        if (al.line.id !== sw.lineId && al.line.id !== sw.tailLineId) continue
+        if (!sw.own.has(al.line.id)) continue
         for (let k = 0; k < al.stationIds.length - 1; k++) kept.add(linkKey(al.stationIds[k], al.stationIds[k + 1]))
       }
       const ids = prev.stationIds
@@ -1461,7 +1581,7 @@ export default function MapView({
       const gone = (k: number) => !kept.has(linkKey(ids[k], ids[k + 1]))
       // 一括の塗り替えで乗換駅になる(印が変わる)駅: 新しい印は隠しておき、元の線が消えるのに合わせて出す
       const upgrades = sw.instant
-        ? [...upgradesOn(mapState.activeLines.find(al => al.line.id === sw.byLineId)?.stationIds ?? [])] : []
+        ? [...upgradesOn(mapState.activeLines.filter(al => sw.by.includes(al.line.id)).flatMap(al => al.stationIds))] : []
       for (const sid of upgrades) setTransferT(sid, 0)
       let k = 0
       while (k < ids.length - 1) {
@@ -1496,7 +1616,7 @@ export default function MapView({
             pathD: linePath(pts, st.scale),
             layers: lineRuns(pts, st.scale).flatMap(r => runLayers(r, prev.color, st)),
             stationIds: [], pathStationIds: sectionIds, oldDots, oldUnits,
-            ...(sw.instant ? { fade: true } : { holdFor: sw.byLineId }),
+            ...(sw.instant ? { fade: true } : { holdFor: sw.by[0] }),
           })
           if (sw.instant) fadeRef.current.set(animId, { started: false, createdAt: now, startTime: 0, upgrades })
         }
@@ -1724,8 +1844,27 @@ export default function MapView({
     remember()
     syncMinimap()
 
+    // ── 路線記号: 新しくできた・位置や見た目が変わった記号は、いったん隠して出現させる。古い記号は先に消す ──
+    {
+      const swapStep = fadeRef.current.size > 0
+      const ghosts: (MapBadge & { id: string })[] = []
+      for (const b of badges) {
+        if (prevBadges.get(b.key)?.sig === b.sig) continue
+        badgeAnimRef.current.set(b.key, { lineId: b.lineId, end: b.end, started: false, startTime: 0 })
+        setBadgeT(b.key, 0)
+      }
+      for (const [key, before] of prevBadges) {
+        if (badges.find(b => b.key === key)?.sig === before.sig) continue
+        const id = `${key}@${Math.round(now)}`
+        badgeGhostRef.current.set(id, { createdAt: now, swap: swapStep && !lineAnimRef.current.has(before.lineId) })
+        ghosts.push({ ...before, id })
+      }
+      if (ghosts.length > 0) setBadgeGhosts(prev => [...prev, ...ghosts])
+    }
+
     const busy = () => lineAnimRef.current.size > 0 || labelAnimRef.current.size > 0 || dotAnimRef.current.size > 0
       || labelMoveRef.current.size > 0 || !!morphRef.current || fadeRef.current.size > 0
+      || badgeAnimRef.current.size > 0 || badgeGhostRef.current.size > 0
     if (busy()) runRaf()
     else if (newClosingLines.length === 0) {
       // 動かすものが何もない → すぐ完了を知らせる
@@ -1858,6 +1997,7 @@ export default function MapView({
     if (su.unitOf(sid)) return su.showsLabel(sid)
     const key = groupKeyOf(sid)
     const group = visibleStations.filter(x => groupKeyOf(x.id) === key)
+    if (stationMap.get(sid)?.ownName) return true
     if (group.some(x => mapState.activeStationIds.has(x.id))) return false
     return (group.find(x => x.id === key) ?? group[0])?.id === sid
   }
@@ -1901,6 +2041,14 @@ export default function MapView({
           </g>
         ))}
 
+        {/* 一括の塗り替え: 塗り替える区間の縁取り(線の下に敷く。はじめは見えない) */}
+        {closingLines.filter(cl => cl.fade).map(cl => (
+          <g key={`ol-${cl.animId}`} data-swap-outline={cl.animId} opacity={0} fill="none" strokeLinecap="round" strokeLinejoin="round">
+            <path d={cl.pathD} stroke="#fde047" strokeOpacity={0.7} strokeWidth={st.lineWidth * 2.7} />
+            <path d={cl.pathD} stroke="#0f172a" strokeWidth={st.lineWidth * 1.7} />
+          </g>
+        ))}
+
         {/* Active lines */}
         {mapState.activeLines.map(({ line, stationIds }) => {
           const geo = geometries.find(g => g.lineId === line.id)
@@ -1926,6 +2074,10 @@ export default function MapView({
             <path
               ref={el => setRef(closingPathRefs.current, cl.animId, el)}
               d={cl.pathD} fill="none" stroke="none" />
+            {/* 一括の塗り替え: 下にある新しい線の色が、縁からにじんで見えないよう、元の色でわずかに太く覆う */}
+            {cl.fade && (
+              <path d={cl.pathD} fill="none" stroke={cl.color} strokeWidth={st.lineWidth * 1.14} strokeLinecap="round" strokeLinejoin="round" />
+            )}
             {cl.layers.map((l, i) => (
               <LayerPath key={i} layer={l} pathRef={el => setRunRef(closingRunRefs.current, cl.animId, i, el)} />
             ))}
@@ -1959,7 +2111,9 @@ export default function MapView({
           <g key={`old-${cl.animId}`} data-closing={cl.fade ? cl.animId : undefined} style={{ pointerEvents: 'none' }}>
             {cl.oldDots!.map(d => (
               <g key={d.sid} data-old-dot={cl.holdFor} data-sid={d.sid}>
-                <StationDot x={d.x} y={d.y} color={d.color} style={st} suspended={isSuspended(d.sid)} />
+                <StationDot x={d.x} y={d.y} color={d.color} suspended={isSuspended(d.sid)}
+                  // 一括の塗り替えでは、下にある新しい色の丸が縁からにじまないよう、わずかに大きくする
+                  style={cl.fade ? { ...st, stationR: st.stationR + st.lineWidth * 0.05 } : st} />
               </g>
             ))}
           </g>
@@ -1979,6 +2133,18 @@ export default function MapView({
             {cl.oldUnits!.map(u => (
               <TransferMark key={u.key} unit={u} stationMap={stationMap} style={st} suspended={isSuspended(u.labelStationId)} />
             ))}
+          </g>
+        ))}
+        {/* 路線記号(路線の両端のそば)。消えていく古い記号を下に、今の記号を上に描く */}
+        {badgeGhosts.map(g => (
+          <g key={g.id} data-badge-ghost={g.id} style={{ pointerEvents: 'none' }}>
+            <MapLineBadge x={g.x} y={g.y} text={g.text} color={g.color} size={g.size} />
+          </g>
+        ))}
+        {badges.map(b => (
+          <g key={b.key} data-cx={b.x} data-cy={b.y} style={{ pointerEvents: 'none' }}
+            ref={el => { if (el) badgeRefs.current.set(b.key, el); else badgeRefs.current.delete(b.key) }}>
+            <MapLineBadge x={b.x} y={b.y} text={b.text} color={b.color} size={b.size} />
           </g>
         ))}
         {/* 廃止で解除される乗換駅の、古い印(消去の先端が来たら消える)。新しい印より後に描く */}

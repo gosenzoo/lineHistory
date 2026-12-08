@@ -5,7 +5,7 @@ import { stationOpenItems, withOpenItems, stationChangeItems, withChangeItems, i
 // イベントが関わる路線(対象・新設のどちらも)
 export function eventLineIds(e: RailwayEvent): string[] {
   switch (e.type) {
-    case 'line_close': case 'line_style_change':
+    case 'line_close': case 'line_style_change': case 'line_rename':
       return [e.lineId]
     case 'line_open': case 'line_extend': case 'line_repaint':
       // 区間を置き換えた元の路線と、その残り側の路線も含む
@@ -43,6 +43,7 @@ function ownStationIds(e: RailwayEvent): string[] {
     case 'section_replace':
       return e.newLines.flatMap(n => n.stationIds)
     case 'line_close':
+    case 'line_rename':
     case 'station_change':     // 駅の変更だけでは駅を残さない(路線から外れた駅は消してよい)
     case 'line_style_change':  // 区間の両端の駅は、その路線の開業・延伸などが持っている
       return []
@@ -88,12 +89,13 @@ function relink(all: Station[], kept: Station[]): Station[] {
   if (!kept.some(s => s.linkedTo && !keptIds.has(s.linkedTo))) return kept
   const keyOf = makeGroupKey(all)
   const head = new Map<string, string>()   // まとまり → 残った駅のうち先頭の駅
-  for (const s of kept) if (!head.has(keyOf(s.id))) head.set(keyOf(s.id), s.id)
+  // 新しい大元は、独自の駅名を持たない駅(大元の駅名を引き継いでいる駅)を優先する
+  for (const s of [...kept.filter(x => !x.ownName), ...kept]) if (!head.has(keyOf(s.id))) head.set(keyOf(s.id), s.id)
   return kept.map(s => {
     const key = keyOf(s.id)
     if (keptIds.has(key)) return s   // つなぎ先の大元は残っている
     const h = head.get(key)!
-    return { ...s, linkedTo: h === s.id ? undefined : h }
+    return h === s.id ? { ...s, linkedTo: undefined, ownName: undefined } : { ...s, linkedTo: h }
   })
 }
 
@@ -101,7 +103,7 @@ function relink(all: Station[], kept: Station[]): Station[] {
 export function targetsLine(e: RailwayEvent, lineIds: Set<string>): boolean {
   switch (e.type) {
     case 'line_open': case 'line_extend': case 'line_close': case 'station_open': case 'section_close':
-    case 'line_style_change':
+    case 'line_style_change': case 'line_rename':
       return lineIds.has(e.lineId)
     case 'section_replace':
       return lineIds.has(e.oldLineId)

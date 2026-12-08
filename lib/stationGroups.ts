@@ -1,6 +1,6 @@
 // 駅のまとまり(同じ駅として扱う駅どうし)と、乗換駅アイコンの形
 
-interface StationLike { id: string; x: number; y: number; linkedTo?: string }
+interface StationLike { id: string; x: number; y: number; linkedTo?: string; ownName?: boolean; transferLook?: 'link' }
 interface ActiveLineLike { line: { color: string }; stationIds: string[] }
 
 // 駅 id → まとまりの代表 id(linkedTo をたどった先)。相手が無くなっていれば自分自身
@@ -23,6 +23,22 @@ export function makeGroupKey(stations: { id: string; linkedTo?: string }[]): (id
   }
 }
 
+// 同じ駅として扱う駅の駅名を、結んだ先の大元の駅(最初にできた駅)にそろえる。独自の駅名を持つ駅(ownName)はそのまま
+export function syncLinkedNames<T extends { id: string; name: string; reading?: string; linkedTo?: string; ownName?: boolean }>(stations: T[]): T[] {
+  if (!stations.some(s => s.linkedTo)) return stations
+  const keyOf = makeGroupKey(stations)
+  const byId = new Map(stations.map(s => [s.id, s]))
+  let changed = false
+  const out = stations.map(s => {
+    if (!s.linkedTo || s.ownName) return s
+    const root = byId.get(keyOf(s.id))
+    if (!root || root.id === s.id || (root.name === s.name && root.reading === s.reading)) return s
+    changed = true
+    return { ...s, name: root.name, reading: root.reading }
+  })
+  return changed ? out : stations
+}
+
 // 駅のまとまり1つ(同じ駅として扱う、今ある駅の集まり)
 export interface StationUnit {
   key: string              // 代表の駅 id
@@ -30,6 +46,9 @@ export interface StationUnit {
   colors: string[]         // 通る路線の色(駅の並び順 → 路線の並び順)
   isTransfer: boolean      // 2路線以上が通る = 乗換駅
   labelStationId: string   // 駅名を出す駅(代表。代表に路線が無ければ先頭の駅)
+  memberColors: string[]   // memberIds と同じ並びの、それぞれの駅の路線の色
+  look: 'merged' | 'link'  // 乗換駅の見た目(1つにまとめた印 / 駅ごとの黒縁の丸を黒線で結ぶ)
+  links: [string, string][] // 黒線で結ぶ駅の組(乗換駅の設定で結んだ駅どうし)
 }
 
 export function stationUnits(stations: StationLike[], activeLines: ActiveLineLike[]) {
@@ -52,6 +71,7 @@ export function stationUnits(stations: StationLike[], activeLines: ActiveLineLik
     else members.set(key, [s.id])
   }
 
+  const byId = new Map(stations.map(s => [s.id, s]))
   const units: StationUnit[] = []
   const bySid = new Map<string, StationUnit>()
   for (const [key, memberIds] of members) {
@@ -64,10 +84,21 @@ export function stationUnits(stations: StationLike[], activeLines: ActiveLineLik
         colors.push(l.color)
       }
     }
+    // 結んだ相手が今は無い(廃止された)場合は、その先の、今ある駅と結ぶ
+    const links: [string, string][] = []
+    for (const sid of memberIds) {
+      let to = byId.get(sid)?.linkedTo
+      const seen = new Set([sid])
+      while (to && !seen.has(to) && !memberIds.includes(to)) { seen.add(to); to = byId.get(to)?.linkedTo }
+      if (to && !seen.has(to)) links.push([sid, to])
+    }
     const unit: StationUnit = {
       key, memberIds, colors,
       isTransfer: lineIdx.size >= 2,
       labelStationId: memberIds.includes(key) ? key : memberIds[0],
+      memberColors: memberIds.map(sid => linesAt.get(sid)?.[0]?.color ?? '#334155'),
+      look: memberIds.some(sid => byId.get(sid)?.transferLook === 'link') ? 'link' : 'merged',
+      links,
     }
     units.push(unit)
     for (const sid of memberIds) bySid.set(sid, unit)
@@ -79,7 +110,8 @@ export function stationUnits(stations: StationLike[], activeLines: ActiveLineLik
     // 乗換駅(またはその一部)か
     isTransfer: (sid: string) => bySid.get(sid)?.isTransfer ?? false,
     // この駅に駅名を出すか(まとまりの中では1駅だけ)
-    showsLabel: (sid: string) => { const u = bySid.get(sid); return !u || u.labelStationId === sid },
+    // 独自の駅名を持つ駅は、それとは別に自分の駅名を出す
+    showsLabel: (sid: string) => { const u = bySid.get(sid); return !u || u.labelStationId === sid || !!byId.get(sid)?.ownName },
     // この駅を通る路線の色(先頭)
     color: (sid: string): string | undefined => linesAt.get(sid)?.[0]?.color,
   }

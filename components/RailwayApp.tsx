@@ -4,7 +4,7 @@ import { useState, useCallback, useEffect, useMemo } from 'react'
 import Link from 'next/link'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import { loadData } from '@/lib/store'
-import { computeMapState, stationsAt, geometriesAt, hasMoves } from '@/lib/engine'
+import { computeMapState, stationsAt, geometriesAt, hasMoves, linesAt, badgeOffsetsAt } from '@/lib/engine'
 import { cameraOf } from '@/lib/camera'
 import type { RailwayData, RailwayEvent, Line } from '@/lib/types'
 import MapView, { type SectionCloseHint, type StyleChangeHint, type SectionSwapHint } from './MapView'
@@ -57,7 +57,8 @@ function buildPlaySteps(events: RailwayEvent[], months: string[]): PlayStep[] {
       const hasLineAnim = monthEvts.some(
         ev => ev.date === e.date && ev.orderIndex === e.orderIndex
           && (ev.type === 'line_open' || ev.type === 'line_extend' || ev.type === 'line_close' || ev.type === 'section_close'
-            || ev.type === 'line_style_change' || ev.type === 'line_repaint'
+            || ev.type === 'line_style_change' || ev.type === 'line_repaint' || ev.type === 'line_rename'
+            || !!ev.badgeOffsets               // 路線記号を出し直すアニメーションが終わるまで待つ
             || ev.type === 'station_open'      // 駅開業も、駅の出現アニメーションが終わるまで待つ
             || ev.type === 'station_close'     // 廃駅も、駅が消えるアニメーションが終わるまで待つ
             || !!ev.labelOffsets               // 駅名の位置の移動が終わるまで待つ
@@ -99,7 +100,7 @@ function LineBadge({ line, size = 28 }: { line: Line; size?: number }) {
 function eventLineId(e: RailwayEvent): string | undefined {
   switch (e.type) {
     case 'line_open': case 'line_extend': case 'line_close': case 'station_open': case 'section_close':
-    case 'line_style_change': case 'line_repaint': return e.lineId
+    case 'line_style_change': case 'line_repaint': case 'line_rename': return e.lineId
     case 'section_replace': return e.oldLineId
     default: return undefined
   }
@@ -236,6 +237,14 @@ export default function RailwayApp() {
       ? (e.takeovers ?? []).map(t => ({ lineId: t.lineId, tailLineId: t.tailLineId, byLineId: e.lineId, instant: e.type === 'line_repaint' }))
       : [])
 
+  // 今のステップで起きる「路線名の変更」の対象(その時点にある、その路線の区間すべて)
+  const renamedLineIds = stepEvents.flatMap(e => (e.type !== 'line_rename' ? []
+    : mapState.activeLines.filter(al => (al.line.parentLineId ?? al.line.id) === (data.lines.find(l => l.id === e.lineId)?.parentLineId ?? e.lineId))
+      .map(al => al.line.id)))
+  // その時点の路線名・路線記号・路線色と、路線記号の位置
+  const linesNow = currentStep ? linesAt(data.lines, data.events, currentStep.date, currentStep.orderIndex, currentStep.movesOnly) : data.lines
+  const badgeOffsets = currentStep ? badgeOffsetsAt(data.events, currentStep.date, currentStep.orderIndex) : {}
+
   // カメラ: 全体表示のイベントが1つでもあれば全体表示
   const cameraMode = groupEvents.some(e => cameraOf(e) === 'overview') ? 'overview' : 'follow'
 
@@ -307,6 +316,8 @@ export default function RailwayApp() {
             sectionCloses={sectionCloses}
             styleChanges={styleChanges}
             sectionSwaps={sectionSwaps}
+            lineRenames={renamedLineIds}
+            badgeOffsets={badgeOffsets}
             cameraMode={cameraMode}
             animParams={params}
           />
@@ -315,7 +326,7 @@ export default function RailwayApp() {
           {titleEvents.length > 0 && (
             <div className="absolute top-3 left-3 max-w-[60%] bg-white/85 backdrop-blur-sm rounded-xl shadow-md px-3 py-2 pointer-events-none">
               {titleEvents.map(e => {
-                const line = data.lines.find(l => l.id === eventLineId(e))
+                const line = linesNow.find(l => l.id === eventLineId(e))
                 return (
                   <div key={e.id} className="flex items-center gap-2 py-0.5">
                     {line && <LineBadge line={line} size={30} />}

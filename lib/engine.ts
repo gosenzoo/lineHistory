@@ -1,5 +1,5 @@
 import type { Station, Line, RailwayEvent, MapState, ActiveLine, LineGeometry, LineSegmentGeometry, LineRestyle, RailwayData, Takeover } from './types'
-import { makeGroupKey } from './stationGroups'
+import { makeGroupKey, syncLinkedNames } from './stationGroups'
 import { segmentTangents } from './geometry'
 import { splitSegment, mergeSegments, reverseChain } from './geometryEdit'
 import { stationOpenItems, eventOpens, eventCloses, eventChanges, isLineEvent } from './stationOps'
@@ -21,7 +21,7 @@ function inRange(e: RailwayEvent, upToDate?: string, upToOrderIndex?: number): b
 export function ownLineId(e: RailwayEvent): string | undefined {
   switch (e.type) {
     case 'line_open': case 'line_extend': case 'line_close': case 'station_open':
-    case 'section_close': case 'line_style_change': case 'line_repaint':
+    case 'section_close': case 'line_style_change': case 'line_repaint': case 'line_rename':
       return e.lineId
     case 'section_replace': return e.oldLineId
     case 'station_close':   return e.lineIds?.[0]
@@ -340,6 +340,44 @@ function fold(
   return { activeLinesMap, segs, restyles }
 }
 
+// その時点での路線名・路線記号・路線色を反映した路線の一覧を返す(「路線名の変更」を適用する)。
+// 分かれた区間の路線(parentLineId を持つ路線)にも、元の路線と同じ変更がかかる
+export function linesAt(
+  lines: Line[],
+  events: RailwayEvent[],
+  upToDate?: string,
+  upToOrderIndex?: number,
+  movesOnly = false,
+): Line[] {
+  const renames = sortEvents(events.filter(e => e.type === 'line_rename' && inRange(e, upToDate, upToOrderIndex)))
+  if (renames.length === 0) return lines
+  const rootOf = (id: string) => lines.find(l => l.id === id)?.parentLineId ?? id
+  const changed = new Map<string, Partial<Line>>()
+  for (const e of renames) {
+    if (e.type !== 'line_rename' || isPartial(e, upToDate, upToOrderIndex, movesOnly)) continue
+    const root = rootOf(e.lineId)
+    changed.set(root, {
+      ...changed.get(root),
+      ...(e.name !== undefined ? { name: e.name } : {}),
+      ...(e.badge !== undefined ? { badge: e.badge || undefined } : {}),
+      ...(e.color !== undefined ? { color: e.color } : {}),
+    })
+  }
+  return lines.map(l => { const c = changed.get(rootOf(l.id)); return c ? { ...l, ...c } : l })
+}
+
+// その時点での路線記号の位置(「路線ID|start」「路線ID|end」→ 既定の位置からのずらし量)
+export function badgeOffsetsAt(events: RailwayEvent[], upToDate?: string, upToOrderIndex?: number): Record<string, { dx: number; dy: number }> {
+  const out: Record<string, { dx: number; dy: number }> = {}
+  for (const e of sortEvents(events.filter(ev => ev.badgeOffsets && inRange(ev, upToDate, upToOrderIndex)))) {
+    for (const [key, off] of Object.entries(e.badgeOffsets ?? {})) {
+      if (off.dx === 0 && off.dy === 0) delete out[key]
+      else out[key] = off
+    }
+  }
+  return out
+}
+
 // upToDate: YYYY-MM-DD inclusive
 // upToOrderIndex: same-date events with orderIndex > this value are excluded (undefined = include all)
 // stations: 同じ駅として扱う駅(乗換駅)をまとめて廃止するために使う(位置は使わない)
@@ -351,7 +389,7 @@ export function computeMapState(
   upToOrderIndex?: number,
   movesOnly = false,
 ): MapState {
-  const lineMap = new Map(lines.map(l => [l.id, l]))
+  const lineMap = new Map(linesAt(lines, events, upToDate, upToOrderIndex, movesOnly).map(l => [l.id, l]))
   const { activeLinesMap } = fold(stations, events, upToDate, upToOrderIndex, false, movesOnly)
 
   const activeStationIds = new Set<string>()
@@ -400,10 +438,15 @@ export function stationsAt(
   upToOrderIndex?: number,
   movesOnly = false,
 ): Station[] {
+  // 同じ駅として扱う駅は、大元の駅の駅名を引き継ぐ(独自の駅名を持つ駅を除く)
+  stations = syncLinkedNames(stations)
   const changes = sortEvents(events.filter(e => inRange(e, upToDate, upToOrderIndex)))
   if (changes.length === 0) return stations
   // 同じ駅として扱う駅(座標違いの乗換駅)は、まとめて変更する
   const keyOf = makeGroupKey(stations)
+  // 独自の駅名を持つ駅は、駅名とその位置を自分だけで持つ
+  const own = new Set(stations.filter(s => s.ownName).map(s => s.id))
+  const nameKey = (sid: string) => (own.has(sid) ? `own:${sid}` : keyOf(sid))
   const names = new Map<string, { name: string; reading?: string }>()
   const suspended = new Map<string, boolean>()
   const offsets = new Map<string, { dx: number; dy: number }>()   // 駅名ラベルの位置(駅ごと)
@@ -412,7 +455,7 @@ export function stationsAt(
   const groupOffsets = new Map<string, { dx: number; dy: number }>()
   const moved = new Map<string, { x: number; y: number }>()       // イベントで動かした駅の位置
   for (const e of changes) {
-    for (const [sid, off] of Object.entries(e.labelOffsets ?? {})) { offsets.set(sid, off); groupOffsets.set(keyOf(sid), off) }
+    for (const [sid, off] of Object.entries(e.labelOffsets ?? {})) { offsets.set(sid, off); if (!own.has(sid)) groupOffsets.set(keyOf(sid), off) }
     for (const [sid, p] of Object.entries(e.stationMoves ?? {})) moved.set(sid, p)
     if (isPartial(e, upToDate, upToOrderIndex, movesOnly)) continue
     if (e.type === 'line_open' || e.type === 'line_extend') {
@@ -424,15 +467,15 @@ export function stationsAt(
     // 駅名・状態の変更(駅の変更イベント、路線のイベントに付けた駅の変更)
     for (const c of eventChanges(e)) {
       const key = keyOf(c.stationId)
-      if (c.newName !== undefined) names.set(key, { name: c.newName, reading: c.newReading })
+      if (c.newName !== undefined) names.set(nameKey(c.stationId), { name: c.newName, reading: c.newReading })
       if (c.newState) suspended.set(key, c.newState === 'suspended')
     }
   }
   return stations.map(s => {
     const key = keyOf(s.id)
-    const r = names.get(key)
+    const r = names.get(nameKey(s.id))
     const sus = suspended.get(key)
-    const off = offsets.get(s.id) ?? groupOffsets.get(key)
+    const off = offsets.get(s.id) ?? (own.has(s.id) ? undefined : groupOffsets.get(key))
     const at = moved.get(s.id)
     if (!r && sus === undefined && !off && !at) return s
     return {

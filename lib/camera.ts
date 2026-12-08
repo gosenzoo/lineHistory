@@ -3,7 +3,7 @@ import type { RailwayEvent, CameraMode } from './types'
 
 // 追跡できるイベントか(一括で起こる変化には、追いかける先端が無い)
 export function canFollow(e: RailwayEvent): boolean {
-  return e.type !== 'section_replace' && e.type !== 'line_repaint'
+  return e.type !== 'section_replace' && e.type !== 'line_repaint' && e.type !== 'line_rename'
 }
 
 // イベントのカメラ(未指定なら、追跡できるイベントは追跡、できないイベントは全体)

@@ -9,7 +9,8 @@ export function sortEvents(events: RailwayEvent[]): RailwayEvent[] {
 }
 
 // 同じ日のイベントの中で、movedId を beforeId の前(beforeId = null なら最後)へ動かし、
-// その日のイベントの順番を 0 から振り直す。動かせない(日付が違う等)場合は null
+// その日のイベントの順番を 0 から振り直す。動かせない(日付が違う等)場合は null。
+// 同じ順番を持つイベント(同時に起こるまとまり)は、動かしたもの以外はまとまりのまま残す
 export function moveEventInDay(events: RailwayEvent[], movedId: string, beforeId: string | null): RailwayEvent[] | null {
   const moved = events.find(e => e.id === movedId)
   if (!moved || movedId === beforeId) return null
@@ -19,7 +20,13 @@ export function moveEventInDay(events: RailwayEvent[], movedId: string, beforeId
   if (at === -1) return null
   const order = [...rest.slice(0, at), moved, ...rest.slice(at)]
   if (order.every((e, i) => e.id === day[i].id)) return null   // 位置が変わらない
-  const index = new Map(order.map((e, i) => [e.id, i]))
+  const index = new Map<string, number>()
+  let n = -1
+  order.forEach((e, i) => {
+    const prev = order[i - 1]
+    if (!prev || e.id === movedId || prev.id === movedId || prev.orderIndex !== e.orderIndex) n++
+    index.set(e.id, n)
+  })
   return sortEvents(events.map(e => (index.has(e.id) ? { ...e, orderIndex: index.get(e.id)! } : e)))
 }
 
