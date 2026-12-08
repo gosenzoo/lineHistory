@@ -169,6 +169,23 @@ export function segmentTangents(
   return out
 }
 
+// 駅間 stationIds[k]〜stationIds[k+1] だけを取り出した点の並び。路線全体の中で描かれるのと同じ形になる
+// (駅を通る曲線の向きは隣の駅間によって決まるので、2駅だけで作ると実際の線とずれる)
+export function segmentPoints(
+  stationIds: string[],
+  stationMap: Map<string, { x: number; y: number }>,
+  geo: LineGeometry | undefined,
+  k: number,
+): LinePts {
+  const a = stationIds[k], b = stationIds[k + 1]
+  const seg = geo?.segments.find(g => g.fromStationId === a && g.toStationId === b)
+  const tan = segmentTangents(stationIds, stationMap, geo, k)
+  return buildLinePoints([a, b], stationMap, {
+    lineId: geo?.lineId ?? '',
+    segments: [{ ...(seg ?? { fromStationId: a, toStationId: b, waypoints: [] }), fromTangent: tan.from, toTangent: tan.to }],
+  })
+}
+
 export interface LineRun {
   style: LineStyleKind
   d: string

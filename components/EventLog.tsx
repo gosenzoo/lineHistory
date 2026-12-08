@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { RailwayEvent } from '@/lib/types'
 
 const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
@@ -45,14 +45,38 @@ export default function EventLog({ events, current, onSelect }: Props) {
 
   // 再生中のイベントが見える位置まで、一覧を自動でスクロールする
   const listRef = useRef<HTMLDivElement>(null)
+  // 一覧を右へ閉じて、地図を広く使える
+  const [open, setOpen] = useState(true)
   useEffect(() => {
-    if (!currentId) return
+    if (!currentId || !open) return
     listRef.current?.querySelector('[data-current="true"]')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-  }, [currentId])
+  }, [currentId, open])
+
+  if (!open) {
+    return (
+      <aside className="w-9 shrink-0 bg-slate-900 border-l border-slate-700 flex flex-col items-center">
+        <button
+          onClick={() => setOpen(true)}
+          title="イベントの一覧を開く" aria-label="イベントの一覧を開く"
+          className="w-full flex-1 flex flex-col items-center gap-2 pt-3 text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+        >
+          <span className="text-lg leading-none">‹</span>
+          <span className="text-xs font-bold" style={{ writingMode: 'vertical-rl' }}>イベント</span>
+        </button>
+      </aside>
+    )
+  }
 
   return (
-    <aside className="w-64 bg-slate-900 border-l border-slate-700 flex flex-col">
-      <div className="px-4 py-3 border-b border-slate-700">
+    <aside className="w-64 shrink-0 bg-slate-900 border-l border-slate-700 flex flex-col">
+      <div className="px-4 py-3 border-b border-slate-700 relative">
+        <button
+          onClick={() => setOpen(false)}
+          title="イベントの一覧を右へ閉じる" aria-label="イベントの一覧を閉じる"
+          className="absolute top-2 right-2 w-7 h-7 rounded text-lg leading-none text-slate-400 hover:text-white hover:bg-slate-700 transition-colors"
+        >
+          ›
+        </button>
         <h2 className="text-slate-100 font-bold">イベント</h2>
         <p className="text-slate-400 text-xs mt-0.5">
           {sorted.length === 0 ? 'イベントなし' : `${sorted.length}件 ／ クリックでそのイベントから再生`}

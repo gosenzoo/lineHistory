@@ -3,7 +3,7 @@
 import { useState, useRef, useEffect } from 'react'
 import type { Station, MapState, LineSegmentGeometry, LineGeometry, LineStyleKind, CanvasExpansion, BackgroundImage } from '@/lib/types'
 import { LINE_STYLE_KINDS, LINE_STYLE_LABELS } from '@/lib/types'
-import { buildLinePoints, lineRuns } from '@/lib/geometry'
+import { buildLinePoints, lineRuns, linePath, segmentPoints } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle } from '@/lib/mapStyle'
 import { stationUnits } from '@/lib/stationGroups'
@@ -89,12 +89,34 @@ export default function ShapeEditor({
     return { x: Math.round(svgPt.x * 10) / 10, y: Math.round(svgPt.y * 10) / 10 }
   }
 
-  function handleSubsegmentClick(e: React.MouseEvent, segIdx: number, insertIdx: number) {
+  // 駅間の、実際に描かれている線の形(当たり判定に使う)
+  function segmentHitPath(seg: EditSegment): string {
+    const al = mapState.activeLines.find(l => l.line.id === seg.lineId)
+    const k = al ? al.stationIds.findIndex((id, i) => id === seg.fromStationId && al.stationIds[i + 1] === seg.toStationId) : -1
+    if (!al || k === -1) return ''
+    return linePath(segmentPoints(al.stationIds, stationMap, geometries.find(g => g.lineId === seg.lineId), k), st.scale)
+  }
+
+  // 線の上をクリック: その位置に曲がり点を足す。何番目に入れるかは、いちばん近い折れ線の辺で決める
+  function handleSegmentClick(e: React.MouseEvent, segIdx: number) {
     e.stopPropagation()
     if (panZoom.wasGesturing()) return
     // 曲がり点を離した直後のクリックは無視する(吸着で点がポインタからずれていると、線の上を離したことになり点が増えてしまう)
     if (e.timeStamp - dragEndAtRef.current < 400) return
     const coords = toSVGCoords(e)
+    const seg = segments[segIdx]
+    const from = seg && stationMap.get(seg.fromStationId), to = seg && stationMap.get(seg.toStationId)
+    if (!seg || !from || !to) return
+    const poly = [from, ...seg.waypoints, to]
+    let insertIdx = 0, best = Infinity
+    for (let j = 0; j < poly.length - 1; j++) {
+      const p1 = poly[j], p2 = poly[j + 1]
+      const dx = p2.x - p1.x, dy = p2.y - p1.y
+      const len2 = dx * dx + dy * dy
+      const t = len2 > 0 ? Math.max(0, Math.min(1, ((coords.x - p1.x) * dx + (coords.y - p1.y) * dy) / len2)) : 0
+      const d = Math.hypot(coords.x - (p1.x + dx * t), coords.y - (p1.y + dy * t))
+      if (d < best) { best = d; insertIdx = j }
+    }
     setSelectedSeg(null)
     setSelectedWP({ segIdx, wpIdx: insertIdx })   // 追加した曲がり点を選択しておく(すぐ丸みを調整できる)
     updateSeg(segIdx, seg => {
@@ -132,7 +154,7 @@ export default function ShapeEditor({
     if (snapOn) {
       const self = stationMap.get(id)
       const candidates = [
-        // 同じ位置に重なっている駅(乗換駅の、ほかの路線の駅)は一緒に動くので、相手にしない
+        // 同じ位置に重なっている駅(乗換駅の、ほかの路線の駅)は、つかんだ場所に引き戻されないよう相手にしない
         ...activeStations.filter(o => o.id !== id && !(self && o.x === self.x && o.y === self.y)),
         ...geometries.flatMap(g => g.segments.flatMap(sg => sg.waypoints)),
       ]
@@ -318,28 +340,16 @@ export default function ShapeEditor({
             const toPos = stationMap.get(seg.toStationId)
             if (!fromPos || !toPos) return null
 
-            const subPoints = [
-              { ...fromPos, isStation: true },
-              ...seg.waypoints.map(wp => ({ ...wp, isStation: false })),
-              { ...toPos, isStation: true },
-            ]
-
             return (
               <g key={`seg-${si}`}>
-                {subPoints.slice(0, -1).map((p1, j) => {
-                  const p2 = subPoints[j + 1]
-                  return (
-                    <line
-                      key={`click-${j}`}
-                      x1={p1.x} y1={p1.y}
-                      x2={p2.x} y2={p2.y}
-                      stroke="transparent"
-                      strokeWidth={Math.max(18 / panZoom.pxPerUnit, st.lineWidth + 10 * st.scale)}
-                      style={{ cursor: 'copy' }}
-                      onClick={e => handleSubsegmentClick(e, si, j)}
-                    />
-                  )
-                })}
+                {/* 当たり判定: 実際に描かれている線の形に沿わせる(駅を通る線は曲がるので、駅と駅を結ぶ直線とは一致しない) */}
+                <path
+                  d={segmentHitPath(seg)}
+                  fill="none" stroke="transparent" strokeLinecap="round"
+                  strokeWidth={Math.max(18 / panZoom.pxPerUnit, st.lineWidth + 10 * st.scale)}
+                  style={{ cursor: 'copy' }}
+                  onClick={e => handleSegmentClick(e, si)}
+                />
 
                 {seg.waypoints.map((wp, wi) => {
                   const prev = wi === 0 ? fromPos : seg.waypoints[wi - 1]
@@ -353,7 +363,7 @@ export default function ShapeEditor({
                       <polyline
                         points={`${prev.x},${prev.y} ${wp.x},${wp.y} ${next.x},${next.y}`}
                         fill="none"
-                        stroke="#64748B" strokeWidth={1 * st.scale} strokeDasharray={`${4 * st.scale} ${3 * st.scale}`} opacity={0.7}
+                        stroke="#475569" strokeWidth={Math.max(1 * st.scale, 1.2 / panZoom.pxPerUnit)} strokeDasharray={`${4 * st.scale} ${3 * st.scale}`} opacity={0.9}
                         style={{ pointerEvents: 'none' }}
                       />
                       <circle

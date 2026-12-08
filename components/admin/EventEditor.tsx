@@ -6,7 +6,6 @@ import type { RailwayData, RailwayEvent, Station, LineSegmentGeometry, LineStyle
 import { LINE_STYLE_KINDS, LINE_STYLE_LABELS } from '@/lib/types'
 import { computeMapState, stationsAt, geometriesAt, ownLineId, newPairsBetween } from '@/lib/engine'
 import { cameraOf, canFollow } from '@/lib/camera'
-import { makeGroupKey } from '@/lib/stationGroups'
 import MapEditor, { type SegmentRef } from './MapEditor'
 import ShapeEditor, { type EditSegment } from './ShapeEditor'
 import StationLabelEditor from './StationLabelEditor'
@@ -118,6 +117,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   // このイベントで動かす駅の移動先と、形を変える前からある駅間
   const [moves, setMoves] = useState<Record<string, { x: number; y: number }>>(event.stationMoves ?? {})
   const [moveSegs, setMoveSegs] = useState<LineSegmentGeometry[]>(event.moveSegments ?? [])
+  const [moveLineId, setMoveLineId] = useState('')   // 線・駅の移動で操作する路線('' = すべて)
   const stationMoves = Object.keys(moves).length > 0 ? moves : undefined
   // 再生時のカメラ(追跡 / 全体)
   const [camera, setCamera] = useState<CameraMode>(cameraOf(event))
@@ -381,15 +381,11 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     if (arisesHere(id) || addedStations.some(st => st.id === id)) patchStation(id, p)
     else setMoves(prev => ({ ...prev, [id]: p }))
   }
-  // 駅を動かす。同じ位置に重なっている、同じ乗換駅のほかの路線の駅も一緒に動かす
-  function moveGroup(id: string, x: number, y: number) {
-    const cur = nowStations.find(st => st.id === id)
-    if (!cur) return
-    const keyOf = makeGroupKey(pvStations)
-    for (const st of nowStations) {
-      if (st.id === id || (keyOf(st.id) === keyOf(id) && st.x === cur.x && st.y === cur.y)) moveOne(st.id, x, y)
-    }
-  }
+  // 動かす対象の路線('' = すべての路線)。選ぶと、その路線の駅と駅間だけを操作できる(重なった乗換駅で、狙った路線の駅を確実につかめる)
+  const moveLine = mapState.activeLines.find(al => al.line.id === moveLineId)
+  const moveSegmentsShown = [...moveEditSegments, ...editSegments].filter(sg => !moveLine || sg.lineId === moveLine.line.id)
+  // 動かせる駅。重なった駅は、あとに並べた駅が上になる(= つかまれる)
+  const moveStationIds = moveLine ? moveLine.stationIds : [...mapState.activeStationIds]
   // 別の路線から置き換えた(なぞって塗り替えた)区間の駅
   const takenIds = new Set<string>()
   if (event.type === 'line_open' || event.type === 'line_extend') {
@@ -643,12 +639,12 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
           <ShapeEditor
             stations={nowStations}
             mapState={mapState} geometries={pvGeometries}
-            segments={[...moveEditSegments, ...editSegments]}
+            segments={moveSegmentsShown}
             onSegmentChange={seg => (editSegments.some(t => t.lineId === seg.lineId && t.fromStationId === seg.fromStationId && t.toStationId === seg.toStationId)
               ? putSegments([seg]) : putMoveSegment(seg))}
             defaultTension={defaultTension}
-            movableStationIds={[...mapState.activeStationIds]}
-            onStationMove={moveGroup}
+            movableStationIds={moveStationIds}
+            onStationMove={moveOne}
             canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
           />
         ) : shapeMode && editSegments.length > 0 ? (
@@ -806,9 +802,23 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
               )}
             </div>
             <p className="text-xs text-slate-500 leading-relaxed">
-              「線・駅の移動」にすると、右の地図で前からある駅をドラッグして動かし、全路線の曲がり点の追加・移動・設定ができます
-              (同じ位置に重なっている乗換駅の駅は一緒に動きます)。再生時は、まず線や駅が新しい位置へ動き、そのあとでこのイベントのアニメーションが始まります。
+              「線・駅の移動」にすると、右の地図で前からある駅をドラッグして動かし、全路線の曲がり点の追加・移動・設定ができます。
+              乗換駅は路線ごとに別の駅なので、動くのはつかんだ1駅だけです(ほかの路線の駅は元の位置に残ります)。
+              再生時は、まず線や駅が新しい位置へ動き、そのあとでこのイベントのアニメーションが始まります。
             </p>
+            {moveMode && (
+              <div>
+                <Label>動かす路線</Label>
+                <select value={moveLine ? moveLineId : ''} onChange={e => setMoveLineId(e.target.value)}
+                  className="w-full bg-slate-700 text-white text-sm rounded px-2 py-1.5 border border-slate-600 focus:border-blue-400 outline-none">
+                  <option value="">すべての路線</option>
+                  {mapState.activeLines.map(al => <option key={al.line.id} value={al.line.id}>{al.line.name}</option>)}
+                </select>
+                <p className="text-xs text-slate-500 leading-relaxed mt-1">
+                  路線を選ぶと、その路線の駅と線だけを操作できます。駅や線が重なっている場所では、路線を選んでから動かしてください。
+                </p>
+              </div>
+            )}
           </div>
           {editSegments.length > 0 && (<>
           <div>

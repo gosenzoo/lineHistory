@@ -2,7 +2,7 @@
 
 import { useState, useRef } from 'react'
 import type { Station, MapState, LineGeometry, CanvasExpansion, BackgroundImage } from '@/lib/types'
-import { buildLinePoints, lineRuns, linePath } from '@/lib/geometry'
+import { buildLinePoints, lineRuns, linePath, segmentPoints } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle } from '@/lib/mapStyle'
 import { stationUnits } from '@/lib/stationGroups'
@@ -269,7 +269,7 @@ export default function MapEditor({
               if (segmentFilter && !segmentFilter({ lineId: line.id, fromStationId, toStationId })) return null
               return (
                 <path key={`${line.id}-${i}`}
-                  d={linePath(buildLinePoints([fromStationId, toStationId], stationMap, geo), st.scale)}
+                  d={linePath(segmentPoints(stationIds, stationMap, geo, i), st.scale)}
                   fill="none" stroke="transparent"
                   strokeWidth={Math.max(18 / panZoom.pxPerUnit, st.lineWidth + 6 * s)}
                   strokeLinecap="round"
