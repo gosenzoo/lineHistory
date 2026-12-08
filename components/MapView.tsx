@@ -310,6 +310,10 @@ interface ClosingLine {
   // 別の路線に置き換えられる区間の、元の線。置き換える路線(値 = その路線 id)が上をなぞって伸び終わるまで、下に出しておく
   holdFor?: string
   fade?: boolean             // 一括の塗り替え: 元の線を、新しい線の上でだんだん薄くして消す
+  // 置き換えられる区間の駅の、元の見た目(元の路線の色の丸)。今の駅の上に重ねておき、
+  // なぞる場合は線の先端が届いたとき、一括の場合は元の線と一緒に薄くして消す
+  oldDots?: { sid: string; x: number; y: number; color: string }[]
+  oldUnits?: StationUnit[]   // 同: 元の乗換駅の印(一括の場合のみ)
 }
 
 // 廃止で解除される乗換駅の、古い印。消去の先端がその駅に来たら、出現の逆のアニメーションで消す。
@@ -418,7 +422,10 @@ export default function MapView({
   // 線や駅の移動の進み具合(カメラが着いてから動かし始める)
   const morphRef = useRef<{ started: boolean; createdAt: number; arrivedAt?: number; startTime: number; focus: { x: number; y: number; z: number } } | null>(null)
   // 一括の塗り替えで消えていく元の線(animId → 進み具合)
-  const fadeRef = useRef<Map<string, { started: boolean; createdAt: number; arrivedAt?: number; startTime: number }>>(new Map())
+  // upgrades = この塗り替えで乗換駅になる(印が変わる)駅。元の線が消えるのに合わせて、新しい印を出す
+  const fadeRef = useRef<Map<string, { started: boolean; createdAt: number; arrivedAt?: number; startTime: number; upgrades?: string[] }>>(new Map())
+  // 全体表示のカメラ: この回に変化するもの全体が収まる位置と拡大率(無ければキャンバス全体)
+  const overviewFitRef = useRef<{ x: number; y: number; z: number } | null>(null)
   const cameraModeRef = useRef(cameraMode)
   const rafRef        = useRef<number | null>(null)
   const lastFrameRef  = useRef(0)
@@ -695,9 +702,10 @@ export default function MapView({
       lastFrameRef.current = now
       const { vbX, vbY, vbW, vbH } = vbRef.current
       const cam = camRef.current
-      // 全体表示: カメラはキャンバス全体を映したまま動かさない
+      // 全体表示: カメラは、変化するもの全体が収まる位置に固定する
       const overview = cameraModeRef.current === 'overview'
       const center = { x: vbX + vbW / 2, y: vbY + vbH / 2 }
+      const fit = overviewFitRef.current ?? { ...center, z: 1 }
 
       let anyActive = false
       let anyWaiting = false
@@ -709,7 +717,7 @@ export default function MapView({
 
       // カメラが point に着き、一拍置いたら開始する。開始したら true
       const tryStart = (a: { started: boolean; createdAt: number; arrivedAt?: number; startTime: number }, point: Pos, z = zoom) => {
-        if (overview) { point = center; z = 1 }
+        if (overview) { point = fit; z = fit.z }
         const dist = Math.hypot(cam.x - point.x, cam.y - point.y)
         const arrived = dist < 0.04 * (vbW / cam.z) && Math.abs(cam.z - z) < 0.08 * z
         if (a.arrivedAt === undefined && (arrived || now - a.createdAt > P.cameraTravelMaxMs)) a.arrivedAt = now
@@ -830,6 +838,14 @@ export default function MapView({
           }
         }
 
+        // ── なぞって塗り替え: 先端が届いた駅から、元の路線の色の丸を消す(今の路線の色の駅が見える) ──
+        if (!ghost) {
+          for (const el of cameraGroupRef.current?.querySelectorAll<SVGGElement>(`[data-old-dot="${elemId.replace(/["\\]/g, '\\$&')}"]`) ?? []) {
+            const at = anim.stationArriveAt.get(el.dataset.sid ?? '')
+            if (at === undefined || lineElapsedRaw >= at) el.style.display = 'none'
+          }
+        }
+
         // ── 乗換駅の解除(廃止): 消去の先端が駅に来たら、古い印を出現の逆で消す ──────
         if (anim.kind === 'close') {
           for (const [gid, g] of ghostRunRef.current) {
@@ -905,8 +921,11 @@ export default function MapView({
           continue
         }
         const t = (now - fa.startTime) / FADE_MS
-        const el = cameraGroupRef.current?.querySelector<SVGGElement>(`[data-closing="${id}"]`)
-        if (el) el.style.opacity = String(Math.max(0, 1 - t))
+        // 元の線と、元の駅の見た目を一緒に薄くし、新しい乗換駅の印を出す
+        for (const el of cameraGroupRef.current?.querySelectorAll<SVGGElement>(`[data-closing="${id}"]`) ?? []) {
+          el.style.opacity = String(Math.max(0, 1 - t))
+        }
+        for (const sid of fa.upgrades ?? []) setTransferT(sid, t)
         if (t >= 1) {
           fadeRef.current.delete(id)
           setClosingLines(prev => prev.filter(cl => cl.animId !== id))
@@ -971,9 +990,9 @@ export default function MapView({
 
       // ── Camera: 拡大したまま、描画の先端(または次の開始地点)を追う ──────────
       if (targets.length > 0) {
-        const tx = overview ? center.x : targets.reduce((s, p) => s + p.x, 0) / targets.length
-        const ty = overview ? center.y : targets.reduce((s, p) => s + p.y, 0) / targets.length
-        if (overview) zTarget = 1
+        const tx = overview ? fit.x : targets.reduce((s, p) => s + p.x, 0) / targets.length
+        const ty = overview ? fit.y : targets.reduce((s, p) => s + p.y, 0) / targets.length
+        if (overview) zTarget = fit.z
         const kz = 1 - Math.exp(-dt / CAMERA_TRAVEL_TAU_MS)
         if (anyWaiting || overview) {
           // 次の開始地点への移動: 一定の速さ(路線スケールに比例)で進み、着く手前でなめらかに減速する
@@ -1012,8 +1031,9 @@ export default function MapView({
   // 線を描く時間: 画面に映る範囲に対して一定の速さ(路線スケールに比例)になるようにする
   function drawDurationMs(length: number): number {
     const followSpeed = P.drawSpeed * (vbRef.current.vbW / P.cameraZoom) * st.scale / 1000
-    // 全体表示では、キャンバス全体の横幅に対して同じ割合の速さにする
-    const unitsPerMs = cameraMode === 'overview' ? Math.max(followSpeed, P.drawSpeed * vbRef.current.vbW / 1000) : followSpeed
+    // 全体表示では、画面に映る範囲の横幅に対して同じ割合の速さにする
+    const unitsPerMs = cameraMode === 'overview'
+      ? Math.max(followSpeed, P.drawSpeed * vbRef.current.vbW / (overviewFitRef.current?.z ?? 1) / 1000) : followSpeed
     return Math.max(MIN_DRAW_MS, length / unitsPerMs + P.animRampMs)
   }
 
@@ -1084,7 +1104,9 @@ export default function MapView({
       setOldNames({})
       lineAnimRef.current = new Map()
       setClosingLines([])
+      for (const fa of fadeRef.current.values()) for (const sid of fa.upgrades ?? []) setTransferT(sid, 1)
       fadeRef.current = new Map()
+      overviewFitRef.current = null
       morphRef.current = null
       setMorph(null)
       remember()
@@ -1133,8 +1155,9 @@ export default function MapView({
     }
 
     // ── 線や駅の移動: 前からある駅の位置や、前からある駅間の形が変わった → 元の状態から動かす ──
+    const movedPts: Pos[] = []
     {
-      const pts: Pos[] = []   // 動くもの(元の位置と新しい位置)。カメラの行き先を決めるのに使う
+      const pts = movedPts   // 動くもの(元の位置と新しい位置)。カメラの行き先を決めるのに使う
       for (const [sid, p] of currentPos) {
         const b = prevPosRef.current.get(sid)
         if (b && (b.x !== p.x || b.y !== p.y)) pts.push(b, p)
@@ -1165,6 +1188,51 @@ export default function MapView({
           focus: { x: (Math.max(...xs) + Math.min(...xs)) / 2, y: (Math.max(...ys) + Math.min(...ys)) / 2, z },
         }
         setMorph({ from: new Map(prevPosRef.current), geos: prevGeometries, t: 0 })
+      }
+    }
+
+    // ── 全体表示のカメラ: この回に変化するもの(線・駅)全体が収まる位置と拡大率を決める ──────
+    if (cameraMode === 'overview') {
+      const pts: Pos[] = [...movedPts]
+      const add = (id: string) => { const p = stationMap.get(id); if (p) pts.push({ x: p.x, y: p.y }) }
+      const pairsOf = (ids: string[]) => new Set(ids.slice(0, -1).map((a, i) => `${a}|${ids[i + 1]}`))
+      // 駅間のうち、もう一方の状態に無いもの(できた・無くなった・別の路線になった駅間)
+      const addPairs = (ids: string[], other: Set<string> | undefined, geo: LineGeometry | undefined) => {
+        ids.slice(0, -1).forEach((a, i) => {
+          const b = ids[i + 1]
+          if (other?.has(`${a}|${b}`)) return
+          add(a); add(b)
+          for (const w of geo?.segments.find(sg => sg.fromStationId === a && sg.toStationId === b)?.waypoints ?? []) pts.push({ x: w.x, y: w.y })
+        })
+      }
+      for (const al of mapState.activeLines) {
+        const before = prevLinesRef.current.get(al.line.id)
+        addPairs(al.stationIds, before && pairsOf(before.stationIds), geometriesNow.find(g => g.lineId === al.line.id))
+      }
+      for (const [lineId, before] of prevLinesRef.current) {
+        const cur = mapState.activeLines.find(al => al.line.id === lineId)
+        addPairs(before.stationIds, cur && pairsOf(cur.stationIds), prevGeometries.find(g => g.lineId === lineId))
+      }
+      for (const sc of styleChanges ?? []) {
+        const ids = mapState.activeLines.find(al => al.line.id === sc.lineId)?.stationIds ?? []
+        const i = ids.indexOf(sc.fromStationId), j = ids.indexOf(sc.toStationId)
+        if (i !== -1 && j !== -1) for (const sid of ids.slice(Math.min(i, j), Math.max(i, j) + 1)) add(sid)
+      }
+      for (const sid of newStationIds) add(sid)
+      for (const sid of prevStationIdsRef.current) if (!currentStationIds.has(sid)) add(sid)
+      for (const [sid, cur] of currentNames) {
+        const before = prevNamesRef.current.get(sid)
+        if (before && (before.name !== cur.name || !!before.suspended !== !!cur.suspended)) add(sid)
+      }
+      if (pts.length > 0) {
+        const xs = pts.map(p => p.x), ys = pts.map(p => p.y)
+        const bw = Math.max(...xs) - Math.min(...xs), bh = Math.max(...ys) - Math.min(...ys)
+        const pad = 90 * st.scale   // 駅名や印が切れないための余白
+        const { vbX, vbY, vbW, vbH } = vbRef.current
+        const z = Math.min(zoom, vbW / (bw + 2 * pad), vbH / (bh + 2 * pad))
+        // キャンバス全体より広くは映さない
+        overviewFitRef.current = z <= 1 ? { x: vbX + vbW / 2, y: vbY + vbH / 2, z: 1 }
+          : { x: (Math.max(...xs) + Math.min(...xs)) / 2, y: (Math.max(...ys) + Math.min(...ys)) / 2, z }
       }
     }
 
@@ -1389,6 +1457,10 @@ export default function MapView({
       const ids = prev.stationIds
       const geo = prevGeometries.find(g => g.lineId === sw.lineId)
       const gone = (k: number) => !kept.has(linkKey(ids[k], ids[k + 1]))
+      // 一括の塗り替えで乗換駅になる(印が変わる)駅: 新しい印は隠しておき、元の線が消えるのに合わせて出す
+      const upgrades = sw.instant
+        ? [...upgradesOn(mapState.activeLines.find(al => al.line.id === sw.byLineId)?.stationIds ?? [])] : []
+      for (const sid of upgrades) setTransferT(sid, 0)
       let k = 0
       while (k < ids.length - 1) {
         if (!gone(k)) { k++; continue }
@@ -1405,16 +1477,26 @@ export default function MapView({
           ...(k + n === e - 1 && tailT ? { toTangent: tailT } : {}),
         })) }
         const pts = buildLinePoints(sectionIds, stationMap, sectionGeo)
+        // 区間の駅の、元の見た目(駅の色が、線より先に切り替わって見えないようにする)
+        const oldDots: NonNullable<ClosingLine['oldDots']> = []
+        const oldUnits: StationUnit[] = []
+        for (const sid of new Set(sectionIds)) {
+          const pos = stationMap.get(sid)
+          const old = prevUnitsRef.current?.unitOf(sid)
+          if (!pos) continue
+          if (!old?.isTransfer) oldDots.push({ sid, x: pos.x, y: pos.y, color: prev.color })
+          else if (sw.instant && !oldUnits.some(u => u.key === old.key)) oldUnits.push(old)
+        }
         if (pts.length >= 2) {
           const animId = `swap-${sw.lineId}-${k}-${Math.round(now)}`
           newClosingLines.push({
             animId, lineId: sw.lineId, color: prev.color,
             pathD: linePath(pts, st.scale),
             layers: lineRuns(pts, st.scale).flatMap(r => runLayers(r, prev.color, st)),
-            stationIds: [], pathStationIds: sectionIds,
+            stationIds: [], pathStationIds: sectionIds, oldDots, oldUnits,
             ...(sw.instant ? { fade: true } : { holdFor: sw.byLineId }),
           })
-          if (sw.instant) fadeRef.current.set(animId, { started: false, createdAt: now, startTime: 0 })
+          if (sw.instant) fadeRef.current.set(animId, { started: false, createdAt: now, startTime: 0, upgrades })
         }
         k = e
       }
@@ -1855,6 +1937,17 @@ export default function MapView({
           )
         })}
 
+        {/* 別の路線に置き換えられる区間の駅の、元の路線の色の丸。今の駅の上に重ねておく */}
+        {closingLines.filter(cl => cl.oldDots?.length).map(cl => (
+          <g key={`old-${cl.animId}`} data-closing={cl.fade ? cl.animId : undefined} style={{ pointerEvents: 'none' }}>
+            {cl.oldDots!.map(d => (
+              <g key={d.sid} data-old-dot={cl.holdFor} data-sid={d.sid}>
+                <StationDot x={d.x} y={d.y} color={d.color} style={st} suspended={isSuspended(d.sid)} />
+              </g>
+            ))}
+          </g>
+        ))}
+
         {/* 路線が加わる乗換駅の、元の印。新しい印が出現し終わるまで、その下に出しておく */}
         {transferGhosts.filter(g => g.holdFor).map(g => (
           <g key={g.id} data-transfer-hold style={{ pointerEvents: 'none' }}>
@@ -1863,6 +1956,14 @@ export default function MapView({
         ))}
         {/* 乗換駅の印(駅のまとまりごとに1つ。座標が複数あれば、それらをつないだ形) */}
         <TransferMarks units={su.units} stationMap={stationMap} style={st} isSuspended={u => isSuspended(u.labelStationId)} />
+        {/* 一括の塗り替えで変わる乗換駅の、元の印。元の線と一緒に薄くなって消える */}
+        {closingLines.filter(cl => cl.fade && cl.oldUnits?.length).map(cl => (
+          <g key={`oldu-${cl.animId}`} data-closing={cl.animId} data-transfer-hold style={{ pointerEvents: 'none' }}>
+            {cl.oldUnits!.map(u => (
+              <TransferMark key={u.key} unit={u} stationMap={stationMap} style={st} suspended={isSuspended(u.labelStationId)} />
+            ))}
+          </g>
+        ))}
         {/* 廃止で解除される乗換駅の、古い印(消去の先端が来たら消える)。新しい印より後に描く */}
         {transferGhosts.filter(g => !g.holdFor).map(g => (
           <g key={g.id} data-transfer-ghost={g.id} style={{ pointerEvents: 'none' }}>

@@ -85,6 +85,7 @@ interface WizardState {
 
   lsLineId: string                  // 路線タイプ変更: 対象の路線
   lsEnds: LsEnd[]                   // 区間の両端(選んだ順。駅、または線の途中の点)
+  lsAnimFrom: 'start' | 'end'       // 塗り替えアニメーションを始める側(start = 路線の始点に近い側)
   lsStyle: LineStyleKind            // 新しい路線タイプ
 
   soLineId: string                  // 駅開業: 今、駅を置いている路線
@@ -133,6 +134,7 @@ function initState(date?: string): WizardState {
     lineSuspendedIds: [],
     lsLineId: '',
     lsEnds: [],
+    lsAnimFrom: 'start',
     lsStyle: 'suspended',
     soLineId: '',
     soItems: [],
@@ -833,6 +835,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           id: genId(), date, orderIndex, type: 'line_style_change', lineId: w.lsLineId,
           fromStationId: lsSection!.fromId, toStationId: lsSection!.toId, style: w.lsStyle, label,
           fromPoint: lsSection!.fromPoint, toPoint: lsSection!.toPoint, stationOps: stationOps(),
+          animFrom: w.lsAnimFrom === 'end' ? 'end' : undefined,
         }
         break
       case 'line_repaint': {
@@ -1408,6 +1411,18 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
             <Field label="新しい路線タイプ">
               <StyleSelect value={w.lsStyle} onChange={v => patch({ lsStyle: v })} />
             </Field>
+            {lsSection && (
+              <Field label="アニメーション開始端">
+                <div className="flex gap-2">
+                  {(['start', 'end'] as const).map(v => (
+                    <button key={v} onClick={() => patch({ lsAnimFrom: v })}
+                      className={`flex-1 text-sm py-1.5 rounded ${w.lsAnimFrom === v ? 'bg-blue-600' : 'bg-slate-700'}`}>
+                      {v === 'start' ? lsFromName : lsToName}
+                    </button>
+                  ))}
+                </div>
+              </Field>
+            )}
             {stationOpsField}
           </>
         )}

@@ -162,6 +162,7 @@ export interface LineStyleChangeEvent extends LineBaseEvent {
   fromPoint?: { x: number; y: number }
   toPoint?: { x: number; y: number }
   style: LineStyleKind
+  animFrom?: 'start' | 'end'   // 塗り替えアニメーションを始める側(start = fromStationId 側。既定)
 }
 
 // 路線の一部区間(fromStationId〜toStationId)だけを廃止する

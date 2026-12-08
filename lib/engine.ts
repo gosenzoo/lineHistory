@@ -454,7 +454,22 @@ export function getEventsForYear(events: RailwayEvent[], year: number): RailwayE
 export function computeFullMapState(lines: Line[], events: RailwayEvent[], stations: Station[] = []): MapState {
   const longest = new Map<string, string[]>()
   const seen = new Set<string>()
+  const rootOf = (lineId: string) => lines.find(l => l.id === lineId)?.parentLineId ?? lineId
+  const pair = (a: string, b: string) => `${a}|${b}`
+  // 別の路線に置き換えられた(塗り替えられた)駅間。元の路線(分かれた残り側も含む)ごと
+  const taken = new Map<string, Set<string>>()
   for (const e of sortEvents(events)) {
+    if (e.type === 'line_open' || e.type === 'line_extend' || e.type === 'line_repaint') {
+      const before = e.takeovers?.length ? computeMapState(stations, lines, events, e.date, e.orderIndex - 1) : null
+      for (const t of e.takeovers ?? []) {
+        const ids = before?.activeLines.find(al => al.line.id === t.lineId)?.stationIds
+        const i = ids?.indexOf(t.fromStationId) ?? -1, j = ids?.indexOf(t.toStationId) ?? -1
+        if (!ids || i === -1 || j === -1) continue
+        const set = taken.get(rootOf(t.lineId)) ?? new Set<string>()
+        for (let k = Math.min(i, j); k < Math.max(i, j); k++) set.add(pair(ids[k], ids[k + 1]))
+        taken.set(rootOf(t.lineId), set)
+      }
+    }
     const key = `${e.date}\t${e.orderIndex}`
     if (seen.has(key)) continue
     seen.add(key)
@@ -464,12 +479,33 @@ export function computeFullMapState(lines: Line[], events: RailwayEvent[], stati
       if (!prev || stationIds.length >= prev.length) longest.set(line.id, [...stationIds])
     }
   }
+  // 置き換えられた駅間を除いた、最初のひと続きの区間(駅が2つ以上)
+  const shown = (lineId: string): string[] | undefined => {
+    const ids = longest.get(lineId)
+    const cut = taken.get(rootOf(lineId))
+    if (!ids || !cut) return ids
+    let run = [ids[0]]
+    for (let k = 1; k < ids.length; k++) {
+      if (!cut.has(pair(ids[k - 1], ids[k]))) { run.push(ids[k]); continue }
+      if (run.length >= 2) return run
+      run = [ids[k]]
+    }
+    return run.length >= 2 ? run : undefined
+  }
   const activeLines: ActiveLine[] = []
   const activeStationIds = new Set<string>()
-  for (const line of lines) {
-    if (line.parentLineId) continue   // 一部廃止で分かれた残り側は、元の路線に含まれている
-    const stationIds = longest.get(line.id)
+  const shownPairs = new Map<string, Set<string>>()   // 元の路線ごとの、表示する駅間
+  // 元の路線を先に、分かれた残り側(同じ名前・色の別路線)をあとに見る
+  for (const line of [...lines.filter(l => !l.parentLineId), ...lines.filter(l => l.parentLineId)]) {
+    const stationIds = shown(line.id)
     if (!stationIds) continue
+    const pairs = stationIds.slice(0, -1).map((a, k) => pair(a, stationIds[k + 1]))
+    const had = shownPairs.get(rootOf(line.id)) ?? new Set<string>()
+    // 一部廃止で分かれた残り側は、元の路線に含まれている。
+    // 元の路線と重ならないもの(間を別の路線に置き換えられた先の区間、離れた区間)だけを出す
+    if (line.parentLineId && pairs.some(p => had.has(p))) continue
+    for (const p of pairs) had.add(p)
+    shownPairs.set(rootOf(line.id), had)
     activeLines.push({ line, stationIds })
     stationIds.forEach(id => activeStationIds.add(id))
   }

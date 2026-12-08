@@ -224,9 +224,11 @@ export default function RailwayApp() {
 
   // 今のステップで起きる「路線タイプの変更」(塗り替えアニメーションの区間を地図に伝える)
   const styleChanges: StyleChangeHint[] = stepEvents.flatMap(e =>
-    e.type === 'line_style_change'
-      ? [{ lineId: e.lineId, fromStationId: e.fromStationId, toStationId: e.toStationId, fromPoint: e.fromPoint, toPoint: e.toPoint }]
-      : [])
+    e.type !== 'line_style_change' ? []
+      // 終点側から始める場合は、区間の端を入れ替えて伝える(線は from から to へ塗り替わる)
+      : e.animFrom === 'end'
+        ? [{ lineId: e.lineId, fromStationId: e.toStationId, toStationId: e.fromStationId, fromPoint: e.toPoint, toPoint: e.fromPoint }]
+        : [{ lineId: e.lineId, fromStationId: e.fromStationId, toStationId: e.toStationId, fromPoint: e.fromPoint, toPoint: e.toPoint }])
 
   // 今のステップで起きる「区間の置き換え(塗り替え)」
   const sectionSwaps: SectionSwapHint[] = stepEvents.flatMap(e =>

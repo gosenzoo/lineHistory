@@ -96,6 +96,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
 
   // section_close: 消去アニメーションを始める側
   const [eraseFrom, setEraseFrom] = useState<'start' | 'end'>(event.type === 'section_close' ? event.eraseFrom ?? 'end' : 'end')
+  // 路線タイプ変更: 塗り替えアニメーションを始める側
+  const [styleAnimFrom, setStyleAnimFrom] = useState<'start' | 'end'>(event.type === 'line_style_change' ? event.animFrom ?? 'start' : 'start')
   const stName = (id: string) => data.stations.find(s => s.id === id)?.name ?? ''
 
   // line_open / line_extend: 駅の追加・削除・移動(保存するまでの編集内容)
@@ -237,7 +239,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
         updatedEvent = { ...event, date, orderIndex, label }
         break
       case 'line_style_change':
-        updatedEvent = { ...event, date, orderIndex, label, style: lineStyle }
+        updatedEvent = { ...event, date, orderIndex, label, style: lineStyle, animFrom: styleAnimFrom === 'end' ? 'end' : undefined }
         break
       default:
         updatedEvent = { ...event, date, orderIndex, label, segments }
@@ -987,6 +989,14 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
           >
             {LINE_STYLE_KINDS.map(k => <option key={k} value={k}>{LINE_STYLE_LABELS[k]}</option>)}
           </select>
+          <div className="mt-3">
+            <Label>アニメーション開始端</Label>
+            <ToggleGroup value={styleAnimFrom} onChange={setStyleAnimFrom}
+              options={[
+                { value: 'start', label: `${stName(event.fromStationId)}${event.fromPoint ? 'の先の点' : ''}` || '始点側' },
+                { value: 'end',   label: `${stName(event.toStationId)}${event.toPoint ? 'の手前の点' : ''}` || '終点側' },
+              ]} />
+          </div>
         </div>
       )}
 
