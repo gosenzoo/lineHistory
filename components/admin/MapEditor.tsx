@@ -136,16 +136,19 @@ export default function MapEditor({
   const linkFromRef = useRef<{ id: string; x: number; y: number; moved?: boolean
     movable?: boolean; ox?: number; oy?: number; displaced?: boolean; target?: string | null } | null>(null)
   const [linkDrag, setLinkDrag] = useState<{ fromId: string; x: number; y: number; toId: string | null } | null>(null)   // ドラッグ中の、ポインタの位置(地図の座標)と、その下の駅
-  // 位置 p にある駅(押した駅と同じ位置の駅は除く)
-  function stationUnder(p: { x: number; y: number }, fromId: string): string | null {
+  // ドラッグの相手の駅: 位置 p にいちばん近い、区間を選べる駅(押した駅と同じ位置の駅は除く)。
+  // near = true なら、駅の上でなくても近くにあれば選ぶ(駅と駅の間をなぞっている途中でも、表示が消えないように)
+  function stationUnder(p: { x: number; y: number }, fromId: string, near = false): string | null {
     const from = stationMap.get(fromId)
-    let to: string | null = null, best = Math.max(12 / panZoom.pxPerUnit, st.transferR, 10 * st.scale)
-    for (const o of allDisplayStations) {
-      if (from && o.x === from.x && o.y === from.y) continue
-      const d = Math.hypot(o.x - p.x, o.y - p.y)
-      if (d <= best) { best = d; to = o.id }
-    }
-    return to
+    const onStation = Math.max(12 / panZoom.pxPerUnit, st.transferR, 10 * st.scale)
+    const reach = near && stationDragSection ? Math.max(90 / panZoom.pxPerUnit, onStation) : onStation
+    const cands = allDisplayStations
+      .filter(o => !(from && o.x === from.x && o.y === from.y))
+      .map(o => ({ id: o.id, d: Math.hypot(o.x - p.x, o.y - p.y) }))
+      .filter(o => o.d <= reach)
+      .sort((a, b) => a.d - b.d)
+    if (!stationDragSection) return cands[0]?.id ?? null
+    return cands.find(o => stationDragSection(fromId, o.id))?.id ?? null
   }
 
   // ── 駅のドラッグ移動 ──
@@ -198,7 +201,7 @@ export default function MapEditor({
       if (!lf.moved && Math.hypot(e.clientX - lf.x, e.clientY - lf.y) < 5) return
       lf.moved = true
       const p = toSVGCoords(e)
-      setLinkDrag({ fromId: lf.id, ...p, toId: stationUnder(p, lf.id) })
+      setLinkDrag({ fromId: lf.id, ...p, toId: stationUnder(p, lf.id, true) })
       return
     }
     if (!dragId || !onStationMove) return
@@ -210,8 +213,9 @@ export default function MapEditor({
     const p = toSVGCoords(e)
     if (lf?.movable) {
       // 区間を選べる駅の上に来た: 駅は動かさず(元の位置に戻し)、選ばれる区間を示す
-      const to = stationUnder(p, lf.id)
-      if (to && stationDragSection?.(lf.id, to)) {
+      // (駅の上に来るまでは駅の移動。いちど区間を選んだあとは、近くに選べる駅があるあいだ、区間を選んだままにする)
+      const to = stationUnder(p, lf.id, !!lf.target)
+      if (to) {
         if (lf.displaced) { onStationMove(dragId, lf.ox!, lf.oy!); lf.displaced = false }
         lf.target = to
         setGuide(null)
@@ -247,7 +251,7 @@ export default function MapEditor({
       setLinkDrag(null)
       dragEndAtRef.current = e.timeStamp   // このあとに出るクリックは無視する
       if (e.type !== 'pointerup') return
-      const to = stationUnder(toSVGCoords(e), lf.id)   // 離した位置にある駅
+      const to = stationUnder(toSVGCoords(e), lf.id, true)   // 離した位置の(近くの)駅
       if (to) onStationDrag?.(lf.id, to)
       return
     }
