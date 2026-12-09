@@ -168,6 +168,10 @@ export default function AdminApp() {
     commit({ ...data, events }, true)
   }
 
+  // イベント一覧のスクロール位置。追加・編集を開いているあいだ一覧は消えるので、閉じたときに元の位置へ戻す
+  const eventListScroll = useRef(0)
+  const eventListRef = useCallback((el: HTMLDivElement | null) => { if (el) el.scrollTop = eventListScroll.current }, [])
+
   function openEventEditor(ev: RailwayEvent) {
     setEditingEvent(ev)
     setEventsMode('edit')
@@ -534,7 +538,8 @@ export default function AdminApp() {
                   <button onClick={() => setOrderError(null)} aria-label="エラーを閉じる" className="text-red-200 hover:text-white">✕</button>
                 </div>
               )}
-              <div className="flex-1 overflow-y-auto divide-y divide-slate-700/50">
+              <div ref={eventListRef} onScroll={e => { eventListScroll.current = e.currentTarget.scrollTop }}
+                className="flex-1 overflow-y-auto divide-y divide-slate-700/50">
                 {sortedEvents.length === 0 ? (
                   <p className="text-slate-500 text-sm p-4">イベントがありません</p>
                 ) : (
