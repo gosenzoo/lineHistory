@@ -42,6 +42,8 @@ interface Props {
   // 点線のつなぎ始めになる既存駅(延伸の起点)。選択した駅の列の前につないで点線を引く
   previewFromId?: string
   onStationClick?: (id: string) => void
+  // 駅から別の駅へドラッグして離したとき(押した駅 → 離した駅)
+  onStationDrag?: (fromId: string, toId: string) => void
   // seg: 路線の途中(区間)をクリックして配置した場合、その区間
   // linkTo: 駅名を入れる代わりに既存の駅をクリックした場合、その駅(同じ駅として扱う)
   onPlace?: (name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) => void
@@ -79,6 +81,7 @@ export default function MapEditor({
   selectedIds,
   previewFromId,
   onStationClick,
+  onStationDrag,
   onPlace,
   segmentMode,
   onSegmentClick,
@@ -122,8 +125,12 @@ export default function MapEditor({
   // 2本指での移動・拡大縮小(表示位置は編集画面の他の地図と共有)
   const panZoom = usePanZoom(svgRef, { x: vbX, y: vbY, w: vbW, h: vbH }, {
     wheelPan: 'always', storeKey: 'admin',
-    onGestureStart: () => setDragId(null),   // 2本指操作が始まったら、駅のドラッグは取り消す
+    onGestureStart: () => { setDragId(null); linkFromRef.current = null; setLinkDrag(null) },   // 2本指操作が始まったら、駅のドラッグは取り消す
   })
+
+  // ── 駅から駅へのドラッグ(区間をなぞる) ──
+  const linkFromRef = useRef<{ id: string; x: number; y: number; moved?: boolean } | null>(null)   // 押した駅と、そのときのポインタ位置(画面px)
+  const [linkDrag, setLinkDrag] = useState<{ fromId: string; x: number; y: number } | null>(null)   // ドラッグ中の、ポインタの位置(地図の座標)
 
   // ── 駅のドラッグ移動 ──
   const [dragId, setDragId] = useState<string | null>(null)
@@ -154,7 +161,11 @@ export default function MapEditor({
     // 重なった駅では、動かせる駅のうち優先する駅をつかむ
     const pick = resolveStation(top)
     const id = movableIds?.includes(pick) ? pick : top
-    if (!onStationMove || !movableIds?.includes(id) || panZoom.wasGesturing()) return
+    if (panZoom.wasGesturing()) return
+    if (!onStationMove || !movableIds?.includes(id)) {
+      if (onStationDrag && mode !== 'readonly' && !placingAt) linkFromRef.current = { id: top, x: e.clientX, y: e.clientY }
+      return
+    }
     e.stopPropagation()
     dragMovedRef.current = false
     dragStartRef.current = { x: e.clientX, y: e.clientY }
@@ -162,6 +173,14 @@ export default function MapEditor({
   }
 
   function handleSVGPointerMove(e: React.PointerEvent) {
+    const lf = linkFromRef.current
+    if (lf) {
+      // 少し動くまではドラッグ扱いにしない(クリックでの選択と区別する)
+      if (!lf.moved && Math.hypot(e.clientX - lf.x, e.clientY - lf.y) < 5) return
+      lf.moved = true
+      setLinkDrag({ fromId: lf.id, ...toSVGCoords(e) })
+      return
+    }
     if (!dragId || !onStationMove) return
     if (!dragMovedRef.current) {
       // 少し動くまではドラッグ扱いにしない(クリックでの選択と区別する)
@@ -186,6 +205,25 @@ export default function MapEditor({
 
   function handleSVGPointerUp(e: React.PointerEvent) {
     setGuide(null)
+    const lf = linkFromRef.current
+    linkFromRef.current = null
+    if (lf?.moved) {
+      setLinkDrag(null)
+      dragEndAtRef.current = e.timeStamp   // このあとに出るクリックは無視する
+      if (e.type !== 'pointerup') return
+      // 離した位置にある駅(押した駅と同じ位置の駅は除く)
+      const from = stationMap.get(lf.id)
+      const p = toSVGCoords(e)
+      const reach = Math.max(12 / panZoom.pxPerUnit, st.transferR, 10 * st.scale)
+      let to: string | null = null, best = reach
+      for (const o of allDisplayStations) {
+        if (from && o.x === from.x && o.y === from.y) continue
+        const d = Math.hypot(o.x - p.x, o.y - p.y)
+        if (d <= best) { best = d; to = o.id }
+      }
+      if (to) onStationDrag?.(lf.id, to)
+      return
+    }
     if (!dragId) return
     if (dragMovedRef.current) dragEndAtRef.current = e.timeStamp
     setDragId(null)
@@ -347,6 +385,13 @@ export default function MapEditor({
               </g>
             )
           })}
+
+          {/* 駅から駅へのドラッグ中の線 */}
+          {linkDrag && stationMap.get(linkDrag.fromId) && (
+            <line x1={stationMap.get(linkDrag.fromId)!.x} y1={stationMap.get(linkDrag.fromId)!.y} x2={linkDrag.x} y2={linkDrag.y}
+              stroke="#d946ef" strokeWidth={3 * s} strokeDasharray={`${6 * s} ${3 * s}`} strokeLinecap="round"
+              style={{ pointerEvents: 'none' }} />
+          )}
 
           {placingAt && (
             <circle cx={placingAt.x} cy={placingAt.y} r={st.stationR - st.stationStroke / 2} fill="#FBBF24" stroke="#F59E0B" strokeWidth={st.stationStroke} />
