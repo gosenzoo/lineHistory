@@ -102,6 +102,9 @@ function scaleTransform(x: number, y: number, s: number): string {
 const LABEL_MOVE_MS = 700   // 駅名の位置の移動にかける時間
 const FADE_MS = 900         // 一括の塗り替えで、元の路線の区間が消えていくのにかける時間
 const SWAP_OUTLINE_MS = 450 // 一括の塗り替えで、区間の縁取りが出る・消えるのにかける時間
+const CLOSE_GRAY_MS = 450   // 廃止: 線が縮み終わったあと、下の灰色の線が消えるのにかける時間
+const CLOSE_GRAY_COLOR = '#b8bec8'
+const CAMERA_NEAR_SKIP = 0.3 // 次の開始地点が今の画面の中心からこの割合(画面の短い辺に対して)より近ければ、カメラの移動を省く
 const BADGE_MS = 350        // 路線記号が出現するのにかける時間
 const BADGE_OUT_MS = 250    // 路線記号が消えるのにかける時間
 
@@ -309,6 +312,7 @@ interface ClosingLine {
   color: string
   pathD: string              // 消去の進む向きに合わせた d(末尾から消える)
   layers: StrokeLayer[]      // 実際に見える線(路線タイプごと)
+  grayLayers?: StrokeLayer[] // 廃止: 消える区間の全体を灰色にした線(色の線がこの上で縮み、最後に薄くなって消える)
   stationIds: string[]       // stations that disappear
   pathStationIds?: string[]  // 消える線が通っていた駅すべて(残る駅も含む。乗換駅の解除の検出用)
   restyle?: { a: number; b: number }   // 路線タイプ変更で消えていく古い見た目の線(塗り替える範囲。路線パス上の距離)
@@ -357,10 +361,14 @@ interface Props {
   styleChanges?: StyleChangeHint[]
   // 今回の変化に含まれる「区間の置き換え(塗り替え)」
   sectionSwaps?: SectionSwapHint[]
+  // アニメーションが終わったあとの状態の切り替え(同じ路線の線を1本にまとめる等)。動きなしで、カメラもそのままにして反映する
+  settle?: boolean
   // 今回の変化に含まれる「路線名の変更」の対象の路線。路線全体を縁取って見せ、色が変わるなら縁取っている間に変える
   lineRenames?: string[]
   // 路線記号の位置(「路線ID|start」「路線ID|end」→ 既定の位置からのずらし量)
   badgeOffsets?: Record<string, { dx: number; dy: number }>
+  // 路線記号を表示する端(「路線ID|start」「路線ID|end」→ true)。無い端には出さない
+  badgeShown?: Record<string, boolean>
   // カメラ: follow = 動いている場所を拡大して追跡 / overview = 全体表示のまま
   cameraMode?: CameraMode
   // 速さ・時間などの調整値(省略時は既定値)
@@ -392,7 +400,7 @@ export interface SectionCloseHint {
 
 export default function MapView({
   stations: stationsNow, mapState, geometries: geometriesNow, backgrounds, canvas, styleScale, animated = false, onAnimationsDone, showMinimap = false,
-  sectionCloses, styleChanges, sectionSwaps, lineRenames, badgeOffsets, cameraMode = 'follow', animParams,
+  sectionCloses, styleChanges, sectionSwaps, lineRenames, badgeOffsets, badgeShown, settle, cameraMode = 'follow', animParams,
 }: Props) {
   const st = getMapStyle(styleScale)
   const P = animParams ?? DEFAULT_PARAMS
@@ -407,7 +415,7 @@ export default function MapView({
     : geometriesNow
   const stationMap = new Map(stations.map(s => [s.id, s]))
   // 路線記号(路線の両端のそばに出す)
-  const badges = mapBadges(mapState.activeLines, stationMap, geometries, badgeOffsets ?? {}, st.scale)
+  const badges = mapBadges(mapState.activeLines, stationMap, geometries, badgeOffsets ?? {}, st.scale, badgeShown ?? {})
 
   const pathRefs         = useRef<Map<string, SVGPathElement>>(new Map())
   const runRefs          = useRef<Map<string, Map<number, SVGPathElement>>>(new Map())   // lineId → 枠線の白抜き区間
@@ -746,10 +754,15 @@ export default function MapView({
       const tips = new Map<string, { tip: number; dir: number; moving: boolean; ahead?: (ms: number) => number }>()
 
       // カメラが point に着き、一拍置いたら開始する。開始したら true
-      const tryStart = (a: { started: boolean; createdAt: number; arrivedAt?: number; startTime: number }, point: Pos, z = zoom) => {
+      const tryStart = (a: { started: boolean; createdAt: number; arrivedAt?: number; startTime: number; nearChecked?: boolean }, point: Pos, z = zoom) => {
         if (overview) { point = fit; z = fit.z }
         const dist = Math.hypot(cam.x - point.x, cam.y - point.y)
-        const arrived = dist < 0.04 * (vbW / cam.z) && Math.abs(cam.z - z) < 0.08 * z
+        let arrived = dist < 0.04 * (vbW / cam.z) && Math.abs(cam.z - z) < 0.08 * z
+        // 追跡: 前のイベントが終わった位置から次の開始地点が近ければ、カメラの移動を省き、今の位置からそのまま追い始める
+        if (!a.nearChecked) {
+          a.nearChecked = true
+          if (!overview && dist < CAMERA_NEAR_SKIP * Math.min(vbW, vbH) / cam.z && Math.abs(cam.z - z) < 0.25 * z) arrived = true
+        }
         if (a.arrivedAt === undefined && (arrived || now - a.createdAt > P.cameraTravelMaxMs)) a.arrivedAt = now
         if (a.arrivedAt !== undefined && now - a.arrivedAt >= P.eventStartDelayMs) {
           a.started = true
@@ -897,8 +910,16 @@ export default function MapView({
           setTransferT(sid, 1 - (at - lineElapsedRaw) / Math.max(1, P.stationArriveMs))
         }
 
+        // ── 廃止: 線が縮み終わったら、下の灰色の線を薄くして消す ──────────────────
+        const grayEl = anim.kind === 'close'
+          ? cameraGroupRef.current?.querySelector<SVGGElement>(`[data-closing="${CSS.escape(elemId)}"] [data-close-gray]`) : null
+        if (grayEl && elapsed >= TOTAL_MS) grayEl.style.opacity = String(Math.max(0, 1 - (elapsed - TOTAL_MS) / CLOSE_GRAY_MS))
+
         // ── Completion ────────────────────────────────────────────────────────
-        if (elapsed >= TOTAL_MS) {
+        if (elapsed >= TOTAL_MS && grayEl && elapsed < TOTAL_MS + CLOSE_GRAY_MS) {
+          for (const el of runEls?.values() ?? []) el.style.visibility = 'hidden'
+          anyActive = true
+        } else if (elapsed >= TOTAL_MS) {
           if (ghost) {
             // 消えていく線は、このあと描画対象から外れる。外れるまでの間に線の全体がもう一度見えてしまわないよう、
             // 描画範囲は戻さずに隠したままにする
@@ -1116,6 +1137,11 @@ export default function MapView({
     rafRef.current = requestAnimationFrame(frame)
   }
 
+  // 動いているアニメーションがあるか
+  const busyNow = () => lineAnimRef.current.size > 0 || labelAnimRef.current.size > 0 || dotAnimRef.current.size > 0
+    || labelMoveRef.current.size > 0 || !!morphRef.current || fadeRef.current.size > 0
+    || badgeAnimRef.current.size > 0 || badgeGhostRef.current.size > 0
+
   function stopRaf() {
     if (rafRef.current !== null) { cancelAnimationFrame(rafRef.current); rafRef.current = null }
   }
@@ -1207,6 +1233,12 @@ export default function MapView({
       overviewFitRef.current = null
       morphRef.current = null
       setMorph(null)
+      remember()
+      syncMinimap()
+      return
+    }
+    if (settle && !busyNow()) {
+      // アニメーションが終わったあとの切り替え: 今の状態をそのまま覚えるだけ
       remember()
       syncMinimap()
       return
@@ -1534,6 +1566,7 @@ export default function MapView({
               lineId: sc.lineId, color: prev.color,
               pathD: linePath(sc.eraseFrom === 'start' ? [...pts].reverse() : pts, st.scale),
               layers: lineRuns(pts, st.scale).flatMap(r => runLayers(r, prev.color, st)),
+              grayLayers: lineRuns(pts, st.scale).flatMap(r => runLayers(r, CLOSE_GRAY_COLOR, st)),
               stationIds: sectionIds.filter(sid => !currentStationIds.has(sid)),
               pathStationIds: sectionIds,
             })
@@ -1636,6 +1669,7 @@ export default function MapView({
         animId: `close-${lineId}-${Math.round(now)}`,
         lineId, color: prev.color, pathD,
         layers: lineRuns(pts, st.scale).flatMap(r => runLayers(r, prev.color, st)),
+        grayLayers: lineRuns(pts, st.scale).flatMap(r => runLayers(r, CLOSE_GRAY_COLOR, st)),
         stationIds: prev.stationIds.filter(sid => !currentStationIds.has(sid)),
         pathStationIds: prev.stationIds,
       })
@@ -2078,6 +2112,12 @@ export default function MapView({
             {cl.fade && (
               <path d={cl.pathD} fill="none" stroke={cl.color} strokeWidth={st.lineWidth * 1.14} strokeLinecap="round" strokeLinejoin="round" />
             )}
+            {/* 廃止: 消える区間の全体を灰色にした線。色の線がこの上で縮む */}
+            {cl.grayLayers && (
+              <g data-close-gray>
+                {cl.grayLayers.map((l, i) => <LayerPath key={i} layer={l} />)}
+              </g>
+            )}
             {cl.layers.map((l, i) => (
               <LayerPath key={i} layer={l} pathRef={el => setRunRef(closingRunRefs.current, cl.animId, i, el)} />
             ))}
@@ -2158,7 +2198,7 @@ export default function MapView({
 
     {/* ミニマップ(右上): 路線網の全体。線の描画範囲は syncMinimap で本体にそろえる */}
     {showMinimap && (mapState.activeLines.length > 0 || closingLines.length > 0) && (
-      <div className="absolute top-3 right-3 w-44 bg-white/85 backdrop-blur-sm rounded-xl shadow-md p-1.5 pointer-events-none">
+      <div className="absolute top-3 right-3 w-44 portrait:w-28 bg-white/85 backdrop-blur-sm rounded-xl shadow-md p-1.5 pointer-events-none">
         <svg viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`} className="w-full block">
           {mapState.activeLines.map(({ line, stationIds }) => {
             const geo = geometries.find(g => g.lineId === line.id)

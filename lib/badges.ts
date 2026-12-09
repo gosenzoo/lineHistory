@@ -18,6 +18,7 @@ export interface MapBadge {
   ay: number
   size: number         // 記号の高さ
   sig: string          // 見た目と位置を表す文字列(変わったら、消して出し直す)
+  hidden?: boolean     // 非表示の端(編集画面で、薄く出すために含めたもの)
 }
 
 export const badgeKey = (lineId: string, end: BadgeEnd) => `${lineId}|${end}`
@@ -33,9 +34,13 @@ export function mapBadges(
   geometries: LineGeometry[],
   offsets: Record<string, { dx: number; dy: number }>,
   scale: number,
+  // 表示する端(「路線ID|start」「路線ID|end」→ true)。路線記号は、表示にした端にだけ出る
+  shown: Record<string, boolean>,
+  // 非表示の端も含める(hidden = true で返す。編集画面用)
+  includeHidden = false,
 ): MapBadge[] {
   const out: MapBadge[] = []
-  const size = 13 * scale
+  const size = 19.5 * scale
   for (const { line, stationIds } of activeLines) {
     if (stationIds.length < 2 || stationIds.some(id => !stationMap.has(id))) continue
     const pts = buildLinePoints(stationIds, stationMap, geometries.find(g => g.lineId === line.id))
@@ -49,12 +54,14 @@ export function mapBadges(
       // 駅名は駅の真上に出るので、上へ向かう端では、駅名のぶん遠くへ離す
       const d = size * 0.5 + 9 * scale + (uy < -0.3 ? 15 * scale * -uy : 0)
       const key = badgeKey(line.id, end)
+      if (!shown[key] && !includeHidden) continue
       const off = offsets[key]
       const x = a.x + ux * d + (off?.dx ?? 0) * scale, y = a.y + uy * d + (off?.dy ?? 0) * scale
       const stationId = end === 'start' ? stationIds[0] : stationIds[stationIds.length - 1]
       out.push({
         key, lineId: line.id, end, stationId, text, color: line.color, x, y, ax: a.x, ay: a.y, size,
         sig: `${stationId}|${x.toFixed(1)},${y.toFixed(1)}|${text}|${line.color}`,
+        ...(shown[key] ? {} : { hidden: true }),
       })
     }
   }

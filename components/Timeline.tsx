@@ -13,7 +13,7 @@ const fmt = (m: string | undefined) => (m ? m.replace('-', '/') : '')
 // 再生バー(月単位)
 export default function Timeline({ months, monthIdx, isPlaying, onMonthChange, onPlayPause }: Props) {
   return (
-    <div className="flex items-center gap-4 px-6 py-3 bg-slate-900 border-t border-slate-700">
+    <div className="flex items-center gap-4 portrait:gap-2 px-6 portrait:px-3 py-3 portrait:py-2 bg-slate-900 border-t border-slate-700 shrink-0">
       <button
         onClick={onPlayPause}
         className="w-10 h-10 rounded-full bg-blue-600 hover:bg-blue-500 active:bg-blue-700 flex items-center justify-center text-white text-lg transition-colors"

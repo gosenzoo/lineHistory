@@ -42,7 +42,8 @@ export function eventProblems(data: Pick<RailwayData, 'stations' | 'lines' | 'ev
 
   for (const e of sortEvents(data.events)) {
     const before = computeMapState(data.stations, data.lines, data.events, e.date, e.orderIndex - 1)
-    const lineOf = (id: string) => before.activeLines.find(l => l.line.id === id)?.stationIds
+    // 1本にまとめられて無くなった線を指すイベントは、まとめた先の線を見る
+    const lineOf = (id: string) => before.activeLines.find(l => l.line.id === (before.activeLines.some(x => x.line.id === id) ? id : before.lineAlias?.[id] ?? id))?.stationIds
     const bad = (message: string) => out.push({ eventId: e.id, message })
     const needLine = (id: string): string[] | undefined => {
       const ids = lineOf(id)

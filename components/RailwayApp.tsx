@@ -4,7 +4,7 @@ import { useState, useCallback, useEffect, useMemo } from 'react'
 import Link from 'next/link'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import { loadData } from '@/lib/store'
-import { computeMapState, stationsAt, geometriesAt, hasMoves, linesAt, badgeOffsetsAt } from '@/lib/engine'
+import { computeMapState, stationsAt, geometriesAt, hasMoves, linesAt, badgesAt } from '@/lib/engine'
 import { cameraOf } from '@/lib/camera'
 import type { RailwayData, RailwayEvent, Line } from '@/lib/types'
 import MapView, { type SectionCloseHint, type StyleChangeHint, type SectionSwapHint } from './MapView'
@@ -58,7 +58,7 @@ function buildPlaySteps(events: RailwayEvent[], months: string[]): PlayStep[] {
         ev => ev.date === e.date && ev.orderIndex === e.orderIndex
           && (ev.type === 'line_open' || ev.type === 'line_extend' || ev.type === 'line_close' || ev.type === 'section_close'
             || ev.type === 'line_style_change' || ev.type === 'line_repaint' || ev.type === 'line_rename'
-            || !!ev.badgeOffsets               // 路線記号を出し直すアニメーションが終わるまで待つ
+            || !!ev.badgeOffsets || !!ev.badgeShown               // 路線記号を出し直すアニメーションが終わるまで待つ
             || ev.type === 'station_open'      // 駅開業も、駅の出現アニメーションが終わるまで待つ
             || ev.type === 'station_close'     // 廃駅も、駅が消えるアニメーションが終わるまで待つ
             || !!ev.labelOffsets               // 駅名の位置の移動が終わるまで待つ
@@ -167,8 +167,12 @@ export default function RailwayApp() {
 
   // ── Derived state ─────────────────────────────────────────────────────────
 
+  // 再生中、アニメーションが終わるまでは、このイベントでつながった同じ路線の線をまだ1本にまとめない
+  // (つながる前の線の形のままアニメーションし、終わったら、動きなしで1本にまとめた状態へ切り替える)
+  const settled = animDoneStep === stepIdx
+  const noMerge = isPlaying && !settled && !!currentStep && currentStep.orderIndex !== undefined && !currentStep.movesOnly
   const mapState = currentStep
-    ? computeMapState(data.stations, data.lines, data.events, currentStep.date, currentStep.orderIndex, currentStep.movesOnly)
+    ? computeMapState(data.stations, data.lines, data.events, currentStep.date, currentStep.orderIndex, currentStep.movesOnly, noMerge)
     : { activeLines: [], activeStationIds: new Set<string>() }
 
   const handleMonthChange = useCallback((idx: number) => {
@@ -243,13 +247,14 @@ export default function RailwayApp() {
       .map(al => al.line.id)))
   // その時点の路線名・路線記号・路線色と、路線記号の位置
   const linesNow = currentStep ? linesAt(data.lines, data.events, currentStep.date, currentStep.orderIndex, currentStep.movesOnly) : data.lines
-  const badgeOffsets = currentStep ? badgeOffsetsAt(data.events, currentStep.date, currentStep.orderIndex) : {}
+  const { shown: badgeShown, offsets: badgeOffsets } = currentStep
+    ? badgesAt(data, currentStep.date, currentStep.orderIndex, currentStep.movesOnly, noMerge) : { shown: {}, offsets: {} }
 
   // カメラ: 全体表示のイベントが1つでもあれば全体表示
   const cameraMode = groupEvents.some(e => cameraOf(e) === 'overview') ? 'overview' : 'follow'
 
   // その時点の路線の形・路線タイプ(イベントから求める)
-  const geometries = currentStep ? geometriesAt(data, currentStep.date, currentStep.orderIndex, currentStep.movesOnly) : data.geometries
+  const geometries = currentStep ? geometriesAt(data, currentStep.date, currentStep.orderIndex, currentStep.movesOnly, noMerge) : data.geometries
 
   // 凡例: 現在ある路線を、最初に登場した順に並べる
   const legendLines = (() => {
@@ -284,11 +289,11 @@ export default function RailwayApp() {
     : undefined
 
   return (
-    <div className="flex flex-col h-screen bg-slate-950">
-      <header className="flex items-center justify-between px-6 py-3 bg-slate-900 border-b border-slate-700 shrink-0">
-        <h1 className="text-slate-100 font-bold text-lg tracking-wide">路線歴史アニメーション</h1>
-        <div className="flex items-center gap-4">
-          <span className="text-blue-400 font-mono text-2xl font-bold tabular-nums">{curYear}年{curMonth}月</span>
+    <div className="flex flex-col h-dvh bg-slate-950">
+      <header className="flex items-center justify-between gap-2 px-6 portrait:px-3 py-3 portrait:py-2 bg-slate-900 border-b border-slate-700 shrink-0">
+        <h1 className="text-slate-100 font-bold text-lg portrait:text-sm tracking-wide truncate">路線歴史アニメーション</h1>
+        <div className="flex items-center gap-4 portrait:gap-2 shrink-0">
+          <span className="text-blue-400 font-mono text-2xl portrait:text-lg font-bold tabular-nums">{curYear}年{curMonth}月</span>
           <button
             onClick={() => setShowParams(true)}
             className="text-xs text-slate-400 hover:text-white border border-slate-600 hover:border-slate-400 px-3 py-1 rounded transition-colors"
@@ -301,8 +306,9 @@ export default function RailwayApp() {
         </div>
       </header>
 
-      <div className="flex flex-1 overflow-hidden">
-        <main className="flex-1 overflow-hidden relative" style={{ fontFamily: MAP_FONT }}>
+      {/* 縦画面では、地図の下にイベントの一覧を置く */}
+      <div className="flex portrait:flex-col flex-1 overflow-hidden">
+        <main className="flex-1 min-h-0 overflow-hidden relative" style={{ fontFamily: MAP_FONT }}>
           <MapView
             stations={currentStep ? stationsAt(data.stations, data.events, currentStep.date, currentStep.orderIndex, currentStep.movesOnly) : data.stations}
             mapState={mapState}
@@ -311,6 +317,7 @@ export default function RailwayApp() {
             canvas={data.canvas}
             styleScale={data.styleScale}
             animated={isPlaying}
+            settle={isPlaying && settled}
             onAnimationsDone={handleAnimationsDone}
             showMinimap
             sectionCloses={sectionCloses}
@@ -318,6 +325,7 @@ export default function RailwayApp() {
             sectionSwaps={sectionSwaps}
             lineRenames={renamedLineIds}
             badgeOffsets={badgeOffsets}
+            badgeShown={badgeShown}
             cameraMode={cameraMode}
             animParams={params}
           />
@@ -331,7 +339,7 @@ export default function RailwayApp() {
                   <div key={e.id} className="flex items-center gap-2 py-0.5">
                     {line && <LineBadge line={line} size={30} />}
                     <div className="min-w-0">
-                      <p className="text-slate-900 font-bold text-lg leading-tight truncate">{e.label}</p>
+                      <p className="text-slate-900 font-bold text-lg portrait:text-sm leading-tight truncate">{e.label}</p>
                       <p className="text-xs font-medium leading-tight" style={{ color: line?.color ?? '#475569' }}>
                         {formatDate(e.date)}
                       </p>

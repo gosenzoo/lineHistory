@@ -241,14 +241,16 @@ export default function AdminApp() {
   }
 
   const selectedEvent = data.events.find(e => e.id === selectedEventId)
+  // すべてのイベントを反映した、今の駅名
+  const latestStations = stationsAt(data.stations, data.events)
   const sortedEvents = [...data.events].sort((a, b) => {
     const d = a.date.localeCompare(b.date)
     return d !== 0 ? d : a.orderIndex - b.orderIndex
   })
 
   return (
-    <div className="flex flex-col h-screen bg-slate-950 text-slate-200">
-      <header className="flex items-center gap-4 px-6 py-3 bg-slate-900 border-b border-slate-700 shrink-0">
+    <div className="flex flex-col h-dvh bg-slate-950 text-slate-200">
+      <header className="flex flex-wrap items-center gap-x-4 gap-y-1 px-6 portrait:px-3 py-3 portrait:py-2 bg-slate-900 border-b border-slate-700 shrink-0">
         <Link href="/" className="text-slate-400 hover:text-white text-sm transition-colors">← 路線図</Link>
         <h1 className="font-bold text-lg flex-1">管理画面</h1>
         <div className="flex gap-1">
@@ -305,9 +307,10 @@ export default function AdminApp() {
       </header>
       {showParams && <ParamsDialog params={animParams} onChange={setAnimParams} onClose={() => setShowParams(false)} />}
 
-      <div className="flex flex-1 overflow-hidden">
+      {/* 縦画面では、地図を上、操作パネルを下に置く */}
+      <div className="flex portrait:flex-col-reverse flex-1 overflow-hidden">
         {/* Left panel */}
-        <aside className="w-80 bg-slate-900 border-r border-slate-700 flex flex-col shrink-0">
+        <aside className="w-80 portrait:w-full portrait:h-[48%] bg-slate-900 border-r portrait:border-r-0 portrait:border-t border-slate-700 flex flex-col shrink-0">
           {/* Tabs */}
           <div className="flex border-b border-slate-700 shrink-0">
             {(['events', 'lines', 'stations', 'canvas'] as LeftTab[]).map(tab => (
@@ -680,15 +683,24 @@ export default function AdminApp() {
                 <p className="text-slate-500 text-sm p-4">駅がありません。駅はイベントの追加時に地図上で配置します。</p>
               ) : (
                 data.stations.map(s => {
+                  // 「駅の変更」イベントで改称された駅は、今の駅名も出す(入力欄は、開業したときの駅名)
+                  const latest = latestStations.find(x => x.id === s.id)
+                  const renamed = !!latest && (latest.name !== s.name || (latest.reading ?? '') !== (s.reading ?? ''))
                   const update = (patch: { name?: string; reading?: string }) =>
                     handleDataUpdate({ ...data, stations: data.stations.map(x => (x.id === s.id ? { ...x, ...patch } : x)) })
-                  const inputCls = 'w-full bg-slate-700 text-white text-sm rounded px-2 py-1 border border-slate-600 focus:border-blue-400 outline-none'
+                  const inputCls = 'flex-1 min-w-0 bg-slate-700 text-white text-sm rounded px-2 py-1 border border-slate-600 focus:border-blue-400 outline-none'
                   return (
                     <div
                       key={s.id}
                       onClick={() => setSelectedStationId(s.id)}
-                      className={`px-4 py-2 flex gap-2 ${selectedStationId === s.id ? 'bg-slate-700/60' : ''}`}
+                      className={`px-4 py-2 flex flex-wrap gap-x-2 gap-y-1 ${selectedStationId === s.id ? 'bg-slate-700/60' : ''}`}
                     >
+                      {renamed && (
+                        <p className="w-full text-xs text-amber-300">
+                          今の駅名: {latest!.name}{latest!.reading ? `(${latest!.reading})` : ''}
+                          <span className="text-slate-400"> ／ 下は開業時の駅名(改称は「駅の変更」イベント)</span>
+                        </p>
+                      )}
                       <input
                         type="text" value={s.name} aria-label="駅名" placeholder="駅名"
                         onChange={e => update({ name: e.target.value })}
@@ -712,7 +724,7 @@ export default function AdminApp() {
         </aside>
 
         {/* 右側: 常にキャンバス。各タブの操作はこの中で行う */}
-        <main className="flex-1 overflow-hidden relative">
+        <main className="flex-1 min-h-0 overflow-hidden relative">
           {/* イベントの追加・編集中は、フォーム側がここに地図(その日付時点の路線)を描く */}
           <div ref={setMapHost} className={leftTab === 'events' && eventsMode !== 'list' ? 'h-full' : 'hidden'} />
 

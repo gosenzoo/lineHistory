@@ -170,14 +170,14 @@ export function LineStroke({ runs, color, style, opacity = 1 }: {
   )
 }
 
-// 路線図の上に出す路線記号(角丸の四角に路線色、白い文字)
+// 路線図の上に出す路線記号(角丸の四角に路線色、白い文字。縁取りは無し)
 export function MapLineBadge({ x, y, text, color, size }: { x: number; y: number; text: string; color: string; size: number }) {
   const w = badgeWidth(text, size)
   const n = [...text].length
   return (
     <g>
       <rect x={x - w / 2} y={y - size / 2} width={w} height={size} rx={size * 0.22}
-        fill={color} stroke="#ffffff" strokeWidth={size * 0.1} />
+        fill={color} />
       <text x={x} y={y} textAnchor="middle" dominantBaseline="central"
         fontSize={size * (n >= 3 ? 0.56 : 0.7)} fontWeight={700} fill="#ffffff" style={{ userSelect: 'none' }}>
         {text}

@@ -43,6 +43,10 @@ interface Props {
   // 路線記号を動かした(undefined = 「元に戻す」)
   onBadgeMove?: (key: string, offset: { dx: number; dy: number } | undefined) => void
   canResetBadge?: (key: string) => boolean
+  // 路線記号を表示する端(「路線ID|start」「路線ID|end」→ true)。非表示の端は薄く出す
+  badgeShown?: Record<string, boolean>
+  // 路線記号の表示・非表示を切り替えた
+  onBadgeShow?: (key: string, shown: boolean) => void
 }
 
 // 選択中のものが路線記号のとき、selectedId は「badge:」+ 路線記号のキー
@@ -51,7 +55,7 @@ const BADGE_PREFIX = 'badge:'
 // 駅名をクリック・タップで選び、ドラッグして位置を動かす地図(駅タブ・イベント編集で使う)
 export default function StationLabelEditor({
   stations, mapState, geometries, canvas, styleScale, backgrounds, selectedId, onSelect, onMove, canReset, resetLabel,
-  badgeOffsets, onBadgeMove, canResetBadge,
+  badgeOffsets, onBadgeMove, canResetBadge, badgeShown, onBadgeShow,
 }: Props) {
   const data = { canvas, backgrounds }
   const svgRef = useRef<SVGSVGElement>(null)
@@ -64,7 +68,7 @@ export default function StationLabelEditor({
   const st = getMapStyle(styleScale)
   const su = stationUnits(stations, mapState.activeLines)   // 乗換駅のまとまり
   const activeStations = stations.filter(s => mapState.activeStationIds.has(s.id))
-  const badges = badgeOffsets ? mapBadges(mapState.activeLines, stationMap, geometries, badgeOffsets, st.scale) : []
+  const badges = badgeOffsets ? mapBadges(mapState.activeLines, stationMap, geometries, badgeOffsets, st.scale, badgeShown ?? {}, true) : []
 
   const vbX = -(data.canvas?.left ?? 0)
   const vbY = -(data.canvas?.top ?? 0)
@@ -209,7 +213,9 @@ export default function StationLabelEditor({
                   stroke={SELECT_COLOR} strokeWidth={1 * px} strokeDasharray={`${4 * px} ${3 * px}`}
                   style={{ pointerEvents: 'none' }} />
               )}
-              <MapLineBadge x={b.x} y={b.y} text={b.text} color={b.color} size={b.size} />
+              <g opacity={b.hidden ? 0.28 : 1}>
+                <MapLineBadge x={b.x} y={b.y} text={b.text} color={b.color} size={b.size} />
+              </g>
               <rect
                 x={b.x - w / 2 - 2 * px} y={b.y - b.size / 2 - 2 * px} width={w + 4 * px} height={b.size + 4 * px} rx={3 * px}
                 fill="transparent"
@@ -224,7 +230,7 @@ export default function StationLabelEditor({
       </svg>
 
       <div className="absolute top-2 left-2 bg-slate-800/80 text-slate-300 text-xs px-2 py-1 rounded pointer-events-none">
-        {badgeOffsets ? '駅名・路線記号' : '駅名'}をクリック・タップで選択 ／ ドラッグで移動 ／ 2本指: 地図の移動・拡大縮小
+        {badgeOffsets ? '駅名・路線記号(薄いものは非表示。選ぶと表示にできる)' : '駅名'}をクリック・タップで選択 ／ ドラッグで移動 ／ 2本指: 地図の移動・拡大縮小
       </div>
 
       <div className="absolute top-2 right-2 flex gap-2">
@@ -234,6 +240,14 @@ export default function StationLabelEditor({
             className="text-xs bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-600 px-2.5 py-1 rounded"
           >
             「{selected.name}」{resetLabel ?? 'の位置を元に戻す'}
+          </button>
+        )}
+        {selectedBadge && onBadgeShow && (
+          <button
+            onClick={() => onBadgeShow(selectedBadge.key, !!selectedBadge.hidden)}
+            className="text-xs bg-blue-700/90 hover:bg-blue-600 text-white border border-blue-500 px-2.5 py-1 rounded"
+          >
+            路線記号「{selectedBadge.text}」を{selectedBadge.hidden ? '表示する' : '非表示にする'}
           </button>
         )}
         {selectedBadge && (canResetBadge ? canResetBadge(selectedBadge.key) : !!badgeOffsets?.[selectedBadge.key]) && (

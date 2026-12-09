@@ -38,6 +38,8 @@ export interface ActiveLine {
 export interface MapState {
   activeLines: ActiveLine[]
   activeStationIds: Set<string>
+  // 同じ路線の別の線とつながって1本にまとめられ、無くなった線 → まとめた先の線
+  lineAlias?: Record<string, string>
 }
 
 interface BaseEvent {
@@ -54,6 +56,9 @@ interface BaseEvent {
   // このイベントで決める路線記号の位置(「路線ID|start」「路線ID|end」→ 既定の位置からのずらし量。路線スケール 1 のときの値)。
   // start = 路線の始点側の端、end = 終点側の端。以降のイベントで動かすまで、この位置になる
   badgeOffsets?: Record<string, { dx: number; dy: number }>
+  // このイベントで決める路線記号の表示・非表示(「路線ID|start」「路線ID|end」→ 表示するか)。
+  // 路線記号は、表示にするまで出ない。以降のイベントで変えるまで、その状態になる
+  badgeShown?: Record<string, boolean>
   // このイベントで動かす駅の移動先(駅ID → 新しい座標)。前からある駅が対象で、以降はこの座標になる。
   // 再生時は、イベント本体のアニメーションの前に、元の位置から新しい位置へ動く
   stationMoves?: Record<string, { x: number; y: number }>

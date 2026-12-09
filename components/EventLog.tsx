@@ -56,22 +56,22 @@ export default function EventLog({ events, current, onSelect }: Props) {
 
   if (!open) {
     return (
-      <aside className="w-9 shrink-0 bg-slate-900 border-l border-slate-700 flex flex-col items-center">
+      <aside className="w-9 portrait:w-full portrait:h-9 shrink-0 bg-slate-900 border-l portrait:border-l-0 portrait:border-t border-slate-700 flex flex-col items-center">
         <button
           onClick={() => setOpen(true)}
           title="イベントの一覧を開く" aria-label="イベントの一覧を開く"
-          className="w-full flex-1 flex flex-col items-center gap-2 pt-3 text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+          className="w-full flex-1 flex flex-col portrait:flex-row portrait:justify-center items-center gap-2 pt-3 portrait:pt-0 text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
         >
-          <span className="text-lg leading-none">‹</span>
-          <span className="text-xs font-bold" style={{ writingMode: 'vertical-rl' }}>イベント</span>
+          <span className="text-lg leading-none portrait:rotate-90">‹</span>
+          <span className="text-xs font-bold [writing-mode:vertical-rl] portrait:[writing-mode:horizontal-tb]">イベント</span>
         </button>
       </aside>
     )
   }
 
   return (
-    <aside className="w-64 shrink-0 bg-slate-900 border-l border-slate-700 flex flex-col">
-      <div className="px-4 py-3 border-b border-slate-700 relative">
+    <aside className="w-64 portrait:w-full portrait:h-[30%] shrink-0 bg-slate-900 border-l portrait:border-l-0 portrait:border-t border-slate-700 flex flex-col">
+      <div className="px-4 py-3 portrait:py-1.5 border-b border-slate-700 relative">
         <button
           onClick={() => setOpen(false)}
           title="イベントの一覧を右へ閉じる" aria-label="イベントの一覧を閉じる"

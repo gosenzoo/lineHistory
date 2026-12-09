@@ -1,7 +1,7 @@
 // 駅のまとまり(同じ駅として扱う駅どうし)と、乗換駅アイコンの形
 
 interface StationLike { id: string; x: number; y: number; linkedTo?: string; ownName?: boolean; transferLook?: 'link' }
-interface ActiveLineLike { line: { color: string }; stationIds: string[] }
+interface ActiveLineLike { line: { id?: string; parentLineId?: string; color: string }; stationIds: string[] }
 
 // 駅 id → まとまりの代表 id(linkedTo をたどった先)。相手が無くなっていれば自分自身
 export function makeGroupKey(stations: { id: string; linkedTo?: string }[]): (id: string) => string {
@@ -54,8 +54,13 @@ export interface StationUnit {
 export function stationUnits(stations: StationLike[], activeLines: ActiveLineLike[]) {
   const keyOf = makeGroupKey(stations)
   // 駅 → 通る路線(index と色)
+  // 同じ路線の線どうし(分かれた区間・離れた区間)は、1つの路線として数える(同じ駅で接していても乗換駅にしない)
+  const rootIdx = new Map<string, number>()
   const linesAt = new Map<string, { idx: number; color: string }[]>()
-  activeLines.forEach(({ line, stationIds }, idx) => {
+  activeLines.forEach(({ line, stationIds }, i) => {
+    const root = line.parentLineId ?? line.id
+    const idx = root === undefined ? i : rootIdx.get(root) ?? i
+    if (root !== undefined && !rootIdx.has(root)) rootIdx.set(root, i)
     for (const sid of new Set(stationIds)) {
       const arr = linesAt.get(sid)
       if (arr) arr.push({ idx, color: line.color }); else linesAt.set(sid, [{ idx, color: line.color }])

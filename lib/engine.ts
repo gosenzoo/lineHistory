@@ -58,13 +58,32 @@ const isPartial = (e: RailwayEvent, upToDate: string | undefined, upToOrderIndex
   movesOnly && e.date === upToDate && e.orderIndex === upToOrderIndex
 
 // イベントを順に適用して、路線ごとの駅の並びと(withGeo のとき)駅間の形を求める
+// lines: 同じ路線の線どうし(分かれた区間・離れた区間)を見分けるために使う。
+// noMergeLast: 最後のイベントでつながった同じ路線の線を、まだ1本にまとめない(再生中、アニメーションが終わるまでの状態)
 function fold(
   stations: Station[], events: RailwayEvent[],
   upToDate: string | undefined, upToOrderIndex: number | undefined, withGeo: boolean, movesOnly = false,
+  lines: Line[] = [], noMergeLast = false,
 ) {
   const filtered = sortEvents(events.filter(e => inRange(e, upToDate, upToOrderIndex)))
   // 同じ駅として扱う駅(乗換駅は路線ごとに別の駅)
   const keyOf = makeGroupKey(stations)
+  // 線 → 大元の路線(分かれた区間・離れた区間は、元の路線と同じ路線)
+  const roots = new Map<string, string>(lines.flatMap(l => (l.parentLineId ? [[l.id, l.parentLineId] as [string, string]] : [])))
+  const rootOf = (lineId: string) => roots.get(lineId) ?? lineId
+  // 1本にまとめられて無くなった線・駅 → まとめた先(あとのイベントが古い ID を指していても追えるようにする)
+  const lineAlias = new Map<string, string>()
+  const stationAlias = new Map<string, string>()
+  // 路線記号(「線ID|start」「線ID|end」)の表示・非表示と位置。線が分かれる・つながるときは、端に付いて移る
+  const bShown = new Map<string, boolean>()
+  const bOff = new Map<string, { dx: number; dy: number }>()
+  const moveBadge = (from: string, to: string) => {
+    for (const m of [bShown, bOff] as Map<string, unknown>[]) {
+      if (m.has(from)) m.set(to, m.get(from)); else m.delete(to)
+      m.delete(from)
+    }
+  }
+  const dropBadge = (key: string) => { bShown.delete(key); bOff.delete(key) }
 
   const activeLinesMap = new Map<string, string[]>()
   // 路線 → 駅間の形。廃止された路線・区間の形も残しておく(消去アニメーションで使う)
@@ -72,7 +91,7 @@ function fold(
   // 路線 → 路線タイプの上書き(線の途中の点を端にした「路線タイプ変更」)
   const restyles = new Map<string, LineRestyle[]>()
   // 駅の位置(イベントで動かした駅は、その時点の位置)
-  const pos = new Map<string, { x: number; y: number }>(withGeo ? stations.map(s => [s.id, { x: s.x, y: s.y }]) : [])
+  const pos = new Map<string, { x: number; y: number }>(stations.map(s => [s.id, { x: s.x, y: s.y }]))
   const posOf = (id: string) => pos.get(id)
   const getSegs = (lineId: string) => segs.get(lineId) ?? []
   const setSeg = (lineId: string, seg: LineSegmentGeometry) => {
@@ -141,6 +160,9 @@ function fold(
       activeLinesMap.set(lineId, head)
       if (tail.length >= 2 && tailLineId) {
         activeLinesMap.set(tailLineId, tail)
+        if (!roots.has(tailLineId)) roots.set(tailLineId, rootOf(lineId))
+        // 元の路線の終点側の端は、後ろ側の線の端になる
+        moveBadge(`${lineId}|end`, `${tailLineId}|end`)
         // 後ろ側の路線は、元の路線の形を引き継ぐ
         if (withGeo) {
           segs.set(tailLineId, [...getSegs(lineId)])
@@ -156,6 +178,16 @@ function fold(
 
   // 別の路線の区間を置き換える(塗り替える): 元の路線から区間を外し、その形を控えておく。
   // 戻り値は、置き換える側の路線の駅 ID に直した駅間の形(元の路線の向きの並び)
+  let carried: { from: string; at: string }[] = []
+  const carryBadges = (lineId: string) => {
+    const list = activeLinesMap.get(lineId)
+    for (const c of carried) {
+      if (!bShown.has(c.from) && !bOff.has(c.from)) continue
+      if (list && list[0] === c.at) moveBadge(c.from, `${lineId}|start`)
+      else if (list && list[list.length - 1] === c.at) moveBadge(c.from, `${lineId}|end`)
+    }
+    carried = []
+  }
   const takeSections = (takeovers: Takeover[] | undefined): { as: [string, string]; chain: LineSegmentGeometry[] }[] => {
     const out: { as: [string, string]; chain: LineSegmentGeometry[] }[] = []
     for (const t of takeovers ?? []) {
@@ -165,6 +197,9 @@ function fold(
       if (i === -1 || j === -1 || i === j) continue
       let as = t.as
       if (i > j) { [i, j] = [j, i]; as = [as[1], as[0]] }
+      // 区間が元の路線の端まで届いているなら、その端の路線記号は、置き換えた側の路線の端へ移す
+      if (i === 0) carried.push({ from: `${t.lineId}|start`, at: as[0] })
+      if (j === list.length - 1) carried.push({ from: `${t.lineId}|end`, at: as[1] })
       if (withGeo) {
         const section = list.slice(i, j + 1)
         const mapped = [as[0], ...section.slice(1, -1), as[1]]
@@ -204,9 +239,113 @@ function fold(
     }
   }
 
-  for (const event of filtered) {
+  // 同じ路線の線どうしが端でつながっていたら、1本の線にまとめる。
+  // つながっている = 端の駅が同じ駅、または同じ座標にある乗換駅どうし(この場合、駅も1つにまとめる)。
+  // 残す側は、このイベントの前からあった線(existed)。その中では、このイベントの線(prefer)を優先する
+  const sameNode = (a: string, b: string) => {
+    if (a === b) return true
+    if (keyOf(a) !== keyOf(b)) return false
+    const pa = pos.get(a), pb = pos.get(b)
+    return !!pa && !!pb && pa.x === pb.x && pa.y === pb.y
+  }
+  // dry = true: 実際にはまとめず、まとめることになる線と、つながる端だけを返す
+  const mergePieces = (existed: Set<string>, prefer: string | undefined, dry = false) => {
+    const map = dry ? new Map([...activeLinesMap].map(([k, v]) => [k, [...v]])) : activeLinesMap
+    const found: { lineIds: [string, string]; junctions: [string, string] }[] = []
+    for (let guard = 0; guard < 100; guard++) {
+      const all = [...map.keys()]
+      const rank = (id: string) => (existed.has(id) ? (id === prefer ? 0 : 1) : 2)
+      const ids = all.map((id, i) => ({ id, i })).sort((a, b) => rank(a.id) - rank(b.id) || a.i - b.i).map(x => x.id)
+      let done = false
+      outer: for (const pId of ids) {
+        for (const qId of ids) {
+          if (pId === qId || rootOf(pId) !== rootOf(qId)) continue
+          const p = map.get(pId)!, q = map.get(qId)!
+          if (p.length < 2 || q.length < 2) continue
+          const pS = p[0], pE = p[p.length - 1], qS = q[0], qE = q[q.length - 1]
+          // 両方の端でつながる(輪になる)場合は、まとめない
+          let joined: string[], dropped: string, kept: string, reversed: boolean
+          if (sameNode(pE, qS) && !sameNode(pS, qE)) { joined = [...p, ...q.slice(1)]; dropped = qS; kept = pE; reversed = false }
+          else if (sameNode(pE, qE) && !sameNode(pS, qS)) { joined = [...p, ...[...q].reverse().slice(1)]; dropped = qE; kept = pE; reversed = true }
+          else if (sameNode(pS, qE) && !sameNode(pE, qS)) { joined = [...q.slice(0, -1), ...p]; dropped = qE; kept = pS; reversed = false }
+          else if (sameNode(pS, qS) && !sameNode(pE, qE)) { joined = [...[...q].reverse().slice(0, -1), ...p]; dropped = qS; kept = pS; reversed = true }
+          else continue
+          if (new Set(joined).size !== joined.length) continue
+          // つながる端(p 側, q 側)と、q の反対側の端
+          const pEnd = kept === pE ? 'end' : 'start'
+          const qEnd = dropped === qS ? 'start' : 'end', qFar = qEnd === 'start' ? 'end' : 'start'
+          found.push({ lineIds: [pId, qId], junctions: [`${pId}|${pEnd}`, `${qId}|${qEnd}`] })
+          if (dry) { map.set(pId, joined); map.delete(qId); done = true; break outer }
+          // 路線記号: q の反対側の端が、まとめた線の端になる。q の端に指定が無ければ、p の端の指定をそのまま使う
+          // (延伸と同じく、記号は新しい端へ移る)
+          if (bShown.has(`${qId}|${qFar}`) || bOff.has(`${qId}|${qFar}`)) moveBadge(`${qId}|${qFar}`, `${pId}|${pEnd}`)
+          dropBadge(`${qId}|${qEnd}`)
+          if (withGeo) {
+            const m = (id: string) => (id === dropped ? kept : id)
+            const old = getSegs(qId)
+            const chain = q.slice(0, -1).map((a, k): LineSegmentGeometry => {
+              const seg = old.find(x => x.fromStationId === a && x.toStationId === q[k + 1])
+              return { ...seg, waypoints: seg?.waypoints ?? [], lineId: undefined, fromStationId: m(a), toStationId: m(q[k + 1]) }
+            })
+            for (const seg of reversed ? reverseChain(chain) : chain) setSeg(pId, seg)
+            const rs = [...(restyles.get(pId) ?? []), ...(restyles.get(qId) ?? [])]
+            if (rs.length > 0) restyles.set(pId, rs)
+          }
+          activeLinesMap.set(pId, joined)
+          activeLinesMap.delete(qId)
+          lineAlias.set(qId, pId)
+          for (const [k, v] of lineAlias) if (v === qId) lineAlias.set(k, pId)
+          if (dropped !== kept) {
+            stationAlias.set(dropped, kept)
+            for (const [k, v] of stationAlias) if (v === dropped) stationAlias.set(k, kept)
+          }
+          done = true
+          break outer
+        }
+      }
+      if (!done) break
+    }
+    return found
+  }
+  // イベントが決める路線記号の表示・位置(skipLines の線の記号は除く)
+  const applyBadges = (e: RailwayEvent, skipLines?: Set<string>) => {
+    const skip = (key: string) => !!skipLines?.has(key.split('|')[0])
+    for (const [key, shown] of Object.entries(e.badgeShown ?? {})) {
+      if (skip(key)) continue
+      if (shown) bShown.set(key, true); else bShown.delete(key)
+    }
+    for (const [key, off] of Object.entries(e.badgeOffsets ?? {})) {
+      if (skip(key)) continue
+      if (off.dx === 0 && off.dy === 0) bOff.delete(key); else bOff.set(key, off)
+    }
+  }
+  // 最後のイベントのまとまり(noMergeLast のとき、まとめるのを後回しにする)
+  const isLast = (e: RailwayEvent) => noMergeLast && e.date === upToDate && e.orderIndex === upToOrderIndex
+  const deferred: RailwayEvent[] = []
+  let existedAtLast: Set<string> | null = null
+  // まとめられて無くなった線・駅を指しているイベントを、まとめた先を指すように読み替える
+  const SKIP_KEYS = new Set(['id', 'label', 'date', 'type', 'tailLineId', 'stationIds', 'labelOffsets', 'badgeOffsets', 'badgeShown', 'stationMoves'])
+  const remap = <T,>(v: T, key?: string): T => {
+    if (typeof v === 'string') {
+      if (lineAlias.has(v) && !activeLinesMap.has(v)) return lineAlias.get(v) as unknown as T
+      if (stationAlias.has(v)) return stationAlias.get(v) as unknown as T
+      return v
+    }
+    if (Array.isArray(v)) return v.map(x => remap(x, key)) as unknown as T
+    if (v && typeof v === 'object') {
+      const out: Record<string, unknown> = {}
+      for (const [k, x] of Object.entries(v)) out[k] = SKIP_KEYS.has(k) ? x : remap(x, k)
+      return out as T
+    }
+    return v
+  }
+
+  for (const original of filtered) {
+    const event = lineAlias.size > 0 || stationAlias.size > 0 ? remap(original) : original
+    const existed = new Set(activeLinesMap.keys())
+    if (isLast(original) && !existedAtLast) existedAtLast = existed
     // 線や駅の移動(イベント本体より先に起こる)
-    for (const [sid, p] of Object.entries(event.stationMoves ?? {})) if (withGeo) pos.set(sid, p)
+    for (const [sid, p] of Object.entries(event.stationMoves ?? {})) pos.set(sid, p)
     if (withGeo && event.moveSegments) {
       for (const seg of event.moveSegments) {
         const lineId = seg.lineId ?? ownLineId(event)
@@ -220,6 +359,7 @@ function fold(
         const taken = takeSections(event.takeovers)
         activeLinesMap.set(event.lineId, [...event.stationIds])
         if (withGeo) { segs.set(event.lineId, []); restyles.delete(event.lineId); copySections(event.lineId, taken) }
+        carryBadges(event.lineId)
         break
       }
 
@@ -234,6 +374,7 @@ function fold(
           if (withGeo) { segs.set(event.lineId, []); restyles.delete(event.lineId) }
         }
         if (withGeo) copySections(event.lineId, taken)
+        carryBadges(event.lineId)
         break
       }
 
@@ -253,6 +394,7 @@ function fold(
           }
           if (withGeo) copySections(event.lineId, taken)
         }
+        carryBadges(event.lineId)
         break
       }
 
@@ -335,9 +477,20 @@ function fold(
         if (lineId) setSeg(lineId, seg)
       }
     }
+
+    // 同じ路線の線どうしがつながったら、1本にまとめる。路線記号の指定は、まとめたあとの線に対するもの
+    if (isLast(original)) deferred.push(event)
+    else { mergePieces(existed, ownLineId(event)); applyBadges(event) }
+  }
+  if (deferred.length > 0) {
+    // まとめるのを後回しにした状態: このあとつながる線の路線記号は、まだ変えない。つながる端の記号は消しておく
+    const pending = mergePieces(existedAtLast ?? new Set(), ownLineId(deferred[0]), true)
+    const affected = new Set(pending.flatMap(m => m.lineIds))
+    for (const e of deferred) applyBadges(e, affected)
+    for (const m of pending) for (const key of m.junctions) dropBadge(key)
   }
 
-  return { activeLinesMap, segs, restyles }
+  return { activeLinesMap, segs, restyles, bShown, bOff, lineAlias }
 }
 
 // その時点での路線名・路線記号・路線色を反映した路線の一覧を返す(「路線名の変更」を適用する)。
@@ -366,16 +519,17 @@ export function linesAt(
   return lines.map(l => { const c = changed.get(rootOf(l.id)); return c ? { ...l, ...c } : l })
 }
 
-// その時点での路線記号の位置(「路線ID|start」「路線ID|end」→ 既定の位置からのずらし量)
-export function badgeOffsetsAt(events: RailwayEvent[], upToDate?: string, upToOrderIndex?: number): Record<string, { dx: number; dy: number }> {
-  const out: Record<string, { dx: number; dy: number }> = {}
-  for (const e of sortEvents(events.filter(ev => ev.badgeOffsets && inRange(ev, upToDate, upToOrderIndex)))) {
-    for (const [key, off] of Object.entries(e.badgeOffsets ?? {})) {
-      if (off.dx === 0 && off.dy === 0) delete out[key]
-      else out[key] = off
-    }
-  }
-  return out
+// その時点での路線記号の表示(「線ID|start」「線ID|end」→ true。無い端は非表示)と、位置(既定の位置からのずらし量)。
+// 線が分かれる・つながるときは、記号は端に付いて移る
+export function badgesAt(
+  data: Pick<RailwayData, 'stations' | 'events'> & { lines?: Line[] },
+  upToDate?: string,
+  upToOrderIndex?: number,
+  movesOnly = false,
+  noMergeLast = false,
+): { shown: Record<string, boolean>; offsets: Record<string, { dx: number; dy: number }> } {
+  const { bShown, bOff } = fold(data.stations, data.events, upToDate, upToOrderIndex, false, movesOnly, data.lines, noMergeLast)
+  return { shown: Object.fromEntries(bShown), offsets: Object.fromEntries(bOff) }
 }
 
 // upToDate: YYYY-MM-DD inclusive
@@ -388,9 +542,10 @@ export function computeMapState(
   upToDate: string,
   upToOrderIndex?: number,
   movesOnly = false,
+  noMergeLast = false,
 ): MapState {
   const lineMap = new Map(linesAt(lines, events, upToDate, upToOrderIndex, movesOnly).map(l => [l.id, l]))
-  const { activeLinesMap } = fold(stations, events, upToDate, upToOrderIndex, false, movesOnly)
+  const { activeLinesMap, lineAlias } = fold(stations, events, upToDate, upToOrderIndex, false, movesOnly, lines, noMergeLast)
 
   const activeStationIds = new Set<string>()
   activeLinesMap.forEach(stationIds => stationIds.forEach(id => activeStationIds.add(id)))
@@ -401,7 +556,7 @@ export function computeMapState(
     if (line) activeLines.push({ line, stationIds })
   })
 
-  return { activeLines, activeStationIds }
+  return { activeLines, activeStationIds, ...(lineAlias.size > 0 ? { lineAlias: Object.fromEntries(lineAlias) } : {}) }
 }
 
 // その時点での路線の形(駅間ごとの中間点・路線タイプ)を、イベントから求める。
@@ -409,12 +564,13 @@ export function computeMapState(
 // 廃止済みの路線・区間の形も残る。upToDate を省略すると、すべてのイベントを適用した形になる。
 // アニメーションの向きなど路線ごとの設定は data.geometries のものをそのまま載せる
 export function geometriesAt(
-  data: Pick<RailwayData, 'stations' | 'events' | 'geometries'>,
+  data: Pick<RailwayData, 'stations' | 'events' | 'geometries'> & { lines?: Line[] },
   upToDate?: string,
   upToOrderIndex?: number,
   movesOnly = false,
+  noMergeLast = false,
 ): LineGeometry[] {
-  const { segs, restyles } = fold(data.stations, data.events, upToDate, upToOrderIndex, true, movesOnly)
+  const { segs, restyles } = fold(data.stations, data.events, upToDate, upToOrderIndex, true, movesOnly, data.lines, noMergeLast)
   const rs = (lineId: string) => { const r = restyles.get(lineId); return r && r.length > 0 ? { restyles: r } : {} }
   const out: LineGeometry[] = []
   const seen = new Set<string>()
