@@ -44,6 +44,8 @@ interface Props {
   onStationClick?: (id: string) => void
   // 駅から別の駅へドラッグして離したとき(押した駅 → 離した駅)
   onStationDrag?: (fromId: string, toId: string) => void
+  // そのドラッグで選ばれる区間(ドラッグ中に、その区間を目立たせる)。選べなければ null
+  stationDragSection?: (fromId: string, toId: string) => SegmentRef | null
   // seg: 路線の途中(区間)をクリックして配置した場合、その区間
   // linkTo: 駅名を入れる代わりに既存の駅をクリックした場合、その駅(同じ駅として扱う)
   onPlace?: (name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) => void
@@ -82,6 +84,7 @@ export default function MapEditor({
   previewFromId,
   onStationClick,
   onStationDrag,
+  stationDragSection,
   onPlace,
   segmentMode,
   onSegmentClick,
@@ -130,7 +133,18 @@ export default function MapEditor({
 
   // ── 駅から駅へのドラッグ(区間をなぞる) ──
   const linkFromRef = useRef<{ id: string; x: number; y: number; moved?: boolean } | null>(null)   // 押した駅と、そのときのポインタ位置(画面px)
-  const [linkDrag, setLinkDrag] = useState<{ fromId: string; x: number; y: number } | null>(null)   // ドラッグ中の、ポインタの位置(地図の座標)
+  const [linkDrag, setLinkDrag] = useState<{ fromId: string; x: number; y: number; toId: string | null } | null>(null)   // ドラッグ中の、ポインタの位置(地図の座標)と、その下の駅
+  // 位置 p にある駅(押した駅と同じ位置の駅は除く)
+  function stationUnder(p: { x: number; y: number }, fromId: string): string | null {
+    const from = stationMap.get(fromId)
+    let to: string | null = null, best = Math.max(12 / panZoom.pxPerUnit, st.transferR, 10 * st.scale)
+    for (const o of allDisplayStations) {
+      if (from && o.x === from.x && o.y === from.y) continue
+      const d = Math.hypot(o.x - p.x, o.y - p.y)
+      if (d <= best) { best = d; to = o.id }
+    }
+    return to
+  }
 
   // ── 駅のドラッグ移動 ──
   const [dragId, setDragId] = useState<string | null>(null)
@@ -178,7 +192,8 @@ export default function MapEditor({
       // 少し動くまではドラッグ扱いにしない(クリックでの選択と区別する)
       if (!lf.moved && Math.hypot(e.clientX - lf.x, e.clientY - lf.y) < 5) return
       lf.moved = true
-      setLinkDrag({ fromId: lf.id, ...toSVGCoords(e) })
+      const p = toSVGCoords(e)
+      setLinkDrag({ fromId: lf.id, ...p, toId: stationUnder(p, lf.id) })
       return
     }
     if (!dragId || !onStationMove) return
@@ -211,16 +226,7 @@ export default function MapEditor({
       setLinkDrag(null)
       dragEndAtRef.current = e.timeStamp   // このあとに出るクリックは無視する
       if (e.type !== 'pointerup') return
-      // 離した位置にある駅(押した駅と同じ位置の駅は除く)
-      const from = stationMap.get(lf.id)
-      const p = toSVGCoords(e)
-      const reach = Math.max(12 / panZoom.pxPerUnit, st.transferR, 10 * st.scale)
-      let to: string | null = null, best = reach
-      for (const o of allDisplayStations) {
-        if (from && o.x === from.x && o.y === from.y) continue
-        const d = Math.hypot(o.x - p.x, o.y - p.y)
-        if (d <= best) { best = d; to = o.id }
-      }
+      const to = stationUnder(toSVGCoords(e), lf.id)   // 離した位置にある駅
       if (to) onStationDrag?.(lf.id, to)
       return
     }
@@ -387,11 +393,34 @@ export default function MapEditor({
           })}
 
           {/* 駅から駅へのドラッグ中の線 */}
-          {linkDrag && stationMap.get(linkDrag.fromId) && (
-            <line x1={stationMap.get(linkDrag.fromId)!.x} y1={stationMap.get(linkDrag.fromId)!.y} x2={linkDrag.x} y2={linkDrag.y}
-              stroke="#d946ef" strokeWidth={3 * s} strokeDasharray={`${6 * s} ${3 * s}`} strokeLinecap="round"
-              style={{ pointerEvents: 'none' }} />
-          )}
+          {linkDrag && (() => {
+            const from = stationMap.get(linkDrag.fromId)
+            if (!from) return null
+            // 駅の上にいるあいだは、選ばれる区間を線に沿って目立たせる。それ以外は、押した駅からポインタまで線を引く
+            const sec = linkDrag.toId ? stationDragSection?.(linkDrag.fromId, linkDrag.toId) : null
+            const al = sec && mapState.activeLines.find(a => a.line.id === sec.lineId)
+            const i = al ? al.stationIds.indexOf(sec!.fromStationId) : -1, j = al ? al.stationIds.indexOf(sec!.toStationId) : -1
+            if (al && i !== -1 && j !== -1) {
+              const geo = geometries.find(g => g.lineId === al.line.id)
+              const ks = Array.from({ length: Math.abs(j - i) }, (_, k) => Math.min(i, j) + k)
+              return (
+                <g style={{ pointerEvents: 'none' }}>
+                  {[{ c: 'white', w: st.lineWidth + 5 * s }, { c: '#d946ef', w: st.lineWidth + 2 * s }].map(({ c, w }) => ks.map(k => (
+                    <path key={`${c}-${k}`} d={linePath(segmentPoints(al.stationIds, stationMap, geo, k), st.scale)}
+                      fill="none" stroke={c} strokeWidth={w} strokeLinecap="round" />
+                  )))}
+                </g>
+              )
+            }
+            const w = Math.max(st.lineWidth * 0.7, 3 * s)
+            return (
+              <g style={{ pointerEvents: 'none' }}>
+                <line x1={from.x} y1={from.y} x2={linkDrag.x} y2={linkDrag.y} stroke="white" strokeWidth={w + 3 * s} strokeLinecap="round" />
+                <line x1={from.x} y1={from.y} x2={linkDrag.x} y2={linkDrag.y} stroke="#d946ef" strokeWidth={w}
+                  strokeDasharray={`${w * 2} ${w * 1.6}`} strokeLinecap="round" />
+              </g>
+            )
+          })()}
 
           {placingAt && (
             <circle cx={placingAt.x} cy={placingAt.y} r={st.stationR - st.stationStroke / 2} fill="#FBBF24" stroke="#F59E0B" strokeWidth={st.stationStroke} />

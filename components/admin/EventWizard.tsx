@@ -447,11 +447,12 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
   }
 
   // 路線開業・延伸: 別の路線の駅から、同じ路線の別の駅までドラッグ → その間の区間を、なぞって塗り替える
-  function dragTakeover(fromId: string, toId: string) {
-    if (w.type !== 'line_open' && w.type !== 'line_extend') return
+  // 戻り値: 塗り替えたあとの入力内容と、塗り替える区間。塗り替えられなければ null
+  function planTakeover(fromId: string, toId: string): { next: WizardState; section: SegmentRef } | null {
+    if (w.type !== 'line_open' && w.type !== 'line_extend') return null
     let s = w
     const kf = keyOf(fromId), kt = keyOf(toId)
-    if (kf === kt) return
+    if (kf === kt) return null
     if (s.type === 'line_extend' && !s.lineJunctionId && !isIsland) {
       // まだ起点を決めていない: 押した駅が端駅なら、そこを起点にして延伸する。違えば、離れた区間として始める
       // (端駅が重なっていて延伸する路線が決まっていなければ、離した駅を通らない路線のほうを延伸する)
@@ -460,7 +461,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         .map(sid => ({ lineId: al.line.id, sid, through: al.stationIds.some(x => keyOf(x) === kt) })))
       const end = ends.find(x => !x.through) ?? ends[0]
       if (end) s = { ...s, lineExistingId: end.lineId, lineJunctionId: end.sid, lineStationIds: [], lineTakeovers: [] }
-      else if (!s.lineExistingId) return
+      else if (!s.lineExistingId) return null
     }
     const root = s.type === 'line_extend' && s.lineExistingId ? rootOfLine(s.lineExistingId) : ''
     // 両方の駅を通る、別の路線
@@ -470,15 +471,20 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
       const a = al.stationIds.find(sid => keyOf(sid) === kf), b = al.stationIds.find(sid => keyOf(sid) === kt)
       if (a && b && a !== b) { pair = { a, b }; break }
     }
-    if (!pair) return
+    if (!pair) return null
     // 押した駅が、選んだ駅の列の最後(または延伸の起点)でなければ、まずその駅を足す
     if (tailOf(s).key !== kf) {
       const added = withOtherStation(s, pair.a, false)
-      if (!added) return
+      if (!added) return null
       s = added
     }
     const next = withOtherStation(s, pair.b, true)
-    if (next) setW(next)
+    const t = next?.lineTakeovers.find(x => x.toId === pair!.b)
+    return next && t ? { next, section: { lineId: t.lineId, fromStationId: t.fromId, toStationId: t.toId } } : null
+  }
+  function dragTakeover(fromId: string, toId: string) {
+    const plan = planTakeover(fromId, toId)
+    if (plan) setW(plan.next)
   }
 
   // 塗り替える区間のうち、駅の並びが崩れたもの(途中の駅を外した・順番を変えた)をやめる。途中の駅は一覧から外す
@@ -1248,6 +1254,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           highlightLineId={map.highlightLineId}
           onStationClick={handleStationClick}
           onStationDrag={w.type === 'line_open' || w.type === 'line_extend' ? dragTakeover : undefined}
+          stationDragSection={(a, b) => planTakeover(a, b)?.section ?? null}
           onPlace={map.canPlace ? handlePlace : undefined}
           segmentMode={map.segmentMode}
           allowLink={w.type === 'line_open' || w.type === 'line_extend'}
