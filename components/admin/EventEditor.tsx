@@ -2,7 +2,7 @@
 
 import { useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { RailwayData, RailwayEvent, Station, LineSegmentGeometry, LineStyleKind, StationOpenItem, StationOp, CameraMode } from '@/lib/types'
+import type { RailwayData, RailwayEvent, Station, Line, Takeover, LineSegmentGeometry, LineStyleKind, StationOpenItem, StationOp, CameraMode } from '@/lib/types'
 import { LINE_STYLE_KINDS, LINE_STYLE_LABELS } from '@/lib/types'
 import { computeMapState, stationsAt, geometriesAt, ownLineId, newPairsBetween, badgesAt } from '@/lib/engine'
 import { cameraOf, canFollow } from '@/lib/camera'
@@ -92,9 +92,15 @@ interface Props {
 export default function EventEditor({ event, data, onSave, onCancel, mapHost, defaultTension }: Props) {
   const [date, setDate]           = useState(event.date)
   const [label, setLabel]         = useState(event.label)
+  // line_open / line_extend: 別の路線から置き換える(なぞって塗り替える)区間。この編集で足した分を含む
+  const [takeovers, setTakeovers] = useState<Takeover[]>(event.type === 'line_open' || event.type === 'line_extend' ? event.takeovers ?? [] : [])
+  const [addedLines, setAddedLines] = useState<Line[]>([])       // 区間を置き換えて2つに分かれた元の路線の、後ろ側の線
+  const [takenAdded, setTakenAdded] = useState<string[]>([])     // この編集で置き換えた区間の駅
+  const allLines = [...data.lines, ...addedLines]
+  const evTakeovers = takeovers.length > 0 ? takeovers : undefined
 
   // このイベントが起きる直前の路線図(同じ日に先に起きたイベントは反映する)
-  const stateBefore = () => computeMapState(data.stations, data.lines, data.events, event.date, event.orderIndex - 1)
+  const stateBefore = () => computeMapState(data.stations, allLines, data.events, event.date, event.orderIndex - 1)
 
   // section_close: 消去アニメーションを始める側
   const [eraseFrom, setEraseFrom] = useState<'start' | 'end'>(event.type === 'section_close' ? event.eraseFrom ?? 'end' : 'end')
@@ -236,14 +242,14 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     switch (event.type) {
       case 'line_open':
         if (stIds.length < 2) { alert('路線の駅は2つ以上必要です'); return }
-        updatedEvent = { ...event, date, orderIndex, label, segments, stationIds: stIds, suspendedStationIds }
+        updatedEvent = { ...event, date, orderIndex, label, segments, stationIds: stIds, suspendedStationIds, takeovers: evTakeovers }
         break
       case 'station_open':
         updatedEvent = { ...event, date, orderIndex, label, segments }
         break
       case 'line_extend':
         if (stIds.length < 1) { alert('延伸する駅は1つ以上必要です'); return }
-        updatedEvent = { ...event, date, orderIndex, label, segments, direction: extDir, stationIds: stIds, suspendedStationIds }
+        updatedEvent = { ...event, date, orderIndex, label, segments, direction: extDir, stationIds: stIds, suspendedStationIds, takeovers: evTakeovers }
         break
       case 'section_close':
         updatedEvent = { ...event, date, orderIndex, label, segments, eraseFrom }
@@ -287,14 +293,19 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     if (event.type === 'line_open')   updateGeo(event.lineId, { animDirection: animDir })
     if (event.type === 'line_extend') updateGeo(event.lineId, { extAnimFrom })
     if (event.type === 'line_close')  updateGeo(event.lineId, { closeAnimDirection: closeAnimDir })
+    // 分かれてできた線は、元の路線のアニメーションの向きの設定を引き継ぐ
+    for (const l of addedLines) {
+      const srcGeo = takeovers.flatMap(t => (t.tailLineId === l.id ? newGeometries.filter(g => g.lineId === t.lineId) : []))[0]
+      if (srcGeo) newGeometries = [...newGeometries, { ...srcGeo, lineId: l.id, segments: [] }]
+    }
 
     // 追加した駅・動かした駅を反映し、どこからも使われなくなった駅は取り除く
-    onSave(pruneOrphans({ ...data, stations: pvStations, events: newEvents, geometries: newGeometries }))
+    onSave(pruneOrphans({ ...data, lines: allLines, stations: pvStations, events: newEvents, geometries: newGeometries }))
   }
 
   const lineName    = event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_close' || event.type === 'section_close'
     || event.type === 'station_open' || event.type === 'line_style_change' || event.type === 'line_repaint'
-    ? data.lines.find(l => l.id === event.lineId)?.name
+    ? allLines.find(l => l.id === event.lineId)?.name
     : null
   const stationName = event.type === 'station_close'
     ? stationsBefore.find(s => s.id === event.stationId)?.name
@@ -314,14 +325,14 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     : e))
   function pvEvent(e: RailwayEvent): RailwayEvent {
     const segments = segs.length > 0 ? segs : undefined
-    if (event.type === 'line_open') return { ...event, segments, stationIds: stIds, suspendedStationIds }
-    if (event.type === 'line_extend') return { ...event, segments, stationIds: stIds, direction: extDir, suspendedStationIds }
+    if (event.type === 'line_open') return { ...event, segments, stationIds: stIds, suspendedStationIds, takeovers: evTakeovers }
+    if (event.type === 'line_extend') return { ...event, segments, stationIds: stIds, direction: extDir, suspendedStationIds, takeovers: evTakeovers }
     if (event.type === 'line_style_change') return { ...event, style: lineStyle }
     if (event.type === 'station_change') return e
     return { ...event, segments }
   }
   // このイベントの時点の路線の形(編集中の内容を反映)
-  const pvGeometries = geometriesAt({ stations: pvStations, events: pvEvents, geometries: data.geometries, lines: data.lines }, event.date, event.orderIndex, false, true)
+  const pvGeometries = geometriesAt({ stations: pvStations, events: pvEvents, geometries: data.geometries, lines: allLines }, event.date, event.orderIndex, false, true)
   // このイベントの時点の駅(編集中の内容を反映。駅名・状態・位置)
   const nowStations = stationsAt(pvStations, pvEvents, event.date, event.orderIndex)
 
@@ -350,17 +361,17 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     )
   }
   // このイベントでつながる同じ路線の線は、この画面ではまだ1本にまとめない(このイベントの線だけを編集できるようにする)
-  const afterState = computeMapState(pvStations, data.lines, pvEvents, event.date, event.orderIndex, false, true)
+  const afterState = computeMapState(pvStations, allLines, pvEvents, event.date, event.orderIndex, false, true)
   // 駅名・路線記号の位置の編集には、1本にまとめたあとの状態を使う
-  const mergedState = computeMapState(pvStations, data.lines, pvEvents, event.date, event.orderIndex)
-  const pvBadges = badgesAt({ stations: pvStations, lines: data.lines, events: pvEvents }, event.date, event.orderIndex)
+  const mergedState = computeMapState(pvStations, allLines, pvEvents, event.date, event.orderIndex)
+  const pvBadges = badgesAt({ stations: pvStations, lines: allLines, events: pvEvents }, event.date, event.orderIndex)
   // 路線記号の呼び名(「A線(○○駅側)」)
   const badgeName = (key: string) => {
     const [lineId, end] = key.split('|')
     const al = mergedState.activeLines.find(l => l.line.id === lineId)
     const sid = al && (end === 'start' ? al.stationIds[0] : al.stationIds[al.stationIds.length - 1])
     const st = sid ? nowStations.find(x => x.id === sid)?.name : undefined
-    return `${al?.line.name ?? data.lines.find(l => l.id === lineId)?.name ?? ''}(${st ? `${st}側` : end === 'start' ? '始点側' : '終点側'})`
+    return `${al?.line.name ?? allLines.find(l => l.id === lineId)?.name ?? ''}(${st ? `${st}側` : end === 'start' ? '始点側' : '終点側'})`
   }
   const mapState = isRemoval ? beforeState : afterState
 
@@ -415,7 +426,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   // 動かせる駅。重なった駅は、あとに並べた駅が上になる(= つかまれる)
   const moveStationIds = moveLine ? moveLine.stationIds : [...mapState.activeStationIds]
   // 別の路線から置き換えた(なぞって塗り替えた)区間の駅
-  const takenIds = new Set<string>()
+  const takenIds = new Set<string>(takenAdded)
   if (event.type === 'line_open' || event.type === 'line_extend') {
     for (const t of event.takeovers ?? []) {
       const ids = beforeState.activeLines.find(al => al.line.id === t.lineId)?.stationIds ?? []
@@ -647,7 +658,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     if (editLineStationIds.includes(id)) return   // 延伸前からこの路線にある駅
     // 同じ路線の別の線(分かれた区間・離れた区間)の駅: 乗換駅にはせず、その駅にそのままつなぐ
     // (端の駅どうしがつながれば、1本の線にまとまる)
-    const rootOfLine = (lid: string) => data.lines.find(l => l.id === lid)?.parentLineId ?? lid
+    const rootOfLine = (lid: string) => allLines.find(l => l.id === lid)?.parentLineId ?? lid
     if (mapState.activeLines.some(al => al.line.id !== editLineId && rootOfLine(al.line.id) === rootOfLine(editLineId) && al.stationIds.includes(id))) {
       setStIds(appendOutward(stIds, id))
       setSelSt(id)
@@ -660,6 +671,70 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     setAddedStations(prev => [...prev, own])
     setStIds(appendOutward(stIds, own.id))
     setSelSt(own.id)
+  }
+
+  // 別の路線の駅から、同じ路線の別の駅までドラッグ → その間の区間を、この路線に置き換える(なぞって塗り替える)。
+  // 戻り値: 置き換える区間と、それを編集内容に反映する関数。置き換えられなければ null
+  function planTakeover(fromId: string, toId: string): { section: SegmentRef; apply: () => void } | null {
+    if (!editsStations || linkingId) return null
+    const keyOf = makeGroupKey(pvStations)
+    const kf = keyOf(fromId), kt = keyOf(toId)
+    if (kf === kt) return null
+    const rootOfLine = (lid: string) => allLines.find(l => l.id === lid)?.parentLineId ?? lid
+    // 両方の駅を通る、別の路線(すでに置き換えた区間は、もうその路線に無い)
+    let hit: { lineId: string; xs: string[]; a: string; b: string } | null = null
+    for (const al of afterState.activeLines) {
+      if (rootOfLine(al.line.id) === rootOfLine(editLineId)) continue
+      const a = al.stationIds.find(sid => keyOf(sid) === kf), b = al.stationIds.find(sid => keyOf(sid) === kt)
+      if (a && b && a !== b) { hit = { lineId: al.line.id, xs: al.stationIds, a, b }; break }
+    }
+    if (!hit) return null
+    const { lineId, xs, a, b } = hit
+    const i = xs.indexOf(a), j = xs.indexOf(b)
+    const lo = Math.min(i, j), hi = Math.max(i, j)
+    // 区間の端は、元の路線がその先に残るなら乗換駅(この路線の駅を別に作る)、残らないなら元の路線の駅をそのまま使う
+    const headKeeps = lo >= 1, tailKeeps = hi <= xs.length - 2
+    const keepsAt = (idx: number) => (idx === lo ? headKeeps : tailKeeps)
+    const interior = i < j ? xs.slice(i + 1, j) : xs.slice(j + 1, i).reverse()
+    if ([a, b, ...interior].some(x => stIds.includes(x))) return null
+    const cloneOf = (id: string): Station | null => {
+      const t = nowStations.find(st => st.id === id)
+      return t ? { id: genId(), name: t.name, reading: t.reading, x: t.x, y: t.y, linkedTo: id, transferLook: t.transferLook } : null
+    }
+    // この路線の、いまの外側の端(延伸でまだ駅が無ければ、延伸の起点)
+    const junction = event.type === 'line_extend' ? (extDir === 'end' ? lineIdsBefore[lineIdsBefore.length - 1] : lineIdsBefore[0]) : undefined
+    const tail = stIds.length === 0 ? junction : event.type === 'line_extend' && extDir === 'start' ? stIds[0] : stIds[stIds.length - 1]
+    let ids = stIds
+    const added: Station[] = []
+    let asFrom: string
+    if (tail && keyOf(tail) === kf) asFrom = tail
+    else if (!keepsAt(i)) { asFrom = a; ids = appendOutward(ids, a) }   // 端の駅から離れた所から: まずその駅まで新しい線路で結ぶ
+    else {
+      const own = cloneOf(a)
+      if (!own) return null
+      added.push(own); asFrom = own.id; ids = appendOutward(ids, own.id)
+    }
+    for (const x of interior) ids = appendOutward(ids, x)
+    let asTo = b
+    if (keepsAt(j)) {
+      const own = cloneOf(b)
+      if (!own) return null
+      added.push(own); asTo = own.id
+    }
+    ids = appendOutward(ids, asTo)
+    const src = allLines.find(l => l.id === lineId)
+    const tailLine: Line | undefined = headKeeps && tailKeeps && src ? { ...src, id: genId(), parentLineId: src.parentLineId ?? src.id } : undefined
+    return {
+      section: { lineId, fromStationId: a, toStationId: b },
+      apply: () => {
+        setAddedStations(prev => [...prev, ...added])
+        setStIds(ids)
+        if (tailLine) setAddedLines(prev => [...prev, tailLine])
+        setTakeovers(prev => [...prev, { lineId, fromStationId: a, toStationId: b, as: [asFrom, asTo], tailLineId: tailLine?.id }])
+        setTakenAdded(prev => [...prev, asFrom, ...interior, asTo])
+        setSelSt(null)
+      },
+    }
   }
 
   function removeStation(id: string) {
@@ -692,7 +767,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
           <StationLabelEditor
             stations={stationsAt(pvStations, pvEvents, event.date, event.orderIndex)}
             mapState={mergedState}
-            geometries={geometriesAt({ stations: pvStations, events: pvEvents, geometries: data.geometries, lines: data.lines }, event.date, event.orderIndex)}
+            geometries={geometriesAt({ stations: pvStations, events: pvEvents, geometries: data.geometries, lines: allLines }, event.date, event.orderIndex)}
             canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
             selectedId={labelSel} onSelect={setLabelSel}
             onMove={(id, offset) => setLabelOffs(prev => {
@@ -714,7 +789,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             badgeShown={pvBadges.shown}
             onBadgeShow={(key, shown) => setBadgeVis(prev => {
               // 前のイベントまでの状態に戻すだけなら、このイベントでの指定を消す
-              const before = !!badgesAt({ stations: pvStations, lines: data.lines,
+              const before = !!badgesAt({ stations: pvStations, lines: allLines,
                 events: pvEvents.map(e => (e.id === event.id ? { ...e, badgeShown: undefined } : e)) }, event.date, event.orderIndex).shown[key]
               const next = { ...prev }
               if (shown === before) delete next[key]
@@ -754,6 +829,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             mode="single-select" selectedIds={selSt ? [selSt] : []}
             highlightLineId={highlightLineId}
             onStationClick={handleStationClick}
+            onStationDrag={(a, b) => planTakeover(a, b)?.apply()}
+            stationDragSection={(a, b) => planTakeover(a, b)?.section ?? null}
             onPlace={handlePlace}
             segmentMode="place"
             segmentFilter={seg => seg.lineId === editLineId && (stIds.includes(seg.fromStationId) || stIds.includes(seg.toStationId))}
@@ -762,7 +839,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             onStationMove={moveOne}
             hint={linkingId
               ? '同じ駅として扱う相手の駅をクリックしてください'
-              : '路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 駅をドラッグ: 移動'}
+              : '路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 駅をドラッグ: 移動 ／ 別の路線の駅から駅へドラッグ: その間をなぞって塗り替え'}
             canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
           />
         ) : (
@@ -801,10 +878,10 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
       </div>
 
       {/* 別の路線から置き換える(塗り替える)区間 */}
-      {(event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_repaint') && (event.takeovers ?? []).length > 0 && (
+      {(event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_repaint') && (editsStations ? takeovers : event.takeovers ?? []).length > 0 && (
         <p className="text-xs text-fuchsia-200 bg-fuchsia-900/40 rounded px-2 py-1 leading-relaxed">
-          {(event.takeovers ?? []).map(t =>
-            `${data.lines.find(l => l.id === t.lineId)?.name ?? '路線'} の ${beforeName(t.fromStationId)}〜${beforeName(t.toStationId)}`).join('、')}
+          {(editsStations ? takeovers : event.takeovers ?? []).map(t =>
+            `${allLines.find(l => l.id === t.lineId)?.name ?? '路線'} の ${beforeName(t.fromStationId)}〜${beforeName(t.toStationId)}`).join('、')}
           {' '}を、この路線に置き換えます
         </p>
       )}
@@ -1166,7 +1243,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
                 <span className="flex-1 min-w-0 text-sm text-white font-medium truncate">
                   {shownName(o.stationId) ?? ''}
                   <span className="text-xs text-slate-400 font-normal ml-2">
-                    {event.type === 'station_open' && `${data.lines.find(l => l.id === o.lineId)?.name ?? ''} ／ `}
+                    {event.type === 'station_open' && `${allLines.find(l => l.id === o.lineId)?.name ?? ''} ／ `}
                     {o.afterStationId ? `${shownName(o.afterStationId) ?? ''} の次` : '先頭'}
                   </span>
                 </span>

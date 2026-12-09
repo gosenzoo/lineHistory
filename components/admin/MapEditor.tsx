@@ -132,7 +132,9 @@ export default function MapEditor({
   })
 
   // ── 駅から駅へのドラッグ(区間をなぞる) ──
-  const linkFromRef = useRef<{ id: string; x: number; y: number; moved?: boolean } | null>(null)   // 押した駅と、そのときのポインタ位置(画面px)
+  // 押した駅と、そのときのポインタ位置(画面px)。movable = 動かせる駅をつかんでいる(区間を選べる駅の上に来たときだけ、区間を選ぶ)
+  const linkFromRef = useRef<{ id: string; x: number; y: number; moved?: boolean
+    movable?: boolean; ox?: number; oy?: number; displaced?: boolean; target?: string | null } | null>(null)
   const [linkDrag, setLinkDrag] = useState<{ fromId: string; x: number; y: number; toId: string | null } | null>(null)   // ドラッグ中の、ポインタの位置(地図の座標)と、その下の駅
   // 位置 p にある駅(押した駅と同じ位置の駅は除く)
   function stationUnder(p: { x: number; y: number }, fromId: string): string | null {
@@ -181,6 +183,9 @@ export default function MapEditor({
       return
     }
     e.stopPropagation()
+    const cur = stationMap.get(id)
+    linkFromRef.current = onStationDrag && stationDragSection && cur && !placingAt
+      ? { id, x: e.clientX, y: e.clientY, movable: true, ox: cur.x, oy: cur.y } : null
     dragMovedRef.current = false
     dragStartRef.current = { x: e.clientX, y: e.clientY }
     setDragId(id)
@@ -188,7 +193,7 @@ export default function MapEditor({
 
   function handleSVGPointerMove(e: React.PointerEvent) {
     const lf = linkFromRef.current
-    if (lf) {
+    if (lf && !lf.movable) {
       // 少し動くまではドラッグ扱いにしない(クリックでの選択と区別する)
       if (!lf.moved && Math.hypot(e.clientX - lf.x, e.clientY - lf.y) < 5) return
       lf.moved = true
@@ -203,6 +208,19 @@ export default function MapEditor({
       dragMovedRef.current = true
     }
     const p = toSVGCoords(e)
+    if (lf?.movable) {
+      // 区間を選べる駅の上に来た: 駅は動かさず(元の位置に戻し)、選ばれる区間を示す
+      const to = stationUnder(p, lf.id)
+      if (to && stationDragSection?.(lf.id, to)) {
+        if (lf.displaced) { onStationMove(dragId, lf.ox!, lf.oy!); lf.displaced = false }
+        lf.target = to
+        setGuide(null)
+        setLinkDrag({ fromId: lf.id, ...p, toId: to })
+        return
+      }
+      if (lf.target) { lf.target = null; setLinkDrag(null) }
+      lf.displaced = true
+    }
     if (!snapOn) { onStationMove(dragId, p.x, p.y); return }
     // 吸着の相手: ほかの駅と、表示中の路線の曲がり点。範囲は路線スケールに比例
     const candidates = [
@@ -222,7 +240,10 @@ export default function MapEditor({
     setGuide(null)
     const lf = linkFromRef.current
     linkFromRef.current = null
-    if (lf?.moved) {
+    if (lf?.movable) {
+      setLinkDrag(null)
+      if (lf.target && e.type === 'pointerup') onStationDrag?.(lf.id, lf.target)
+    } else if (lf?.moved) {
       setLinkDrag(null)
       dragEndAtRef.current = e.timeStamp   // このあとに出るクリックは無視する
       if (e.type !== 'pointerup') return
