@@ -127,7 +127,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   const [selSt, setSelSt] = useState<string | null>(null)                                 // 選択中の駅
   // このイベントで新しくできる駅間の形(曲がり点)と路線タイプ
   const [segs, setSegs] = useState<LineSegmentGeometry[]>(event.segments ?? [])
-  // 右の地図で編集するもの: main = 駅など / shape = このイベントでできる駅間の形と路線タイプ / move = 線・駅の移動(全路線)
+  // 右の地図で編集するもの: main = 路線設定(駅・路線の作成・削除・編集、塗り替える区間の選択) /
+  // shape = 形状設定(このイベントでできる駅の位置と、駅間の形・路線タイプ) / move = 既存編集(前からある線・駅の移動。全路線)
   const [mapMode, setMapMode] = useState<'main' | 'shape' | 'move'>('main')
   const shapeMode = mapMode === 'shape', moveMode = mapMode === 'move'
   // このイベントで動かす駅の移動先と、形を変える前からある駅間
@@ -877,9 +878,11 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             onStationMove={moveOne}
             canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
           />
-        ) : shapeMode && editSegments.length > 0 ? (
-          // 形と路線タイプの編集: このイベントで新しくできる駅間に、曲がり点を置く
+        ) : shapeMode && (editSegments.length > 0 || editsStations) ? (
+          // 形状設定: このイベントでできる駅をドラッグで動かし、新しくできる駅間に曲がり点を置く
           <ShapeEditor
+            movableStationIds={editsStations ? stIds.filter(id => arisesHere(id) || addedStations.some(st => st.id === id)) : undefined}
+            onStationMove={editsStations ? moveOne : undefined}
             stations={stationsAt(pvStations, pvEvents, event.date, event.orderIndex)}
             mapState={afterState} geometries={pvGeometries}
             segments={editSegments}
@@ -903,11 +906,9 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             segmentMode="place"
             segmentFilter={seg => seg.lineId === editLineId && (stIds.includes(seg.fromStationId) || stIds.includes(seg.toStationId))}
             allowLink
-            movableIds={stIds}
-            onStationMove={moveOne}
             hint={linkingId
               ? '同じ駅として扱う相手の駅をクリックしてください'
-              : '路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 駅をドラッグ: 移動 ／ 別の路線が通る駅から、その路線の駅へドラッグ: その間をなぞって塗り替え'}
+              : '路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 別の路線が通る駅から、その路線の駅へドラッグ: その間をなぞって塗り替え(駅の移動は「形状設定」)'}
             canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
           />
         ) : (
@@ -1050,7 +1051,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
         )}
       </div>
 
-      {/* 右の地図で編集するもの: 駅 / このイベントでできる駅間の形 / 線・駅の移動 */}
+      {/* 右の地図で編集するもの: 路線設定 / 形状設定 / 既存編集 */}
       {!labelMode && (
         <div className="rounded-lg border border-slate-700 p-3 space-y-3">
           <div>
@@ -1059,11 +1060,18 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
               value={mapMode}
               onChange={v => { setMapMode(v); setLinkingId(null) }}
               options={[
-                { value: 'main' as const,  label: editsStations ? '駅' : '表示のみ' },
-                ...(editSegments.length > 0 ? [{ value: 'shape' as const, label: '路線の形・タイプ' }] : []),
-                { value: 'move' as const, label: '線・駅の移動' },
+                { value: 'main' as const,  label: editsStations ? '路線設定' : '表示のみ' },
+                ...(editSegments.length > 0 || editsStations ? [{ value: 'shape' as const, label: '形状設定' }] : []),
+                { value: 'move' as const, label: '既存編集' },
               ]}
             />
+            {editsStations && (
+              <p className="text-xs text-slate-500 leading-relaxed mt-1">
+                「路線設定」: 駅・路線の追加、削除、編集。別の路線が通る駅から、その路線の駅へドラッグすると、その間をなぞって塗り替えます。<br />
+                「形状設定」: このイベントでできる駅をドラッグで動かし、曲がり点で線の形を整えます。<br />
+                「既存編集」: 前からある駅・線を、このイベントで動かします。
+              </p>
+            )}
           </div>
           <div className="space-y-1">
             <div className="flex items-center gap-2">
@@ -1077,7 +1085,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
               )}
             </div>
             <p className="text-xs text-slate-500 leading-relaxed">
-              「線・駅の移動」にすると、右の地図で前からある駅をドラッグして動かし、全路線の曲がり点の追加・移動・設定ができます。
+              「既存編集」にすると、右の地図で前からある駅をドラッグして動かし、全路線の曲がり点の追加・移動・設定ができます。
               乗換駅は路線ごとに別の駅なので、動くのはつかんだ1駅だけです(ほかの路線の駅は元の位置に残ります)。
               再生時は、まず線や駅が新しい位置へ動き、そのあとでこのイベントのアニメーションが始まります。
             </p>
@@ -1108,7 +1116,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             </select>
           </div>
           <p className="text-xs text-slate-500 leading-relaxed">
-            「路線の形・タイプ」にすると、右の地図で路線上をクリックして曲がり点を置き、形を整えられます。
+            「形状設定」にすると、右の地図で路線上をクリックして曲がり点を置き、形を整えられます。
             駅や曲がり点を選ぶと、そこから先の路線タイプを個別に変えられます。変更は「保存」で反映されます。
           </p>
           </>)}
