@@ -95,7 +95,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   // line_open / line_extend: 別の路線から置き換える(なぞって塗り替える)区間。この編集で足した分を含む
   const [takeovers, setTakeovers] = useState<Takeover[]>(event.type === 'line_open' || event.type === 'line_extend' ? event.takeovers ?? [] : [])
   const [addedLines, setAddedLines] = useState<Line[]>([])       // 区間を置き換えて2つに分かれた元の路線の、後ろ側の線
-  const [takenAdded, setTakenAdded] = useState<string[]>([])     // この編集で置き換えた区間の駅
+  // 置き換えをやめて要らなくなった線(分かれてできた後ろ側の線 tail は、元の路線 src に戻る)
+  const [droppedTails, setDroppedTails] = useState<{ tail: string; src: string }[]>([])
   const allLines = [...data.lines, ...addedLines]
   const evTakeovers = takeovers.length > 0 ? takeovers : undefined
 
@@ -281,6 +282,16 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
       })
     // 分離で駅を付け替えた場合、この路線の後のイベント(延伸・区間廃止など)も新しい駅を指すようにする
     for (const r of replacements) newEvents = replaceStationOnLine(newEvents, editLineId, r.oldId, r.newId, event.id)
+    // 置き換えをやめて元の路線に戻った線を指す、ほかのイベントは、元の路線を指すようにする
+    if (droppedTails.length > 0) {
+      const relink = (v: unknown, key = ''): unknown => {
+        if (typeof v === 'string') return /ineId$/.test(key) ? droppedTails.find(d => d.tail === v)?.src ?? v : v
+        if (Array.isArray(v)) return v.map(x => relink(x, key))
+        if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, relink(x, k)]))
+        return v
+      }
+      newEvents = newEvents.map(e => (e.id === event.id ? e : relink(e) as RailwayEvent))
+    }
 
     // アニメーションの向きは路線ごとの設定に持つ(路線の形はイベントが持つ)
     let newGeometries = data.geometries
@@ -425,16 +436,6 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   const moveSegmentsShown = [...moveEditSegments, ...editSegments].filter(sg => !moveLine || sg.lineId === moveLine.line.id)
   // 動かせる駅。重なった駅は、あとに並べた駅が上になる(= つかまれる)
   const moveStationIds = moveLine ? moveLine.stationIds : [...mapState.activeStationIds]
-  // 別の路線から置き換えた(なぞって塗り替えた)区間の駅
-  const takenIds = new Set<string>(takenAdded)
-  if (event.type === 'line_open' || event.type === 'line_extend') {
-    for (const t of event.takeovers ?? []) {
-      const ids = beforeState.activeLines.find(al => al.line.id === t.lineId)?.stationIds ?? []
-      const i = ids.indexOf(t.fromStationId), j = ids.indexOf(t.toStationId)
-      if (i !== -1 && j !== -1) for (const x of ids.slice(Math.min(i, j), Math.max(i, j) + 1)) takenIds.add(x)
-      for (const x of t.as) takenIds.add(x)
-    }
-  }
 
   // 路線の外側の端に駅を足す(始点側への延伸なら先頭、それ以外は末尾)
   const appendOutward = (ids: string[], id: string) =>
@@ -731,20 +732,86 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
         setStIds(ids)
         if (tailLine) setAddedLines(prev => [...prev, tailLine])
         setTakeovers(prev => [...prev, { lineId, fromStationId: a, toStationId: b, as: [asFrom, asTo], tailLineId: tailLine?.id }])
-        setTakenAdded(prev => [...prev, asFrom, ...interior, asTo])
         setSelSt(null)
       },
     }
   }
 
+  // その駅から始めるドラッグが、区間を置き換える操作になるか: その駅(と同じ乗換駅)を、別の路線が通っている
+  function canTakeFrom(id: string): boolean {
+    if (!editsStations || linkingId) return false
+    const keyOf = makeGroupKey(pvStations)
+    const rootOfLine = (lid: string) => allLines.find(l => l.id === lid)?.parentLineId ?? lid
+    return afterState.activeLines.some(al =>
+      rootOfLine(al.line.id) !== rootOfLine(editLineId) && al.stationIds.some(sid => keyOf(sid) === keyOf(id)))
+  }
+
+  // この路線の駅 id を含む、置き換える区間(区間の端の駅・途中の駅)
+  const takeoversAt = (id: string): number[] => takeovers.flatMap((t, k) => {
+    const i = editLineStationIds.indexOf(t.as[0]), j = editLineStationIds.indexOf(t.as[1]), at = editLineStationIds.indexOf(id)
+    return i !== -1 && j !== -1 && at >= Math.min(i, j) && at <= Math.max(i, j) ? [k] : []
+  })
+
+  // 駅を路線から外す。置き換える区間の駅なら、その区間の置き換えもやめる:
+  // 区間は元の路線に戻り、区間の途中の駅はこの路線から外れ、残った端の駅はこの路線の新しい線路で結ぶ
   function removeStation(id: string) {
     const min = event.type === 'line_open' ? 2 : 1
-    if (stIds.length <= min) { alert(event.type === 'line_open' ? '路線の駅は2つ以上必要です' : '延伸する駅は1つ以上必要です'); return }
-    if (takenIds.has(id)) { alert('別の路線から置き換えた区間の駅は、ここでは削除できません(イベントを作り直してください)'); return }
-    setSegs(prev => mergeSegments(prev, editLineStationIds, id))
-    setStIds(stIds.filter(x => x !== id))
-    setAddedStations(prev => prev.filter(s => s.id !== id))
-    if (selSt === id) setSelSt(null)
+    const tooFew = () => alert(event.type === 'line_open' ? '路線の駅は2つ以上必要です' : '延伸する駅は1つ以上必要です')
+    const ks = takeoversAt(id)
+    if (ks.length === 0) {
+      if (stIds.length <= min) { tooFew(); return }
+      setSegs(prev => mergeSegments(prev, editLineStationIds, id))
+      setStIds(stIds.filter(x => x !== id))
+      setAddedStations(prev => prev.filter(s => s.id !== id))
+      if (selSt === id) setSelSt(null)
+      return
+    }
+    const rootOfLine = (lid: string) => allLines.find(l => l.id === lid)?.parentLineId ?? lid
+    const gone = ks.map(k => takeovers[k])
+    if (takeovers.some((u, n) => !ks.includes(n) && gone.some(t => n > takeovers.indexOf(t) && rootOfLine(u.lineId) === rootOfLine(t.lineId)))) {
+      alert('同じ路線から置き換えた区間が、このあとにもあります。あとの区間の駅から先に外してください')
+      return
+    }
+    // 区間の途中の駅
+    const interior = gone.flatMap(t => {
+      const i = editLineStationIds.indexOf(t.as[0]), j = editLineStationIds.indexOf(t.as[1])
+      return editLineStationIds.slice(Math.min(i, j) + 1, Math.max(i, j))
+    })
+    let ids = stIds.filter(x => x !== id && !interior.includes(x))
+    if (ids.length < min) { tooFew(); return }
+    // 区間の端に元の路線の駅をそのまま使っていた場合、その駅は元の路線に戻るので、この路線の駅を別に作る(乗換駅になる)
+    const clones: Station[] = []
+    const reps: { oldId: string; newId: string }[] = []
+    for (const t of gone) {
+      for (const e of t.as) {
+        if ((e !== t.fromStationId && e !== t.toStationId) || !ids.includes(e) || reps.some(r => r.oldId === e)) continue
+        const src = nowStations.find(st => st.id === e)
+        if (!src) continue
+        const own: Station = { id: genId(), name: src.name, reading: src.reading, x: src.x, y: src.y, linkedTo: e, transferLook: src.transferLook }
+        clones.push(own)
+        reps.push({ oldId: e, newId: own.id })
+        ids = ids.map(x => (x === e ? own.id : x))
+      }
+    }
+    const re = (x: string) => reps.find(r => r.oldId === x)?.newId ?? x
+    const dropped = [id, ...interior]
+    const tails = gone.flatMap(t => (t.tailLineId ? [{ tail: t.tailLineId, src: t.lineId }] : []))
+    setStIds(ids)
+    setAddedStations(prev => [...prev.filter(st => st.id !== id), ...clones])
+    setReplacements(prev => [...prev, ...reps])
+    setSegs(prev => prev
+      .filter(sg => (sg.lineId ?? ownLine) !== ownLine || (!dropped.includes(sg.fromStationId) && !dropped.includes(sg.toStationId)))
+      .map(sg => ((sg.lineId ?? ownLine) !== ownLine ? sg : { ...sg, fromStationId: re(sg.fromStationId), toStationId: re(sg.toStationId) })))
+    setTakeovers(prev => prev.filter((_, n) => !ks.includes(n)).map(u => ({
+      ...u,
+      lineId: tails.find(d => d.tail === u.lineId)?.src ?? u.lineId,
+      as: [re(u.as[0]), re(u.as[1])] as [string, string],
+    })))
+    if (tails.length > 0) {
+      setAddedLines(prev => prev.filter(l => !tails.some(d => d.tail === l.id)))
+      setDroppedTails(prev => [...prev, ...tails])
+    }
+    setSelSt(null)
   }
 
   const highlightLineId =
@@ -831,6 +898,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             onStationClick={handleStationClick}
             onStationDrag={(a, b) => planTakeover(a, b)?.apply()}
             stationDragSection={(a, b) => planTakeover(a, b)?.section ?? null}
+            stationDragFrom={canTakeFrom}
             onPlace={handlePlace}
             segmentMode="place"
             segmentFilter={seg => seg.lineId === editLineId && (stIds.includes(seg.fromStationId) || stIds.includes(seg.toStationId))}
@@ -839,7 +907,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             onStationMove={moveOne}
             hint={linkingId
               ? '同じ駅として扱う相手の駅をクリックしてください'
-              : '路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 駅をドラッグ: 移動 ／ 別の路線の駅から駅へドラッグ: その間をなぞって塗り替え'}
+              : '路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 駅をドラッグ: 移動 ／ 別の路線が通る駅から、その路線の駅へドラッグ: その間をなぞって塗り替え'}
             canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
           />
         ) : (
@@ -878,9 +946,26 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
       </div>
 
       {/* 別の路線から置き換える(塗り替える)区間 */}
-      {(event.type === 'line_open' || event.type === 'line_extend' || event.type === 'line_repaint') && (editsStations ? takeovers : event.takeovers ?? []).length > 0 && (
+      {editsStations && takeovers.length > 0 && (
+        <div>
+          <Label>別の路線から置き換える区間(なぞって塗り替え)</Label>
+          <ul className="space-y-1">
+            {takeovers.map(t => (
+              <li key={`${t.lineId}-${t.fromStationId}-${t.toStationId}`} className="flex items-center gap-2 bg-fuchsia-900/40 rounded px-2 py-1">
+                <span className="flex-1 min-w-0 text-sm text-white">
+                  {allLines.find(l => l.id === t.lineId)?.name ?? '路線'} {beforeName(t.fromStationId)}〜{beforeName(t.toStationId)}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+            置き換えをやめるには、下の駅の一覧で、この区間の駅を ✕ で外します(区間は元の路線に戻ります)。
+          </p>
+        </div>
+      )}
+      {event.type === 'line_repaint' && (event.takeovers ?? []).length > 0 && (
         <p className="text-xs text-fuchsia-200 bg-fuchsia-900/40 rounded px-2 py-1 leading-relaxed">
-          {(editsStations ? takeovers : event.takeovers ?? []).map(t =>
+          {(event.takeovers ?? []).map(t =>
             `${allLines.find(l => l.id === t.lineId)?.name ?? '路線'} の ${beforeName(t.fromStationId)}〜${beforeName(t.toStationId)}`).join('、')}
           {' '}を、この路線に置き換えます
         </p>
@@ -1053,7 +1138,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
                     <span className="flex-1 text-white text-sm truncate">{shownName(id) ?? id}</span>
                     {shared && <span className="text-xs text-amber-300 shrink-0">他路線と共有</span>}
                     {linked && <span className="text-xs text-purple-300 shrink-0">別座標の乗換駅</span>}
-                    {takenIds.has(id) && <span className="text-xs text-fuchsia-300 shrink-0">置き換え区間</span>}
+                    {takeoversAt(id).length > 0 && <span className="text-xs text-fuchsia-300 shrink-0">置き換え区間</span>}
                     {isNew && !shared && <span className="text-xs text-yellow-400 shrink-0">新規</span>}
                     <button
                       onClick={e => { e.stopPropagation(); setSusIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id])) }}
