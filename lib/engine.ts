@@ -1,3 +1,4 @@
+import { sectionOf, isLoop, rotateForWrap } from './section'
 import type { Station, Line, RailwayEvent, MapState, ActiveLine, LineGeometry, LineSegmentGeometry, LineRestyle, RailwayData, Takeover } from './types'
 import { makeGroupKey, syncLinkedNames } from './stationGroups'
 import { segmentTangents } from './geometry'
@@ -191,8 +192,13 @@ function fold(
   const takeSections = (takeovers: Takeover[] | undefined): { as: [string, string]; chain: LineSegmentGeometry[] }[] => {
     const out: { as: [string, string]; chain: LineSegmentGeometry[] }[] = []
     for (const t of takeovers ?? []) {
-      const list = activeLinesMap.get(t.lineId)
+      let list = activeLinesMap.get(t.lineId)
       if (!list) continue
+      // 環状線の、継ぎ目をまたぐ側の区間: 並びを回して、区間がひと続きになるようにしてから外す
+      if (t.wrap && isLoop(list)) {
+        list = rotateForWrap(list, t.fromStationId, t.toStationId)
+        activeLinesMap.set(t.lineId, list)
+      }
       let i = list.indexOf(t.fromStationId), j = list.indexOf(t.toStationId)
       if (i === -1 || j === -1 || i === j) continue
       let as = t.as
@@ -352,8 +358,7 @@ function fold(
       const restyled = new Set<string>()
       if (event.type === 'line_style_change' && !event.fromPoint && !event.toPoint) {
         const list = activeLinesMap.get(event.lineId) ?? []
-        const i = list.indexOf(event.fromStationId), j = list.indexOf(event.toStationId)
-        if (i !== -1 && j !== -1) for (let k = Math.min(i, j); k < Math.max(i, j); k++) restyled.add(`${list[k]}|${list[k + 1]}`)
+        for (const k of sectionOf(list, event)?.segs ?? []) restyled.add(`${list[k]}|${list[k + 1]}`)
       }
       for (const seg of event.moveSegments) {
         const lineId = seg.lineId ?? ownLineId(event)
@@ -430,7 +435,9 @@ function fold(
         let j = list.indexOf(event.toStationId)
         if (i === -1 || j === -1 || i === j) break
         if (i > j) [i, j] = [j, i]
-        removeSection(event.lineId, list, i, j, event.tailLineId)
+        // 環状線の、継ぎ目をまたぐ側を廃止: 2駅の間だけが、1本の線として残る
+        if (event.wrap && isLoop(list)) activeLinesMap.set(event.lineId, list.slice(i, j + 1))
+        else removeSection(event.lineId, list, i, j, event.tailLineId)
         break
       }
 
@@ -451,19 +458,25 @@ function fold(
         if (!withGeo) break
         const list = activeLinesMap.get(event.lineId)
         if (!list) break
-        let i = list.indexOf(event.fromStationId)
-        let j = list.indexOf(event.toStationId)
-        if (i === -1 || j === -1) break
-        if (i > j) [i, j] = [j, i]
+        // 区間(環状線では、どちら周りかも含めて決める)
+        const sec = sectionOf(list, event)
+        if (!sec) break
         const prevRestyles = restyles.get(event.lineId) ?? []
-        const pa = event.fromPoint ?? posOf(list[i]), pb = event.toPoint ?? posOf(list[j])
+        const pa = event.fromPoint ?? posOf(event.fromStationId), pb = event.toPoint ?? posOf(event.toStationId)
         if (event.fromPoint || event.toPoint || prevRestyles.length > 0) {
           // 線の途中の点が端: 線の形(駅間の設定)には触れず、2点の間の見た目だけを上書きする。
           // (すでに上書きがある路線では、駅から駅への変更も上書きとして重ねて、新しい変更が上に来るようにする)
-          if (pa && pb) restyles.set(event.lineId, [...prevRestyles, { a: { x: pa.x, y: pa.y }, b: { x: pb.x, y: pb.y }, style: event.style }])
+          if (pa && pb) {
+            // 継ぎ目をまたぐ側: 区間の中の駅の位置も控える(あとで線が切れて並びが変わっても、どちら側かが分かるように)
+            const inner = sec.wrap ? sec.stations.slice(1, -1) : []
+            const pv = inner.length > 0 ? posOf(inner[Math.floor(inner.length / 2)]) : undefined
+            restyles.set(event.lineId, [...prevRestyles,
+              { a: { x: pa.x, y: pa.y }, b: { x: pb.x, y: pb.y }, style: event.style,
+                ...(sec.wrap ? { wrap: true } : {}), ...(pv ? { via: { x: pv.x, y: pv.y } } : {}) }])
+          }
         }
         if (event.fromPoint || event.toPoint) break
-        for (let k = i; k < j; k++) {
+        for (const k of sec.segs) {
           const cur = getSegs(event.lineId).find(s => s.fromStationId === list[k] && s.toStationId === list[k + 1])
           setSeg(event.lineId, {
             ...cur,
@@ -690,7 +703,8 @@ export function computeFullMapState(lines: Line[], events: RailwayEvent[], stati
     if (e.type === 'line_open' || e.type === 'line_extend' || e.type === 'line_repaint') {
       const before = e.takeovers?.length ? computeMapState(stations, lines, events, e.date, e.orderIndex - 1) : null
       for (const t of e.takeovers ?? []) {
-        const ids = before?.activeLines.find(al => al.line.id === t.lineId)?.stationIds
+        const ids0 = before?.activeLines.find(al => al.line.id === t.lineId)?.stationIds
+        const ids = ids0 && t.wrap ? rotateForWrap(ids0, t.fromStationId, t.toStationId) : ids0
         const i = ids?.indexOf(t.fromStationId) ?? -1, j = ids?.indexOf(t.toStationId) ?? -1
         if (!ids || i === -1 || j === -1) continue
         const set = taken.get(rootOf(t.lineId)) ?? new Set<string>()

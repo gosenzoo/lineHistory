@@ -4,6 +4,7 @@ import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import Link from 'next/link'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import { loadData } from '@/lib/store'
+import { sectionOf } from '@/lib/section'
 import { computeMapState, stationsAt, geometriesAt, hasMoves, linesAt, badgesAt } from '@/lib/engine'
 import { cameraOf } from '@/lib/camera'
 import type { RailwayData, RailwayEvent } from '@/lib/types'
@@ -223,12 +224,16 @@ export default function RailwayApp() {
     e.type === 'section_close' ? [{ lineId: liveLine(e.lineId), tailLineId: e.tailLineId, eraseFrom: e.eraseFrom ?? 'end' }] : [])
 
   // 今のステップで起きる「路線タイプの変更」(塗り替えアニメーションの区間を地図に伝える)
-  const styleChanges: StyleChangeHint[] = stepEvents.flatMap(e =>
-    e.type !== 'line_style_change' ? []
-      // 終点側から始める場合は、区間の端を入れ替えて伝える(線は from から to へ塗り替わる)
-      : e.animFrom === 'end'
-        ? [{ lineId: liveLine(e.lineId), fromStationId: e.toStationId, toStationId: e.fromStationId, fromPoint: e.toPoint, toPoint: e.fromPoint }]
-        : [{ lineId: liveLine(e.lineId), fromStationId: e.fromStationId, toStationId: e.toStationId, fromPoint: e.fromPoint, toPoint: e.toPoint }])
+  const styleChanges: StyleChangeHint[] = stepEvents.flatMap(e => {
+    if (e.type !== 'line_style_change') return []
+    const lineId = liveLine(e.lineId)
+    const ids = mapState.activeLines.find(al => al.line.id === lineId)?.stationIds ?? []
+    const sectionStationIds = sectionOf(ids, e)?.stations
+    // 終点側から始める場合は、区間の端を入れ替えて伝える(線は from から to へ塗り替わる)
+    return e.animFrom === 'end'
+      ? [{ lineId, fromStationId: e.toStationId, toStationId: e.fromStationId, fromPoint: e.toPoint, toPoint: e.fromPoint, wrap: e.wrap, sectionStationIds }]
+      : [{ lineId, fromStationId: e.fromStationId, toStationId: e.toStationId, fromPoint: e.fromPoint, toPoint: e.toPoint, wrap: e.wrap, sectionStationIds }]
+  })
 
   // 今のステップで起きる「区間の置き換え(塗り替え)」
   const sectionSwaps: SectionSwapHint[] = stepEvents.flatMap(e =>

@@ -86,6 +86,8 @@ export interface Takeover {
   fromStationId: string             // 置き換える区間の両端(元の路線の駅)
   toStationId: string
   tailLineId?: string               // 区間の両側に元の路線が残る場合、後ろ側が名乗る路線ID
+  // 元の路線が環状線で、並びの継ぎ目(最初 = 最後の駅)をまたぐ側の区間を置き換える(元の路線には、2駅の間が1本の線として残る)
+  wrap?: boolean
   as: [string, string]              // 区間の両端にあたる、このイベントの路線の駅(from 側, to 側)
 }
 
@@ -182,6 +184,9 @@ export interface LineStyleChangeEvent extends LineBaseEvent {
   // fromPoint は fromStationId とその次の駅の間、toPoint は toStationId とその手前の駅の間にある
   fromPoint?: { x: number; y: number }
   toPoint?: { x: number; y: number }
+  // 環状線(駅の並びの最初と最後が同じ駅)では、2つの端の間に2通りの区間がある。
+  // true = 並びの継ぎ目(最初 = 最後の駅)をまたぐ側 / 未指定 = またがない側(lib/section.ts)
+  wrap?: boolean
   style: LineStyleKind
   animFrom?: 'start' | 'end'   // 塗り替えアニメーションを始める側(start = fromStationId 側。既定)
 }
@@ -192,6 +197,8 @@ export interface SectionCloseEvent extends LineBaseEvent {
   fromStationId: string
   toStationId: string
   tailLineId?: string               // 廃止区間の両側が残る場合、後ろ側(toStationId 以降)が名乗る路線ID
+  // 環状線で、並びの継ぎ目(最初 = 最後の駅)をまたぐ側の区間を廃止する(残るのは fromStationId〜toStationId の間)。lib/section.ts
+  wrap?: boolean
   eraseFrom?: 'start' | 'end'       // 消去アニメーションの開始側(start = fromStationId 側)
 }
 
@@ -280,6 +287,8 @@ export interface LineRestyle {
   a: { x: number; y: number }
   b: { x: number; y: number }
   style: LineStyleKind
+  wrap?: boolean   // 環状線で、2点の間ではなく、その外側(線の始点・終点をまたぐ側)を上書きする
+  via?: { x: number; y: number }   // wrap のとき: 上書きする側の中にある点(線が切れて並びが変わったあとも、どちら側かを決められるように)
 }
 
 export interface LineGeometry {

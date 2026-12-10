@@ -273,6 +273,9 @@ interface LineAnim {
   startPoint: Pos            // 描画が始まる地点(カメラの移動先)
   runs: Map<number, RunMetric>
   range?: Range              // restyle のみ: 路線タイプが変わる区間(路線パス上の距離)
+  // 環状線で、区間が線の始点・終点(継ぎ目)をまたぐ場合の、線の全長。
+  // このとき range は、継ぎ目の先を「全長 + 距離」として1続きに表す(0〜全長×2 の間)
+  wrapT?: number
   cued?: boolean             // 動き出したことを、凡例に知らせたか
   camPath?: CamPath          // カメラが追う経路(先端の移動経路をなめらかにしたもの)
 }
@@ -320,7 +323,7 @@ interface ClosingLine {
   grayLayers?: StrokeLayer[] // 廃止: 消える区間の全体を灰色にした線(色の線がこの上で縮み、最後に薄くなって消える)
   stationIds: string[]       // stations that disappear
   pathStationIds?: string[]  // 消える線が通っていた駅すべて(残る駅も含む。乗換駅の解除の検出用)
-  restyle?: { a: number; b: number }   // 路線タイプ変更で消えていく古い見た目の線(塗り替える範囲。路線パス上の距離)
+  restyle?: { a: number; b: number; wrap?: boolean }   // 路線タイプ変更で消えていく古い見た目の線(塗り替える範囲。路線パス上の距離)
   // 別の路線に置き換えられる区間の、元の線。置き換える路線(値 = その路線 id)が上をなぞって伸び終わるまで、下に出しておく
   holdFor?: string
   fade?: boolean             // 一括の塗り替え: 元の線を、新しい線の上でだんだん薄くして消す
@@ -399,6 +402,8 @@ export interface StyleChangeHint {
   // 区間の端が線の途中の点の場合の位置(指定があれば駅より優先)
   fromPoint?: Pos
   toPoint?: Pos
+  wrap?: boolean   // 環状線で、線の始点・終点(継ぎ目)をまたぐ側の区間
+  sectionStationIds?: string[]   // 区間の中の駅(全体表示で映す範囲)
 }
 
 export interface SectionCloseHint {
@@ -693,6 +698,19 @@ export default function MapView({
       const tip = a + (b - a) * progress
       // まだ塗り替えていない範囲(先端〜終点)。線の向きと逆に進む場合(a > b)は、先端のほうが後ろにある
       const lo = Math.min(tip, b), hi = Math.max(tip, b)
+      if (anim.wrapT) {
+        // 継ぎ目をまたぐ区間: 全長を超えた部分は、線の始めに戻る
+        const T = anim.wrapT
+        const rest: Range[] = []
+        if (hi > T) rest.push([Math.max(lo, T) - T, hi - T])
+        if (lo < T) rest.push([lo, Math.min(hi, T)])
+        if (anim.kind === 'restyleOld') return { visible: rest, tip }
+        const shown: Range[] = []
+        let at = 0
+        for (const [x, y] of rest) { if (x > at) shown.push([at, x]); at = Math.max(at, y) }
+        if (at < T) shown.push([at, T])
+        return { visible: shown, tip }
+      }
       return anim.kind === 'restyleOld'
         ? { visible: [[lo, hi]], tip }
         : { visible: [[0, lo], [hi, total]], tip }
@@ -869,9 +887,10 @@ export default function MapView({
           applyLine(pathEl, anim, progress)
           applyRuns(anim, runEls, visible)
           try {
-            const at = Math.max(0, Math.min(tip, anim.totalLength))
+            const at = Math.max(0, Math.min(anim.wrapT && tip > anim.wrapT ? tip - anim.wrapT : tip, anim.totalLength))
             // カメラは、先端そのものではなく、先端の移動経路をなめらかにした線の上を動く
-            const smooth = P.cameraSmoothStep * vbW / zoom
+            // (継ぎ目をまたぐ区間は経路が1続きにならないので、先端そのものを追う)
+            const smooth = anim.wrapT ? 0 : P.cameraSmoothStep * vbW / zoom
             if (smooth > 0 && !anim.camPath) {
               const [lo, hi] = anim.range ? [Math.min(...anim.range), Math.max(...anim.range)]
                 : anim.kind === 'extend' ? [anim.existingLen, anim.totalLength] : [0, anim.totalLength]
@@ -1375,9 +1394,9 @@ export default function MapView({
         addPairs(before.stationIds, cur && pairsOf(cur.stationIds), prevGeometries.find(g => g.lineId === lineId))
       }
       for (const sc of styleChanges ?? []) {
-        const ids = mapState.activeLines.find(al => al.line.id === sc.lineId)?.stationIds ?? []
-        const i = ids.indexOf(sc.fromStationId), j = ids.indexOf(sc.toStationId)
-        if (i !== -1 && j !== -1) for (const sid of ids.slice(Math.min(i, j), Math.max(i, j) + 1)) add(sid)
+        // 区間の駅と、端が線の途中の点ならその点(環状線では、選んだ周りの側)
+        for (const sid of sc.sectionStationIds ?? []) add(sid)
+        for (const p of [sc.fromPoint, sc.toPoint]) if (p) pts.push({ x: p.x, y: p.y })
       }
       // 路線名の変更: 路線の全区間
       for (const al of mapState.activeLines) {
@@ -1734,6 +1753,12 @@ export default function MapView({
       const a0 = findDistOnPath(pathEl, from.x, from.y)
       const b0 = findDistOnPath(pathEl, to.x, to.y)
       if (Math.abs(b0 - a0) < 0.01) continue
+      // 環状線で、継ぎ目(線の始点 = 終点)をまたぐ側の区間: a0 から b0 へ、b0 のない向きへ進んで継ぎ目を越える。
+      // 継ぎ目の先を「全長 + 距離」として、1続きの範囲で表す
+      const first = pathEl.getPointAtLength(0), last = pathEl.getPointAtLength(totalLength)
+      const wrapT = sc.wrap && Math.hypot(first.x - last.x, first.y - last.y) < st.lineWidth ? totalLength : undefined
+      const a1 = wrapT && a0 < b0 ? a0 + wrapT : a0, b1 = wrapT && a0 > b0 ? b0 + wrapT : b0
+      const real = (x: number) => (wrapT && x > wrapT ? x - wrapT : x)
       const oldPts = buildLinePoints(prev.stationIds, stationMap, prevGeometries.find(g => g.lineId === sc.lineId))
       const newPts = buildLinePoints(al.stationIds, stationMap, geometries.find(g => g.lineId === sc.lineId))
       const oldRuns = lineRuns(oldPts, st.scale), newRuns = lineRuns(newPts, st.scale)
@@ -1742,7 +1767,7 @@ export default function MapView({
       if (sig(oldRuns) === sig(newRuns)) continue
       // 区間のすぐ外に部分開業線があると、そこには通常の線へなめらかにつながる境目ができる(または無くなる)。
       // 境目の部分も塗り替えの範囲に含めて、線の進みに合わせて変わるようにする
-      let lo = Math.min(a0, b0), hi = Math.max(a0, b0)
+      let lo = Math.min(a1, b1), hi = Math.max(a1, b1)
       {
         // 境目の長さ(線の太さの3倍) + 線端の丸みのぶん
         const taper = 4 * st.lineWidth
@@ -1750,15 +1775,15 @@ export default function MapView({
         for (const runs of [oldRuns, newRuns]) {
           for (const r of runSpans(runs, totalLength)) {
             if (r.style !== 'partial') continue
-            if (Math.abs(r.b - lo) < 1) extLo = Math.max(extLo, Math.min(taper, r.b - r.a))
-            if (Math.abs(r.a - hi) < 1) extHi = Math.max(extHi, Math.min(taper, r.b - r.a))
+            if (Math.abs(r.b - real(lo)) < 1) extLo = Math.max(extLo, Math.min(taper, r.b - r.a))
+            if (Math.abs(r.a - real(hi)) < 1) extHi = Math.max(extHi, Math.min(taper, r.b - r.a))
           }
         }
         lo = Math.max(0, lo - extLo)
-        hi = Math.min(totalLength, hi + extHi)
+        hi = Math.min(wrapT ? 2 * wrapT : totalLength, hi + extHi)
       }
-      const [a, b] = a0 <= b0 ? [lo, hi] : [hi, lo]
-      const start = pathEl.getPointAtLength(a)
+      const [a, b] = a1 <= b1 ? [lo, hi] : [hi, lo]
+      const start = pathEl.getPointAtLength(real(a))
       const anim: LineAnim = {
         kind: 'restyle', lineId: sc.lineId, started: false, createdAt: now, startTime: 0, upgradeStationIds: new Set(),
         totalLength, durationMs: drawDurationMs(Math.abs(b - a)),
@@ -1769,7 +1794,7 @@ export default function MapView({
         stationDistances: new Map(), stationAppearTimes: new Map(),
         startPoint: { x: start.x, y: start.y },
         runs: measureRuns(pathEl, runRefs.current.get(sc.lineId)),
-        range: [a, b],
+        range: [a, b], wrapT,
       }
       applyRuns(anim, runRefs.current.get(sc.lineId), visibleState(anim, 0).visible)
       lineAnimRef.current.set(sc.lineId, anim)
@@ -1780,7 +1805,7 @@ export default function MapView({
         pathD: linePath(oldPts, st.scale),
         layers: oldRuns.flatMap(r => runLayers(r, prev.color, st)),
         stationIds: [],
-        restyle: { a, b },
+        restyle: { a, b, wrap: !!wrapT },
       })
     }
 
@@ -1871,8 +1896,9 @@ export default function MapView({
         if (!pathEl || !pos) continue
         const [lo, hi] = la.range ? [Math.min(...la.range), Math.max(...la.range)]
           : la.kind === 'extend' ? [la.existingLen, la.totalLength] : [0, la.totalLength]
-        const dist = findDistOnPath(pathEl, pos.x, pos.y, la.kind === 'extend' ? Math.max(0, la.existingLen - 1) : 0)
+        let dist = findDistOnPath(pathEl, pos.x, pos.y, la.kind === 'extend' ? Math.max(0, la.existingLen - 1) : 0)
         const pt = pathEl.getPointAtLength(dist)
+        if (la.wrapT && dist < lo - 1) dist += la.wrapT   // 継ぎ目の先にある駅
         if (Math.hypot(pt.x - pos.x, pt.y - pos.y) > st.lineWidth || dist < lo - 1 || dist > hi + 1) continue
         a.trigger = { animKey: key, dist }
         // 駅の変化は、線の先端が届く瞬間にちょうど終わらせる。変化にかかる時間より先端が早く届く駅
@@ -1998,8 +2024,9 @@ export default function MapView({
       if (cl.restyle) {
         // 路線タイプ変更の、古い見た目の線: 区間の始点から終点へ消えていく
         // 古い線のパスは今の線と同じ形なので、同じ距離がそのまま使える
-        const a = Math.min(cl.restyle.a, totalLength), b = Math.min(cl.restyle.b, totalLength)
-        const startPt = pathEl.getPointAtLength(a)
+        const wrapT = cl.restyle.wrap ? totalLength : undefined
+        const a = wrapT ? cl.restyle.a : Math.min(cl.restyle.a, totalLength), b = wrapT ? cl.restyle.b : Math.min(cl.restyle.b, totalLength)
+        const startPt = pathEl.getPointAtLength(wrapT && a > wrapT ? a - wrapT : a)
         // 新しい見た目の線が動き出すのを待つ場合(始点の駅の変化を先に済ませる)は、同じだけ待つ
         const fresh = lineAnimRef.current.get(cl.lineId)
         const anim: LineAnim = {
@@ -2012,7 +2039,7 @@ export default function MapView({
           stationDistances, stationAppearTimes: new Map(),
           startPoint: { x: startPt.x, y: startPt.y },
           runs: measureRuns(pathEl, closingRunRefs.current.get(cl.animId)),
-          range: [a, b],
+          range: [a, b], wrapT,
         }
         applyRuns(anim, closingRunRefs.current.get(cl.animId), visibleState(anim, 0).visible)
         lineAnimRef.current.set(cl.animId, anim)

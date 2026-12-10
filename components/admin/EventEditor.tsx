@@ -13,6 +13,7 @@ import { makeGroupKey, syncLinkedNames, partOf, inheritPart, transferMembers } f
 import { splitSegment, mergeSegments } from '@/lib/geometryEdit'
 import { buildLinePoints, nearestOnLine, locateOnLine } from '@/lib/geometry'
 import StationChangeRows, { type ChangeRow, itemToRow, rowsToItems, rowIsEmpty } from './StationChangeRows'
+import { sectionOf, loopChoices, isLoop, rotateForWrap } from '@/lib/section'
 import { stationOpenItems, withOpenItems, withChangeItems, eventOpens, eventChanges, eventCloses, isLineEvent } from '@/lib/stationOps'
 import { getMapStyle } from '@/lib/mapStyle'
 import { pruneOrphans, replaceStationOnLine } from '@/lib/cleanup'
@@ -170,7 +171,15 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     return { ...e, stationOps: ops.length > 0 ? ops : undefined }
   }
   // line_style_change: 新しい路線タイプ
+  // 環状線の駅から駅へドラッグした: どちら周りの区間をなぞるかを尋ねている(ドラッグの両端の駅)
+  const [takeAsk, setTakeAsk] = useState<{ fromId: string; toId: string } | null>(null)
   const [lineStyle, setLineStyle]   = useState<LineStyleKind>(event.type === 'line_style_change' ? event.style : 'normal')
+  // 環状線: どちら周りの区間か(true = 並びの継ぎ目をまたぐ側)
+  const [styleWrap, setStyleWrap] = useState(event.type === 'line_style_change' && !!event.wrap)
+  // 路線タイプを変える区間の指定(編集中の内容)
+  const styleSpec = event.type === 'line_style_change'
+    ? { fromStationId: event.fromStationId, toStationId: event.toStationId, fromPoint: event.fromPoint, toPoint: event.toPoint, wrap: styleWrap || undefined }
+    : { fromStationId: '', toStationId: '' }
   // このイベントの直前の駅名(それまでの駅名変更を反映)
   const stationsBefore = stationsAt(data.stations, data.events, event.date, event.orderIndex - 1)
 
@@ -262,7 +271,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
         updatedEvent = { ...event, date, orderIndex, label }
         break
       case 'line_style_change':
-        updatedEvent = { ...event, date, orderIndex, label, style: lineStyle, animFrom: styleAnimFrom === 'end' ? 'end' : undefined }
+        updatedEvent = { ...event, date, orderIndex, label, style: lineStyle, wrap: styleWrap || undefined, animFrom: styleAnimFrom === 'end' ? 'end' : undefined }
         break
       default:
         updatedEvent = { ...event, date, orderIndex, label, segments }
@@ -339,7 +348,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     const segments = segs.length > 0 ? segs : undefined
     if (event.type === 'line_open') return { ...event, segments, stationIds: stIds, suspendedStationIds, takeovers: evTakeovers }
     if (event.type === 'line_extend') return { ...event, segments, stationIds: stIds, direction: extDir, suspendedStationIds, takeovers: evTakeovers }
-    if (event.type === 'line_style_change') return { ...event, style: lineStyle }
+    if (event.type === 'line_style_change') return { ...event, style: lineStyle, wrap: styleWrap || undefined }
     if (event.type === 'station_change') return e
     return { ...event, segments }
   }
@@ -462,8 +471,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     if (!loc) return
     if (event.type === 'line_style_change') {
       // 路線タイプが変わる区間の中だけ
-      const i = loc.ids.indexOf(event.fromStationId), j = loc.ids.indexOf(event.toStationId)
-      if (i !== -1 && j !== -1 && (loc.afterIdx < Math.min(i, j) || loc.afterIdx >= Math.max(i, j))) {
+      const sec = sectionOf(loc.ids, styleSpec)
+      if (sec && !sec.touching.includes(loc.afterIdx)) {
         alert('路線タイプを変える区間の中に置いてください')
         return
       }
@@ -498,8 +507,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     if (k === -1 || k >= rest.length - 1) return   // 路線の端より外へは出さない
     if (event.type === 'line_style_change') {
       // 路線タイプが変わる区間の中だけ
-      const i = rest.indexOf(event.fromStationId), j = rest.indexOf(event.toStationId)
-      if (i !== -1 && j !== -1 && (k < Math.min(i, j) || k >= Math.max(i, j))) return
+      const sec = sectionOf(rest, styleSpec)
+      if (sec && !sec.touching.includes(k)) return
     }
     patchStation(id, { x: Math.round(loc.x * 100) / 100, y: Math.round(loc.y * 100) / 100 })
     const order = [...rest.slice(0, k + 1), id, ...rest.slice(k + 1)]
@@ -550,7 +559,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
       case 'line_open':   return stIds
       case 'line_extend': return [extDir === 'end' ? lineIdsBefore[lineIdsBefore.length - 1] : lineIdsBefore[0], ...stIds].filter(Boolean)
       case 'line_close':  return lineIdsBefore
-      case 'section_close': case 'line_style_change': return between(event.fromStationId, event.toStationId)
+      case 'section_close': return sectionOf(lineIdsBefore, event)?.stations ?? between(event.fromStationId, event.toStationId)
+      case 'line_style_change': return sectionOf(lineIdsBefore, styleSpec)?.stations ?? []
       default: return []
     }
   })())
@@ -714,7 +724,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
 
   // 別の路線の駅から、同じ路線の別の駅までドラッグ → その間の区間を、この路線に置き換える(なぞって塗り替える)。
   // 戻り値: 置き換える区間と、それを編集内容に反映する関数。置き換えられなければ null
-  function planTakeover(fromId: string, toId: string): { section: SegmentRef; apply: () => void } | null {
+  // wrap = true: 元の路線が環状線で、並びの継ぎ目をまたぐ側の区間。戻り値の loop = 元の路線が環状線(どちら周りかを選べる)
+  function planTakeover(fromId: string, toId: string, wrap = false): { section: SegmentRef; apply: () => void; loop: boolean; names: string[] } | null {
     if (!editsStations || linkingId) return null
     const keyOf = makeGroupKey(pvStations)
     const kf = keyOf(fromId), kt = keyOf(toId)
@@ -728,12 +739,16 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
       if (a && b && a !== b) { hit = { lineId: al.line.id, xs: al.stationIds, a, b }; break }
     }
     if (!hit) return null
-    const { lineId, xs, a, b } = hit
+    const { lineId, a, b } = hit
+    // 環状線の、継ぎ目をまたぐ側: 並びを回して、区間がひと続きになるようにする
+    const loop = isLoop(hit.xs)
+    const xs = wrap ? rotateForWrap(hit.xs, a, b) : hit.xs
     const i = xs.indexOf(a), j = xs.indexOf(b)
     const lo = Math.min(i, j), hi = Math.max(i, j)
     // 区間の端は、元の路線がその先に残るなら乗換駅(この路線の駅を別に作る)、残らないなら元の路線の駅をそのまま使う
+    // (環状線は、区間を外しても両端の駅が元の路線に残る)
     const headKeeps = lo >= 1, tailKeeps = hi <= xs.length - 2
-    const keepsAt = (idx: number) => (idx === lo ? headKeeps : tailKeeps)
+    const keepsAt = (idx: number) => loop || (idx === lo ? headKeeps : tailKeeps)
     const interior = i < j ? xs.slice(i + 1, j) : xs.slice(j + 1, i).reverse()
     if ([a, b, ...interior].some(x => stIds.includes(x))) return null
     const cloneOf = (id: string): Station | null => {
@@ -766,12 +781,14 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     const src = allLines.find(l => l.id === lineId)
     const tailLine: Line | undefined = headKeeps && tailKeeps && src ? { ...src, id: genId(), parentLineId: src.parentLineId ?? src.id } : undefined
     return {
+      loop,
+      names: [a, ...interior, b].map(x => nowStations.find(st => st.id === x)?.name ?? ''),
       section: { lineId, fromStationId: a, toStationId: b },
       apply: () => {
         setAddedStations(prev => [...prev, ...added])
         setStIds(ids)
         if (tailLine) setAddedLines(prev => [...prev, tailLine])
-        setTakeovers(prev => [...prev, { lineId, fromStationId: a, toStationId: b, as: [asFrom, asTo], tailLineId: tailLine?.id }])
+        setTakeovers(prev => [...prev, { lineId, fromStationId: a, toStationId: b, as: [asFrom, asTo], tailLineId: tailLine?.id, ...(wrap && loop ? { wrap: true } : {}) }])
         setSelSt(null)
       },
     }
@@ -864,7 +881,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     event.type === 'station_close' ? [event.stationId]
       : event.type === 'station_open' ? opens.map(o => o.stationId)
       : event.type === 'station_change' ? rows.map(r => r.stationId)
-      : event.type === 'section_close' || event.type === 'line_style_change' ? [event.fromStationId, event.toStationId, ...rows.map(r => r.stationId)]
+      : event.type === 'line_style_change' ? [...(sectionOf(lineIdsBefore, styleSpec)?.stations ?? []), ...rows.map(r => r.stationId)]
+      : event.type === 'section_close' ? [...(sectionOf(lineIdsBefore, event)?.stations ?? [event.fromStationId, event.toStationId]), ...rows.map(r => r.stationId)]
       : rows.map(r => r.stationId)
 
   return (
@@ -932,6 +950,25 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
           />
         ) : editsStations ? (
           // 路線開業・延伸: 地図上で駅を追加・移動できる
+          <>
+          {takeAsk && (
+            <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 w-[min(26rem,92%)] bg-slate-800 border border-amber-500/60 rounded-lg shadow-xl p-3 space-y-2">
+              <p className="text-sm text-amber-200 font-medium">環状線です。どちら周りの区間をなぞって塗り替えますか？</p>
+              {[false, true].map(wrap => {
+                const plan = planTakeover(takeAsk.fromId, takeAsk.toId, wrap)
+                if (!plan) return null
+                const shown = plan.names.length > 6 ? [...plan.names.slice(0, 3), '…', ...plan.names.slice(-3)] : plan.names
+                return (
+                  <button key={String(wrap)} onClick={() => { plan.apply(); setTakeAsk(null) }}
+                    className="w-full text-left text-sm bg-slate-700 hover:bg-blue-600 text-white rounded px-3 py-2">
+                    {shown.join(' → ')}
+                    <span className="block text-xs text-slate-300">途中の駅 {Math.max(0, plan.names.length - 2)}駅</span>
+                  </button>
+                )
+              })}
+              <button onClick={() => setTakeAsk(null)} className="text-xs text-slate-400 hover:text-white">やめる</button>
+            </div>
+          )}
           <MapEditor
             stations={stationsAt(data.stations.map(applyMove), pvEvents, event.date, event.orderIndex)}
             pendingStations={addedStations.map(applyMove).map(s => (suspendedStationIds?.includes(s.id) ? { ...s, suspended: true } : s))}
@@ -939,7 +976,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             mode="single-select" selectedIds={selSt ? [selSt] : []}
             highlightLineId={highlightLineId}
             onStationClick={handleStationClick}
-            onStationDrag={(a, b) => planTakeover(a, b)?.apply()}
+            onStationDrag={(a, b) => { const plan = planTakeover(a, b); if (plan?.loop) setTakeAsk({ fromId: a, toId: b }); else plan?.apply() }}
             stationDragSection={(a, b) => planTakeover(a, b)?.section ?? null}
             stationDragFrom={canTakeFrom}
             onPlace={handlePlace}
@@ -951,6 +988,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
               : '路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 別の路線が通る駅から、その路線の駅へドラッグ: その間をなぞって塗り替え(駅の移動は「形状設定」)'}
             canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
           />
+          </>
         ) : (
           // 駅の開業・変更: 地図で駅を置く(線の上に乗る)・駅をクリックして変更の対象にする
           <MapEditor
@@ -1358,6 +1396,28 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
           >
             {LINE_STYLE_KINDS.map(k => <option key={k} value={k}>{LINE_STYLE_LABELS[k]}</option>)}
           </select>
+          {(() => {
+            // 環状線: どちら周りの区間か(通る駅の名前で選ぶ)
+            const choices = loopChoices(lineIdsBefore, styleSpec)
+            if (choices.length !== 2) return null
+            const fromName = `${stName(event.fromStationId)}${event.fromPoint ? 'の先の点' : ''}`, toName = `${stName(event.toStationId)}${event.toPoint ? 'の手前の点' : ''}`
+            return (
+              <div className="mt-3 space-y-1">
+                <Label>環状線: どちら周りの区間か</Label>
+                {choices.map(c => {
+                  const mid = c.stations.filter(id => !(id === event.fromStationId && !event.fromPoint) && !(id === event.toStationId && !event.toPoint)).map(stName)
+                  const shown = mid.length > 4 ? [...mid.slice(0, 2), '…', ...mid.slice(-2)] : mid
+                  const ends = c.wrap ? [toName, fromName] : [fromName, toName]
+                  return (
+                    <button key={String(c.wrap)} onClick={() => setStyleWrap(c.wrap)} aria-pressed={styleWrap === c.wrap}
+                      className={`w-full text-left text-xs rounded px-2 py-1 ${styleWrap === c.wrap ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}>
+                      {[ends[0], ...shown, ends[1]].join(' → ')}
+                    </button>
+                  )
+                })}
+              </div>
+            )
+          })()}
           <div className="mt-3">
             <Label>アニメーション開始端</Label>
             <ToggleGroup value={styleAnimFrom} onChange={setStyleAnimFrom}

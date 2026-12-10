@@ -401,13 +401,20 @@ function tryLineRuns(pts: Pt[], scale: number, restyles?: LineRestyle[]): { runs
       let lo = locate(r.a), hi = locate(r.b)
       if (lo.idx + lo.t > hi.idx + hi.t) [lo, hi] = [hi, lo]
       if (hi.idx + hi.t - (lo.idx + lo.t) < 1e-6) continue
+      // 継ぎ目をまたぐ側の指定: ふつうは2点の外側。線が切れて並びが変わり、区間の中の点(via)が2点の間に来ていれば、内側
+      let inside = false
+      if (r.wrap && r.via) {
+        const v = locate(r.via), pv = v.idx + v.t
+        inside = pv > lo.idx + lo.t + 1e-6 && pv < hi.idx + hi.t - 1e-6
+      }
       // 先の方から分ける(同じ部品の中に両方ある場合は、手前の位置を分けた後の部品での位置に直す)
       const loT = lo.idx === hi.idx && hi.t < 1 - 1e-6 && hi.t > 1e-6 ? lo.t / hi.t : lo.t
       let end = splitAt(hi.idx, hi.t)
       const before = sp.length
       const start = splitAt(lo.idx, loT)
       end += sp.length - before
-      for (let k = start; k < end; k++) sp[k].style = r.style
+      if (r.wrap && !inside) { for (let k = 0; k < sp.length; k++) if (k < start || k >= end) sp[k].style = r.style }
+      else for (let k = start; k < end; k++) sp[k].style = r.style
     }
   }
 
