@@ -132,6 +132,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   // shape = 形状設定(このイベントでできる駅の位置と、駅間の形・路線タイプ) / move = 既存編集(前からある線・駅の移動。全路線)
   const [mapMode, setMapMode] = useState<'main' | 'shape' | 'move'>('main')
   const shapeMode = mapMode === 'shape', moveMode = mapMode === 'move'
+  const [selOpen, setSelOpen] = useState<string | null>(null)   // 駅開業・路線タイプ変更: 地図で選んだ、このイベントで開業する駅
   // このイベントで動かす駅の移動先と、形を変える前からある駅間
   const [moves, setMoves] = useState<Record<string, { x: number; y: number }>>(event.stationMoves ?? {})
   const [moveSegs, setMoveSegs] = useState<LineSegmentGeometry[]>(event.moveSegments ?? [])
@@ -601,9 +602,16 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     setOpens(prev => [...prev, ...items])
   }
   // 延伸区間の駅を選んでから、別の路線の線の上をクリック: その路線に、選んだ駅の乗換駅を同時に開業する(路線ごとに1つ。置き直せる)
+  // 駅開業・路線タイプ変更の編集では、このイベントで開業する駅を選ぶ(同時に開業する乗換駅のほうは選べない)
+  const canSelectOpen = (id: string) => {
+    const to = nowStations.find(s => s.id === id)?.linkedTo
+    return opens.some(o => o.stationId === id) && !(to && opens.some(o => o.stationId === to))
+  }
+  const selOpenId = canPlaceOpen && selOpen && canSelectOpen(selOpen) ? selOpen : null
+  const alsoPickId = editsStations ? (selSt && stIds.includes(selSt) ? selSt : null) : selOpenId
   function handleAlsoPick(lineId: string, at: { x: number; y: number }) {
-    const sel = selSt ? nowStations.find(s => s.id === selSt) : undefined
-    if (!sel || !stIds.includes(sel.id)) return
+    const sel = alsoPickId ? nowStations.find(s => s.id === alsoPickId) : undefined
+    if (!sel) return
     const rootOfLine = (lid: string) => allLines.find(l => l.id === lid)?.parentLineId ?? lid
     const old = opens.filter(o => rootOfLine(o.lineId) === rootOfLine(lineId)
       && nowStations.find(s => s.id === o.stationId)?.linkedTo === sel.id).map(o => o.stationId)
@@ -1038,7 +1046,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             stationDragFrom={canTakeFrom}
             onPlace={handlePlace}
             alsoPlace placeLineId={editLineId}
-            onAlsoPick={selSt && stIds.includes(selSt) && !linkingId ? handleAlsoPick : undefined}
+            onAlsoPick={alsoPickId && !linkingId ? handleAlsoPick : undefined}
             segmentMode="place"
             segmentFilter={seg => seg.lineId === editLineId && (stIds.includes(seg.fromStationId) || stIds.includes(seg.toStationId))}
             allowLink
@@ -1055,10 +1063,15 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
           <MapEditor
             stations={event.type === 'station_change' ? stationsBefore : stationsAt(pvStations, pvEvents, event.date, event.orderIndex)} pendingStations={[]}
             mapState={mapState} geometries={pvGeometries}
-            mode={canPlaceOpen || event.type === 'station_change' || opCandidateIds.length > 0 ? 'single-select' : 'readonly'} selectedIds={[]}
+            mode={canPlaceOpen || event.type === 'station_change' || opCandidateIds.length > 0 ? 'single-select' : 'readonly'} selectedIds={selOpenId ? [selOpenId] : []}
             highlightLineId={highlightLineId}
             highlightStationIds={highlightStationIds}
-            onStationClick={handleChangeClick}
+            onStationClick={id => {
+              if (canPlaceOpen && canSelectOpen(id)) setSelOpen(prev => (prev === id ? null : id))
+              else handleChangeClick(id)
+            }}
+            onAlsoPick={selOpenId ? handleAlsoPick : undefined}
+            alsoPickLineId={selOpenId ? opens.find(o => o.stationId === selOpenId)?.lineId : undefined}
             onPlace={canPlaceOpen ? handleOpenPlace : undefined}
             allowLink={canPlaceOpen}
             alsoPlace={canPlaceOpen} placeLineId={openLineId || undefined}
@@ -1067,8 +1080,10 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             segmentMode={canPlaceOpen ? 'place' : undefined}
             segmentFilter={seg => event.type === 'station_open' || seg.lineId === openLineId}
             snapPlace={canPlaceOpen ? p => locateOpen(openLineId, p) ?? p : undefined}
-            hint={canPlaceOpen
-              ? `線の上をクリック: その位置に駅を開業${event.type === 'line_style_change' ? '(区間の中だけ) ／ 区間の駅をクリック: 変更・廃止の対象にする' : '(続けて何駅でも置けます)'} ／ 開業する駅をドラッグ: 線の上を移動`
+            hint={selOpenId
+              ? '別の路線の線の上をクリック: 選んだ駅の乗換駅を、その路線に同時に開業(もう一度クリックで置き直し) ／ 選んだ駅をクリック: 選択を外す'
+              : canPlaceOpen
+              ? `線の上をクリック: その位置に駅を開業${event.type === 'line_style_change' ? '(区間の中だけ) ／ 区間の駅をクリック: 変更・廃止の対象にする' : '(続けて何駅でも置けます)'} ／ 開業する駅をドラッグ: 線の上を移動 ／ 開業する駅をクリック: 選んで、別の路線に乗換駅を同時に開業`
               : event.type === 'station_change' ? '駅をクリック: 変更の対象に加える(もう一度クリックで外す)'
               : opCandidateIds.length > 0 ? 'この区間の駅をクリック: 同時に変更する駅に加える' : undefined}
             markPoints={event.type === 'line_style_change' ? [event.fromPoint, event.toPoint].filter((p): p is { x: number; y: number } => !!p) : undefined}
@@ -1201,7 +1216,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
               value={mapMode}
               onChange={v => { setMapMode(v); setLinkingId(null) }}
               options={[
-                { value: 'main' as const,  label: editsStations ? '路線設定' : '表示のみ' },
+                { value: 'main' as const,  label: editsStations ? '路線設定' : canPlaceOpen ? '駅設定' : '表示のみ' },
                 ...(editSegments.length > 0 || editsStations ? [{ value: 'shape' as const, label: '形状設定' }] : []),
                 { value: 'move' as const, label: '既存編集' },
               ]}

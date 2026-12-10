@@ -68,6 +68,8 @@ interface Props {
   // 駅名の入力中でないときに、別の路線の線の上をクリックしたとき(選択中の駅の乗換駅を、その路線に同時に開業する)。
   // 渡している間だけ、別の路線の線がクリックできる
   onAlsoPick?: (lineId: string, at: { x: number; y: number }) => void
+  // 選択中の駅の路線(省略時は placeLineId)。onAlsoPick でクリックできるのは、これ以外の路線
+  alsoPickLineId?: string
   // 新駅の配置中に既存の駅をクリックして「同じ駅」にできるようにする
   allowLink?: boolean
   // クリックできる区間を絞る(省略時はすべての路線の全区間)
@@ -109,6 +111,7 @@ export default function MapEditor({
   alsoPlace = false,
   placeLineId,
   onAlsoPick,
+  alsoPickLineId,
   segmentMode,
   onSegmentClick,
   markPoints,
@@ -301,7 +304,7 @@ export default function MapEditor({
   const placeRoot = placingAt ? (placingAt.seg?.lineId ?? placeLineId) : undefined
   const canAlso = (lineId: string) => (placingAt
     ? alsoPlace && (!placeRoot || rootOfLine(lineId) !== rootOfLine(placeRoot))
-    : !!onAlsoPick && mode !== 'readonly' && (!placeLineId || rootOfLine(lineId) !== rootOfLine(placeLineId)))
+    : !!onAlsoPick && mode !== 'readonly' && (!(alsoPickLineId ?? placeLineId) || rootOfLine(lineId) !== rootOfLine((alsoPickLineId ?? placeLineId)!)))
   function handleAlsoClick(e: React.MouseEvent, lineId: string) {
     e.stopPropagation()
     if (panZoom.wasGesturing() || justDragged(e)) return
