@@ -455,7 +455,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     return { x: loc.x, y: loc.y, afterStationId: ids[loc.after], ids, afterIdx: loc.after }
   }
   const openLineId = isLineEvent(event) ? event.lineId : opens[0]?.lineId ?? ''
-  function handleOpenPlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef) {
+  // linkTo: 駅名を入れる代わりに別の路線の駅をクリックした場合、その駅(同じ駅 = 乗換駅として扱う)
+  function handleOpenPlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) {
     const lineId = event.type === 'station_open' ? seg?.lineId ?? openLineId : openLineId
     const loc = locateOpen(lineId, { x, y })
     if (!loc) return
@@ -467,7 +468,19 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
         return
       }
     }
-    const s: Station = { id: genId(), name, x: loc.x, y: loc.y, reading }
+    const target = linkTo ? nowStations.find(st => st.id === linkTo) : undefined
+    if (target) {
+      // 同じ路線の駅とは、乗換駅にできない
+      const rootOfLine = (lid: string) => allLines.find(l => l.id === lid)?.parentLineId ?? lid
+      if (afterState.activeLines.some(al => rootOfLine(al.line.id) === rootOfLine(lineId) && al.stationIds.includes(target.id))) {
+        alert('同じ路線の駅とは、乗換駅にできません。別の路線の駅をクリックしてください')
+        return
+      }
+    }
+    const id = genId()
+    const s: Station = target
+      ? { id, name: target.name, x: loc.x, y: loc.y, reading: target.reading, linkedTo: target.id, ...inheritPart(target, id) }
+      : { id, name, x: loc.x, y: loc.y, reading }
     setAddedStations(prev => [...prev, s])
     setOpens(prev => [...prev, { stationId: s.id, lineId, afterStationId: loc.afterStationId }])
   }
@@ -948,6 +961,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             highlightStationIds={highlightStationIds}
             onStationClick={handleChangeClick}
             onPlace={canPlaceOpen ? handleOpenPlace : undefined}
+            allowLink={canPlaceOpen}
             movableIds={canPlaceOpen ? opens.map(o => o.stationId).filter(arisesHere) : undefined}
             onStationMove={canPlaceOpen ? handleOpenMove : undefined}
             segmentMode={canPlaceOpen ? 'place' : undefined}
@@ -1388,7 +1402,9 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
                   aria-label={`${shownName(o.stationId) ?? '駅'}を削除`}
                   className="text-red-400 hover:text-red-300 text-xs px-1">✕</button>
               </div>
-              {arisesHere(o.stationId)
+              {arisesHere(o.stationId) && pvStations.find(x => x.id === o.stationId)?.linkedTo
+                ? <p className="text-xs text-purple-300">乗換駅(別の路線の「{shownName(o.stationId) ?? ''}」と同じ駅。駅名はその駅と共通)</p>
+                : arisesHere(o.stationId)
                 ? nameFields(o.stationId)
                 : <p className="text-xs text-slate-500">以前からある駅のため、駅名はここでは変更できません(「駅の変更」を使います)</p>}
             </div>
