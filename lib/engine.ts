@@ -347,9 +347,26 @@ function fold(
     // 線や駅の移動(イベント本体より先に起こる)
     for (const [sid, p] of Object.entries(event.stationMoves ?? {})) pos.set(sid, p)
     if (withGeo && event.moveSegments) {
+      // 路線タイプ変更: 変更する区間の路線タイプは、本体(塗り替えのアニメーション)で変わる。
+      // 移動では形だけを変え、路線タイプは元のままにする(移動の時点で、変更後の見た目にしない)
+      const restyled = new Set<string>()
+      if (event.type === 'line_style_change' && !event.fromPoint && !event.toPoint) {
+        const list = activeLinesMap.get(event.lineId) ?? []
+        const i = list.indexOf(event.fromStationId), j = list.indexOf(event.toStationId)
+        if (i !== -1 && j !== -1) for (let k = Math.min(i, j); k < Math.max(i, j); k++) restyled.add(`${list[k]}|${list[k + 1]}`)
+      }
       for (const seg of event.moveSegments) {
         const lineId = seg.lineId ?? ownLineId(event)
-        if (lineId) setSeg(lineId, { ...seg, lineId: undefined })
+        if (!lineId) continue
+        if (lineId === ownLineId(event) && restyled.has(`${seg.fromStationId}|${seg.toStationId}`)) {
+          const cur = getSegs(lineId).find(s => s.fromStationId === seg.fromStationId && s.toStationId === seg.toStationId)
+          const ws = cur?.waypoints ?? []
+          const same = ws.length === seg.waypoints.length
+          setSeg(lineId, {
+            ...seg, lineId: undefined, style: cur?.style,
+            waypoints: seg.waypoints.map((w, k) => ({ ...w, style: same ? ws[k].style : undefined })),
+          })
+        } else setSeg(lineId, { ...seg, lineId: undefined })
       }
     }
     if (isPartial(event, upToDate, upToOrderIndex, movesOnly)) continue
@@ -610,6 +627,7 @@ export function stationsAt(
   // 駅名を出す駅が廃止されて、同じ乗換駅の別の駅が駅名を出すようになっても、位置が変わらない)
   const groupOffsets = new Map<string, { dx: number; dy: number }>()
   const moved = new Map<string, { x: number; y: number }>()       // イベントで動かした駅の位置
+  const parts = new Map<string, string>()                         // 乗換駅の中のまとまり(駅ごと)
   for (const e of changes) {
     // 移動だけを適用する段階では、このイベントで駅名が変わる駅の駅名の位置は、まだ変えない
     // (古い駅名は元の位置のまま消し、新しい駅名を新しい位置に出す)
@@ -633,6 +651,7 @@ export function stationsAt(
       const key = keyOf(c.stationId)
       if (c.newName !== undefined) names.set(nameKey(c.stationId), { name: c.newName, reading: c.newReading })
       if (c.newState) suspended.set(key, c.newState === 'suspended')
+      for (const [sid, part] of Object.entries(c.newParts ?? {})) parts.set(sid, part)
     }
   }
   return stations.map(s => {
@@ -641,13 +660,15 @@ export function stationsAt(
     const sus = suspended.get(key)
     const off = offsets.get(s.id) ?? (own.has(s.id) ? undefined : groupOffsets.get(key))
     const at = moved.get(s.id)
-    if (!r && sus === undefined && !off && !at) return s
+    const part = parts.get(s.id)
+    if (!r && sus === undefined && !off && !at && part === undefined) return s
     return {
       ...s,
       ...(at ? { x: at.x, y: at.y } : {}),
       ...(r ? { name: r.name, reading: r.reading } : {}),
       ...(sus === undefined ? {} : { suspended: sus || undefined }),
       ...(off ? { labelOffset: off.dx === 0 && off.dy === 0 ? undefined : off } : {}),
+      ...(part === undefined ? {} : { transferPart: part }),
     }
   })
 }

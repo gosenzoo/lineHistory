@@ -567,15 +567,15 @@ export default function MapView({
       .find(el => !el.closest('[data-transfer-ghost],[data-transfer-hold]'))
     if (!mark) return
     const fill = mark.querySelector<SVGElement>('[data-transfer-fill]')
-    const ring = mark.querySelector<SVGElement>('[data-transfer-ring]')
+    const rings = mark.querySelectorAll<SVGElement>('[data-transfer-ring]')   // まとまり(サブグループ)ごとに1つ
     if (t >= 1) {
       if (fill) fill.style.opacity = ''
-      if (ring) ring.style.strokeDasharray = ''
+      for (const ring of rings) ring.style.strokeDasharray = ''
       return
     }
     const tt = Math.max(0, t)
     if (fill) fill.style.opacity = String(tt)
-    if (ring) ring.style.strokeDasharray = `${tt.toFixed(4)} 1`   // 一周 = 1 (pathLength)
+    for (const ring of rings) ring.style.strokeDasharray = `${tt.toFixed(4)} 1`   // 一周 = 1 (pathLength)
   }
 
   // 古い乗換駅の印(廃止で解除されるもの)を出し入れする。setTransferT と同じ見た目
@@ -584,9 +584,8 @@ export default function MapView({
     if (!mark) return
     const tt = Math.max(0, Math.min(1, t))
     const fill = mark.querySelector<SVGElement>('[data-transfer-fill]')
-    const ring = mark.querySelector<SVGElement>('[data-transfer-ring]')
     if (fill) fill.style.opacity = String(tt)
-    if (ring) ring.style.strokeDasharray = `${tt.toFixed(4)} 1`
+    for (const ring of mark.querySelectorAll<SVGElement>('[data-transfer-ring]')) ring.style.strokeDasharray = `${tt.toFixed(4)} 1`
   }
 
   // 古い印が消え終わった: 取り除き、残った駅がまだ乗換駅なら新しい印を出現させる
@@ -1208,7 +1207,7 @@ export default function MapView({
     const prevBadges = prevBadgesRef.current
     // 乗換駅のまとまりと、その構成(どの駅で成り立っているか)
     const su = stationUnits(stations, mapState.activeLines)
-    const unitSig = new Map(su.units.map(u => [u.key, u.isTransfer ? `${u.memberIds.join('|')}#${u.colors.join('|')}` : '']))
+    const unitSig = new Map(su.units.map(u => [u.key, u.isTransfer ? u.sig : '']))
     const currentOffsets = new Map(stations.filter(s => currentStationIds.has(s.id))
       .map(s => [s.id, s.labelOffset ?? { dx: 0, dy: 0 }]))
     const currentPos = new Map(stationsNow.filter(s => currentStationIds.has(s.id)).map(s => [s.id, { x: s.x, y: s.y }]))
@@ -1564,6 +1563,22 @@ export default function MapView({
       holdOld(upgradeStationIds, () => lineId)
       lineAnimRef.current.set(lineId, anim)
     }
+    // ── 乗換駅の見た目(まとまり)だけが変わった: 新しい印を出現させる(描き終わるまで、元の印を下に出しておく) ──
+    for (const u of su.units) {
+      const sid = u.labelStationId
+      const old = prevUnitsRef.current?.unitOf(sid)
+      if (!u.isTransfer || !old?.isTransfer || old.sig === u.sig) continue
+      if (old.memberIds.join('|') !== u.memberIds.join('|') || old.colors.join('|') !== u.colors.join('|')) continue
+      if (u.memberIds.some(m => dotAnimRef.current.has(m))) continue
+      if ([...lineAnimRef.current.values()].some(a => u.memberIds.some(m => a.upgradeStationIds.has(m)))) continue
+      const s = stationMap.get(sid)
+      if (!s) continue
+      const da: DotAnim = { pos: { x: s.x, y: s.y }, isNew: false, upgrade: true, started: false, createdAt: now, startTime: 0, focus: blankFocus }
+      dotAnimRef.current.set(sid, da)
+      newStationAnims.push(da)
+      setTransferT(sid, 0)
+      holdOld([sid], x => `dot:${x}`)
+    }
     if (holds.length > 0) setTransferGhosts(prev => [...prev, ...holds])
 
     // ── Closed lines: 直前の状態から、消えていく線(ゴースト)を作る ─────────────
@@ -1792,7 +1807,7 @@ export default function MapView({
     // ── 廃止で解除される乗換駅: 古い印を残しておき、消去の先端が来たら消す ──────────
     {
       const prevUnits = prevUnitsRef.current
-      const sigOf = (u: StationUnit | undefined) => (u?.isTransfer ? `${u.memberIds.join('|')}#${u.colors.join('|')}` : '')
+      const sigOf = (u: StationUnit | undefined) => (u?.isTransfer ? u.sig : '')
       const ghosts: TransferGhost[] = []
       const taken = new Set<string>()
       for (const cl of newClosingLines) {

@@ -1,4 +1,4 @@
-import { useId } from 'react'
+import { useId, type ReactNode } from 'react'
 import {
   type MapStyle, type StrokeLayer, STATION_FILL, TRANSFER_STROKE, LABEL_COLOR, READING_COLOR, SUSPENDED_COLOR, MAP_FONT, runLayers,
 } from '@/lib/mapStyle'
@@ -18,9 +18,12 @@ export function StationDot({ x, y, color, style, suspended = false }: {
     fill={suspended ? SUSPENDED_COLOR : color} stroke={STATION_FILL} strokeWidth={style.stationStroke} style={COLOR_FADE} />
 }
 
-// 乗換駅のアイコン: 黒い外枠の角丸四角形。中は通る路線の色を等間隔に置き、その間をなめらかなグラデーションでつなぐ。
-// 路線ごとに座標が違う場合は、それらの座標をつないだ細長い形になる。
-// (data-transfer / data-transfer-fill / data-transfer-ring は、再生画面が出現アニメーションで動かすための目印)
+// 乗換駅のアイコン。乗換駅の中のまとまり(サブグループ)ごとに印を1つ描き、まとまりどうしを黒い線でつなぐ。
+//   2路線以上のまとまり: 黒い外枠の角丸四角形。中は通る路線の色を等間隔に置き、その間をなめらかなグラデーションでつなぐ。
+//     路線ごとに座標が違う場合は、それらの座標をつないだ細長い形になる
+//   1路線だけのまとまり: 黒く縁取った丸
+// (data-transfer / data-transfer-fill / data-transfer-ring は、再生画面が出現アニメーションで動かすための目印。
+//  中の色と黒線がフェードインし、黒い縁取りが順に描かれる)
 export function TransferMark({ unit, stationMap, style, suspended = false }: {
   unit: StationUnit
   stationMap: Map<string, { id: string; x: number; y: number }>
@@ -28,44 +31,45 @@ export function TransferMark({ unit, stationMap, style, suspended = false }: {
   suspended?: boolean   // 休止駅: 中を灰色で塗る
 }) {
   const gradId = `tg${useId().replace(/[^a-zA-Z0-9]/g, '')}`
-  if (unit.look === 'link') return <LinkedTransferMark unit={unit} stationMap={stationMap} style={style} suspended={suspended} />
-  const shape = transferShape(unit, stationMap, style.transferR)
-  if (!shape) return null
-  const d = roundedRectPath(shape.halfLen, shape.halfWid, style.transferR * 0.5)
-  const cs = suspended ? [SUSPENDED_COLOR] : unit.colors
-  const n = cs.length
-  return (
-    <g data-transfer data-members={unit.memberIds.join(' ')}
-      transform={`translate(${shape.cx} ${shape.cy}) rotate(${shape.angle.toFixed(2)})`}>
-      {n > 1 && (
-        <defs>
-          <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="0">
-            {cs.map((c, i) => <stop key={i} offset={i / (n - 1)} stopColor={c} />)}
-          </linearGradient>
-        </defs>
-      )}
-      <path data-transfer-fill d={d} fill={n > 1 ? `url(#${gradId})` : cs[0] ?? STATION_FILL} />
-      {/* 外枠。上辺の中央から時計回りに描けるよう、pathLength=1 で一周を 1 として扱う */}
-      <path data-transfer-ring d={d} fill="none" stroke={TRANSFER_STROKE} strokeWidth={style.transferStroke}
-        strokeLinejoin="round" pathLength={1} />
-    </g>
-  )
-}
-
-// 乗換駅のもう1つの見た目: 駅ごとの丸を黒く縁取り、結んだ駅どうしを黒い線でつなぐ。
-// 目印は TransferMark と同じ(中の色と黒線がフェードインし、黒い縁取りが順に描かれる)
-function LinkedTransferMark({ unit, stationMap, style, suspended }: {
-  unit: StationUnit
-  stationMap: Map<string, { id: string; x: number; y: number }>
-  style: MapStyle
-  suspended: boolean
-}) {
-  const sw = style.transferStroke * 0.8          // 黒い縁取りの太さ
-  const r = style.transferR - sw / 2             // 縁取りの中心線の半径
-  const pts = unit.memberIds.map((id, i) => ({ p: stationMap.get(id), color: unit.memberColors[i] }))
-    .filter((m): m is { p: { id: string; x: number; y: number }; color: string } => !!m.p)
-  const ring = pts.map(({ p }) =>
-    `M ${p.x} ${p.y - r} A ${r} ${r} 0 1 1 ${p.x} ${p.y + r} A ${r} ${r} 0 1 1 ${p.x} ${p.y - r} Z`).join(' ')
+  const csw = style.transferStroke * 0.8         // 丸の黒い縁取りの太さ
+  const cr = style.transferR - csw / 2           // 丸の縁取りの中心線の半径
+  const fills: ReactNode[] = []
+  const rings: ReactNode[] = []
+  unit.parts.forEach((part, k) => {
+    if (part.merged) {
+      const shape = transferShape(part.memberIds, stationMap, style.transferR)
+      if (!shape) return
+      const d = roundedRectPath(shape, style.transferR * 0.5)
+      const cs = suspended ? [SUSPENDED_COLOR] : part.colors
+      const n = cs.length
+      const a = shape.angle * Math.PI / 180, ux = Math.cos(a) * shape.halfLen, uy = Math.sin(a) * shape.halfLen
+      fills.push(
+        <g key={`f${k}`}>
+          {n > 1 && (
+            <defs>
+              <linearGradient id={`${gradId}-${k}`} gradientUnits="userSpaceOnUse"
+                x1={shape.cx - ux} y1={shape.cy - uy} x2={shape.cx + ux} y2={shape.cy + uy}>
+                {cs.map((c, i) => <stop key={i} offset={i / (n - 1)} stopColor={c} />)}
+              </linearGradient>
+            </defs>
+          )}
+          <path d={d} fill={n > 1 ? `url(#${gradId}-${k})` : cs[0] ?? STATION_FILL} />
+        </g>)
+      // 外枠。上辺の中央から時計回りに描けるよう、pathLength=1 で一周を 1 として扱う
+      rings.push(<path key={`r${k}`} data-transfer-ring d={d} fill="none" stroke={TRANSFER_STROKE}
+        strokeWidth={style.transferStroke} strokeLinejoin="round" pathLength={1} />)
+      return
+    }
+    const pts = part.memberIds.map((id, i) => ({ p: stationMap.get(id), color: part.memberColors[i] }))
+      .filter((m): m is { p: { id: string; x: number; y: number }; color: string } => !!m.p)
+    if (pts.length === 0) return
+    for (const { p, color } of pts) {
+      fills.push(<circle key={`f${k}-${p.id}`} cx={p.x} cy={p.y} r={cr} fill={suspended ? SUSPENDED_COLOR : color} />)
+    }
+    const ring = pts.map(({ p }) =>
+      `M ${p.x} ${p.y - cr} A ${cr} ${cr} 0 1 1 ${p.x} ${p.y + cr} A ${cr} ${cr} 0 1 1 ${p.x} ${p.y - cr} Z`).join(' ')
+    rings.push(<path key={`r${k}`} data-transfer-ring d={ring} fill="none" stroke={TRANSFER_STROKE} strokeWidth={csw} pathLength={1} />)
+  })
   return (
     <g data-transfer data-members={unit.memberIds.join(' ')}>
       <g data-transfer-fill>
@@ -76,9 +80,9 @@ function LinkedTransferMark({ unit, stationMap, style, suspended }: {
                 stroke={TRANSFER_STROKE} strokeWidth={style.transferStroke * 1.3} strokeLinecap="round" />
             : null
         })}
-        {pts.map(({ p, color }) => <circle key={p.id} cx={p.x} cy={p.y} r={r} fill={suspended ? SUSPENDED_COLOR : color} />)}
+        {fills}
       </g>
-      <path data-transfer-ring d={ring} fill="none" stroke={TRANSFER_STROKE} strokeWidth={sw} pathLength={1} />
+      {rings}
     </g>
   )
 }

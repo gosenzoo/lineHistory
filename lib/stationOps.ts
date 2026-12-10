@@ -25,7 +25,7 @@ export function withOpenItems(e: StationOpenEvent, items: StationOpenItem[]): St
 // 駅の変更イベントが変更する駅(1駅目 + more)
 export function stationChangeItems(e: StationChangeEvent): StationChangeItem[] {
   return [
-    { stationId: e.stationId, newName: e.newName, newReading: e.newReading, newState: e.newState },
+    { stationId: e.stationId, newName: e.newName, newReading: e.newReading, newState: e.newState, newParts: e.newParts },
     ...(e.more ?? []),
   ]
 }
@@ -34,7 +34,7 @@ export function stationChangeItems(e: StationChangeEvent): StationChangeItem[] {
 export function withChangeItems(e: StationChangeEvent, items: StationChangeItem[]): StationChangeEvent {
   const [first, ...rest] = items
   return {
-    ...e, stationId: first.stationId, newName: first.newName, newReading: first.newReading, newState: first.newState,
+    ...e, stationId: first.stationId, newName: first.newName, newReading: first.newReading, newState: first.newState, newParts: first.newParts,
     more: rest.length > 0 ? rest : undefined,
   }
 }
@@ -67,6 +67,6 @@ export function eventCloses(e: RailwayEvent): { stationId: string; lineIds?: str
 export function eventChanges(e: RailwayEvent): StationChangeItem[] {
   if (e.type === 'station_change') return stationChangeItems(e)
   return opsOf(e).flatMap(o => (o.op === 'change'
-    ? [{ stationId: o.stationId, newName: o.newName, newReading: o.newReading, newState: o.newState }]
+    ? [{ stationId: o.stationId, newName: o.newName, newReading: o.newReading, newState: o.newState, newParts: o.newParts }]
     : []))
 }

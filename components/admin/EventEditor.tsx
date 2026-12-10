@@ -9,7 +9,7 @@ import { cameraOf, canFollow } from '@/lib/camera'
 import MapEditor, { type SegmentRef } from './MapEditor'
 import ShapeEditor, { type EditSegment } from './ShapeEditor'
 import StationLabelEditor from './StationLabelEditor'
-import { makeGroupKey, syncLinkedNames } from '@/lib/stationGroups'
+import { makeGroupKey, syncLinkedNames, partOf, inheritPart, transferMembers } from '@/lib/stationGroups'
 import { splitSegment, mergeSegments } from '@/lib/geometryEdit'
 import { buildLinePoints, nearestOnLine, locateOnLine } from '@/lib/geometry'
 import StationChangeRows, { type ChangeRow, itemToRow, rowsToItems, rowIsEmpty } from './StationChangeRows'
@@ -258,7 +258,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
         break
       case 'station_change':
         if (rows.length === 0) { alert('変更する駅が1つ以上必要です'); return }
-        if (rows.some(rowIsEmpty)) { alert('各駅について、変更後の駅名か、駅の状態を指定してください'); return }
+        if (rows.some(rowIsEmpty)) { alert('各駅について、変更後の駅名・駅の状態・乗換駅のまとまりのどれかを指定してください'); return }
         updatedEvent = { ...event, date, orderIndex, label }
         break
       case 'line_style_change':
@@ -548,6 +548,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   const shownName = (id: string | undefined | null) => (id ? nowStations.find(x => x.id === id)?.name ?? pvStations.find(x => x.id === id)?.name : undefined)
   const beforeName = (id: string) => nodeName(id, stationsBefore.find(s => s.id === id)?.name ?? pvStations.find(s => s.id === id)?.name ?? '')
 
+  // 駅の変更で、乗換駅のまとまりを変える対象(このイベントの直前にある、同じ乗換駅の駅)
+  const transferOf = (id: string) => transferMembers(id, stationsBefore, beforeState.activeLines)
   // 地図で駅をクリック: 駅の変更の対象に加える(もう一度クリックで外す)
   function handleChangeClick(id: string) {
     if (event.type !== 'station_change' && !opCandidateIds.includes(id)) return
@@ -615,7 +617,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     const s = pvStations.find(x => x.id === id)
     if (!s) return
     const members = pvStations.filter(x => x.linkedTo === id)
-    const next: Record<string, Partial<Station>> = { [id]: { linkedTo: undefined, ownName: undefined, transferLook: undefined } }
+    const next: Record<string, Partial<Station>> = { [id]: { linkedTo: undefined, ownName: undefined, transferPart: undefined, transferLook: undefined } }
     members.forEach((m, i) => {
       next[m.id] = { linkedTo: s.linkedTo ?? (i === 0 ? undefined : members[0].id) }
     })
@@ -631,7 +633,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     const target = pvStations.find(x => x.id === targetId)
     if (!target || targetId === id) return
     const own = detachShared(id)   // 他路線と共有している駅なら、先にこの路線専用の駅にする
-    setPatches(prev => ({ ...prev, [own]: { ...prev[own], linkedTo: targetId, name: target.name, reading: target.reading, ownName: undefined, transferLook: target.transferLook } }))
+    setPatches(prev => ({ ...prev, [own]: { ...prev[own], linkedTo: targetId, name: target.name, reading: target.reading, ownName: undefined, transferLook: undefined, transferPart: inheritPart(target, own).transferPart } }))
     setSelSt(own)
   }
 
@@ -640,13 +642,34 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     const keyOf = makeGroupKey(pvStations)
     return pvStations.filter(s => keyOf(s.id) === keyOf(id))
   }
-  // 乗換駅の見た目を切り替える(同じ乗換駅の駅すべてに同じ値を入れる)
-  function setTransferLook(id: string, look: 'link' | undefined) {
-    setPatches(prev => {
-      const out = { ...prev }
-      for (const m of groupOf(id)) out[m.id] = { ...out[m.id], transferLook: look }
-      return out
-    })
+  // 駅 → その駅を持つ路線の路線名(乗換駅のまとまりを、路線名で呼ぶ)
+  const lineNameOfStation = (sid: string): string | undefined => {
+    for (const e of pvEvents) {
+      const lid = e.type === 'station_open' ? stationOpenItems(e).find(it => it.stationId === sid)?.lineId
+        : (e.type === 'line_open' || e.type === 'line_extend' || e.type === 'line_repaint') && e.stationIds.includes(sid) ? e.lineId
+        : undefined
+      if (lid) return allLines.find(l => l.id === (allLines.find(x => x.id === lid)?.parentLineId ?? lid))?.name
+    }
+    return undefined
+  }
+  // 同じ乗換駅の中の、ほかのまとまり(サブグループ)。その駅が入れる先の候補
+  const otherParts = (id: string): { key: string; label: string }[] => {
+    const out: { key: string; names: string[] }[] = []
+    for (const m of groupOf(id)) {
+      // このイベントの時点にある駅だけ(廃止済みの駅・まだ無い駅は出さない)。まとまりは、その時点のもの
+      if (m.id === id || !mapState.activeStationIds.has(m.id)) continue
+      const key = partOf(nowStations.find(x => x.id === m.id) ?? m)
+      let part = out.find(x => x.key === key)
+      if (!part) { part = { key, names: [] }; out.push(part) }
+      const name = lineNameOfStation(m.id) ?? m.name
+      if (!part.names.includes(name)) part.names.push(name)
+    }
+    return out.map(x => ({ key: x.key, label: x.names.join('・') }))
+  }
+  // 駅を、乗換駅の中のまとまりに入れる(key = null: この駅だけのまとまりにする)
+  function setTransferPart(id: string, key: string | null) {
+    const solo = groupOf(id).some(m => m.id !== id && partOf(m) === id) ? genId() : id
+    patchStation(id, { transferPart: key === null ? solo : key || undefined, transferLook: undefined })
   }
 
   function handleStationClick(id: string) {
@@ -669,7 +692,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     // 別の路線の駅: 同じ位置に、この路線の駅を新しく作り(乗換駅になる)、終点から伸びる次の駅として加える
     const target = nowStations.find(st => st.id === id)
     if (!target) return
-    const own: Station = { id: genId(), name: target.name, reading: target.reading, x: target.x, y: target.y, linkedTo: id, transferLook: target.transferLook }
+    const nid = genId()
+    const own: Station = { id: nid, name: target.name, reading: target.reading, x: target.x, y: target.y, linkedTo: id, ...inheritPart(target, nid) }
     setAddedStations(prev => [...prev, own])
     setStIds(appendOutward(stIds, own.id))
     setSelSt(own.id)
@@ -701,7 +725,9 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     if ([a, b, ...interior].some(x => stIds.includes(x))) return null
     const cloneOf = (id: string): Station | null => {
       const t = nowStations.find(st => st.id === id)
-      return t ? { id: genId(), name: t.name, reading: t.reading, x: t.x, y: t.y, linkedTo: id, transferLook: t.transferLook } : null
+      if (!t) return null
+      const nid = genId()
+      return { id: nid, name: t.name, reading: t.reading, x: t.x, y: t.y, linkedTo: id, ...inheritPart(t, nid) }
     }
     // この路線の、いまの外側の端(延伸でまだ駅が無ければ、延伸の起点)
     const junction = event.type === 'line_extend' ? (extDir === 'end' ? lineIdsBefore[lineIdsBefore.length - 1] : lineIdsBefore[0]) : undefined
@@ -788,7 +814,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
         if ((e !== t.fromStationId && e !== t.toStationId) || !ids.includes(e) || reps.some(r => r.oldId === e)) continue
         const src = nowStations.find(st => st.id === e)
         if (!src) continue
-        const own: Station = { id: genId(), name: src.name, reading: src.reading, x: src.x, y: src.y, linkedTo: e, transferLook: src.transferLook }
+        const nid = genId()
+        const own: Station = { id: nid, name: src.name, reading: src.reading, x: src.x, y: src.y, linkedTo: e, ...inheritPart(src, nid) }
         clones.push(own)
         reps.push({ oldId: e, newId: own.id })
         ids = ids.map(x => (x === e ? own.id : x))
@@ -1178,20 +1205,31 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
                           {!s.ownName && <span className="text-slate-500 truncate">(オフ: 「{s.name}」を引き継ぎ、駅名は出さない)</span>}
                         </label>
                       )}
-                      {linked && (
-                        <div className="flex items-center gap-1 w-full">
-                          <span className="text-xs text-slate-400 mr-1">乗換駅の見た目</span>
-                          {([[undefined, 'まとめた印'], ['link', '黒縁の丸 + 黒線']] as const).map(([look, text]) => {
-                            const on = (groupOf(id).some(m => m.transferLook === 'link') ? 'link' : undefined) === look
-                            return (
-                              <button key={text} onClick={() => setTransferLook(id, look)} aria-pressed={on}
-                                className={`text-xs px-2 py-0.5 rounded ${on ? 'bg-blue-600 text-white font-medium' : 'bg-slate-600 text-slate-300 hover:text-white'}`}>
-                                {text}
+                      {linked && s && (() => {
+                        // 乗換駅の中のまとまり(サブグループ): 同じまとまりの駅は1つの印になり、まとまりどうしは黒線でつながる
+                        const mine = partOf(s)
+                        const parts = otherParts(id)
+                        const alone = !parts.some(p => p.key === mine)
+                        const btn = (on: boolean) => `text-xs px-2 py-0.5 rounded ${on ? 'bg-blue-600 text-white font-medium' : 'bg-slate-600 text-slate-300 hover:text-white'}`
+                        return (
+                          <div className="w-full">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="text-xs text-slate-400 mr-1">乗換駅のまとまり</span>
+                              {parts.map(p => (
+                                <button key={p.key} onClick={() => setTransferPart(id, p.key)} aria-pressed={p.key === mine} className={btn(p.key === mine)}>
+                                  {p.label} とまとめる
+                                </button>
+                              ))}
+                              <button onClick={() => setTransferPart(id, null)} aria-pressed={alone} className={btn(alone)}>
+                                単独(黒線でつなぐ)
                               </button>
-                            )
-                          })}
-                        </div>
-                      )}
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-0.5">
+                              まとまりに2路線以上あれば四角、1路線だけなら丸になります。まとまりどうしは黒線でつながります。
+                            </p>
+                          </div>
+                        )
+                      })()}
                       {(shared || linked) && (
                         <button
                           onClick={() => { setLinkingId(null); separateStation(id) }}
@@ -1321,7 +1359,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
       {event.type === 'station_change' && (
         <div>
           <Label>変更する駅（{rows.length}駅。右の地図で駅をクリックして追加）</Label>
-          <StationChangeRows rows={rows} onChange={setRows} nameOf={beforeName} />
+          <StationChangeRows rows={rows} onChange={setRows} nameOf={beforeName} transferOf={transferOf} />
         </div>
       )}
 
@@ -1366,7 +1404,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             rows={rows.filter(r => opCandidateIds.includes(r.stationId))}
             onChange={setRows} nameOf={beforeName}
             candidates={opCandidateIds.map(id => { const st = stationsBefore.find(x => x.id === id); return { id, name: nodeName(id, st?.name ?? id), reading: st?.reading } })}
-            allowClose={opCanClose}
+            allowClose={opCanClose} transferOf={transferOf}
           />
           <p className="text-xs text-slate-500 mt-1 leading-relaxed">
             再生時は、線のアニメーションがその駅に届いたときに駅が変化します。

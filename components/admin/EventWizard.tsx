@@ -10,7 +10,7 @@ import { getMapStyle } from '@/lib/mapStyle'
 import MapEditor, { type PendingStation, type MapEditorMode, type SegmentRef } from './MapEditor'
 import StationChangeRows, { type ChangeRow, rowsToItems, rowIsEmpty } from './StationChangeRows'
 import { withOpenItems, withChangeItems } from '@/lib/stationOps'
-import { makeGroupKey } from '@/lib/stationGroups'
+import { makeGroupKey, inheritPart, transferMembers } from '@/lib/stationGroups'
 import { canFollow } from '@/lib/camera'
 
 // ── Helpers ────────────────────────────────────────────────────
@@ -304,6 +304,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
   const baseStations = [...data.stations, ...w.pendingStations]   // 置いたときの位置の駅(路線の形を求めるのに使う)
   const keyOf = makeGroupKey(allStations)
   const scale = getMapStyle(data.styleScale).scale
+  // 駅の変更で、乗換駅のまとまりを変える対象(その日付の時点にある、同じ乗換駅の駅)
+  const transferOf = (id: string) => transferMembers(id, datedStations, computeMapState(data.stations, data.lines, data.events, previewDate).activeLines)
 
   // 駅開業: 置いた駅を順に路線へ入れていき、それぞれの挿入位置(直前の駅)を駅の位置から決める。
   // 地図には、置いた駅が入った状態の路線を出す
@@ -372,7 +374,9 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
   // 別の路線の駅と同じ位置に、いま作っている路線の駅を作る(乗換駅は、路線ごとに別の駅を持つ)
   const ownStationAt = (id: string): PendingStation | null => {
     const src = allStations.find(st => st.id === id)
-    return src ? { id: genId(), name: src.name, reading: src.reading, x: src.x, y: src.y, linkedTo: id, transferLook: src.transferLook } : null
+    if (!src) return null
+    const nid = genId()
+    return { id: nid, name: src.name, reading: src.reading, x: src.x, y: src.y, linkedTo: id, ...inheritPart(src, nid) }
   }
 
   // 路線開業・延伸: 駅を選ぶ(選択済みの駅をもう一度クリックすると外す)
@@ -760,7 +764,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         onChange={rows => patch({ rows })}
         nameOf={id => nodeName(id, allStations.find(s => s.id === id)?.name ?? '')}
         candidates={opCandidateIds.map(id => { const s = datedStations.find(x => x.id === id) ?? allStations.find(x => x.id === id); return { id, name: nodeName(id, s?.name ?? id), reading: s?.reading } })}
-        allowClose={opCanClose}
+        allowClose={opCanClose} transferOf={transferOf}
       />
       <p className="text-xs text-slate-500 mt-1">
         再生時は、線のアニメーションがその駅に届いたときに駅が変化します。
@@ -817,7 +821,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
         break
       case 'station_change':
         if (w.rows.length === 0) return '変更する駅を地図で選択してください'
-        if (w.rows.some(rowIsEmpty)) return '各駅について、変更後の駅名か、駅の状態を指定してください'
+        if (w.rows.some(rowIsEmpty)) return '各駅について、変更後の駅名・駅の状態・乗換駅のまとまりのどれかを指定してください'
         break
       case 'line_style_change':
         if (!w.lsLineId) return '路線タイプを変更する路線を選択してください'
@@ -1744,7 +1748,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           <Field label={`変更する駅（${w.rows.length}駅。右の地図で駅をクリックして追加）`}>
             <StationChangeRows rows={w.rows} onChange={rows => patch({ rows })}
               nameOf={id => nodeName(id, allStations.find(s => s.id === id)?.name ?? '')}
-              emptyText="未選択。複数の駅を選ぶと、同時に変更できます" />
+              emptyText="未選択。複数の駅を選ぶと、同時に変更できます" transferOf={transferOf} />
           </Field>
         )}
 

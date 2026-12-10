@@ -1,7 +1,37 @@
 // 駅のまとまり(同じ駅として扱う駅どうし)と、乗換駅アイコンの形
 
-interface StationLike { id: string; x: number; y: number; linkedTo?: string; ownName?: boolean; transferLook?: 'link' }
+interface StationLike { id: string; x: number; y: number; linkedTo?: string; ownName?: boolean; transferPart?: string; transferLook?: 'link' }
+
+// 乗換駅の中のまとまり(サブグループ)の名前。同じ乗換駅の中で、同じ名前の駅どうしが1つの印にまとまる。
+// '' = 既定のまとまり。古いデータの「黒縁の丸 + 黒線」(transferLook)は、駅ごとに別のまとまりとして読む
+export function partOf(s: { id: string; transferPart?: string; transferLook?: 'link' }): string {
+  return s.transferPart ?? (s.transferLook === 'link' ? s.id : '')
+}
 interface ActiveLineLike { line: { id?: string; parentLineId?: string; color: string }; stationIds: string[] }
+
+// 別の路線の駅 target と同じ乗換駅に、新しい駅 newId を作るときの、まとまりの初期値。
+// 相手が既定のまとまりなら同じ既定のまとまりに、そうでなければ、その駅だけのまとまりにする
+export function inheritPart(target: { id: string; transferPart?: string; transferLook?: 'link' }, newId: string): { transferPart?: string } {
+  return partOf(target) === '' ? {} : { transferPart: newId }
+}
+
+// 駅 stationId と同じ乗換駅の、今ある駅(路線ごとに別)と、それぞれのまとまり。乗換駅でなければ空。
+// stations はその時点の駅(stationsAt)、activeLines はその時点の路線
+export function transferMembers(
+  stationId: string,
+  stations: { id: string; linkedTo?: string; transferPart?: string; transferLook?: 'link' }[],
+  activeLines: { line: { name: string }; stationIds: string[] }[],
+): { id: string; label: string; part: string }[] {
+  const keyOf = makeGroupKey(stations)
+  const key = keyOf(stationId)
+  const out: { id: string; label: string; part: string }[] = []
+  for (const s of stations) {
+    if (keyOf(s.id) !== key) continue
+    const al = activeLines.find(l => l.stationIds.includes(s.id))
+    if (al) out.push({ id: s.id, label: al.line.name, part: partOf(s) })
+  }
+  return out.length >= 2 ? out : []
+}
 
 // 駅 id → まとまりの代表 id(linkedTo をたどった先)。相手が無くなっていれば自分自身
 export function makeGroupKey(stations: { id: string; linkedTo?: string }[]): (id: string) => string {
@@ -47,8 +77,19 @@ export interface StationUnit {
   isTransfer: boolean      // 2路線以上が通る = 乗換駅
   labelStationId: string   // 駅名を出す駅(代表。代表に路線が無ければ先頭の駅)
   memberColors: string[]   // memberIds と同じ並びの、それぞれの駅の路線の色
-  look: 'merged' | 'link'  // 乗換駅の見た目(1つにまとめた印 / 駅ごとの黒縁の丸を黒線で結ぶ)
-  links: [string, string][] // 黒線で結ぶ駅の組(乗換駅の設定で結んだ駅どうし)
+  // 乗換駅の中のまとまり(サブグループ)。まとまりごとに印を1つ描き、まとまりどうしを黒線で結ぶ
+  parts: TransferPart[]
+  links: [string, string][] // 黒線で結ぶ駅の組(別のまとまりにある、いちばん近い駅どうし)
+  sig: string              // 印の見た目を決める構成(これが変わったら、印を描き直す)
+}
+
+// 乗換駅の中のまとまり1つ。2路線以上が通れば角丸の四角形、1路線だけなら黒縁の丸
+export interface TransferPart {
+  key: string
+  memberIds: string[]
+  colors: string[]         // 通る路線の色(路線ごとに1つ)
+  memberColors: string[]   // memberIds と同じ並びの、それぞれの駅の路線の色
+  merged: boolean          // 2路線以上が通る = 角丸の四角形
 }
 
 export function stationUnits(stations: StationLike[], activeLines: ActiveLineLike[]) {
@@ -89,21 +130,62 @@ export function stationUnits(stations: StationLike[], activeLines: ActiveLineLik
         colors.push(l.color)
       }
     }
+    // まとまり(サブグループ)に分ける
+    const parts: TransferPart[] = []
+    const partIdx = new Map<string, number>()   // 駅 → parts の位置
+    for (const sid of memberIds) {
+      const st = byId.get(sid)
+      const pk = st ? partOf(st) : ''
+      let part = parts.find(p => p.key === pk)
+      if (!part) { part = { key: pk, memberIds: [], colors: [], memberColors: [], merged: false }; parts.push(part) }
+      partIdx.set(sid, parts.indexOf(part))
+      part.memberIds.push(sid)
+      part.memberColors.push(linesAt.get(sid)?.[0]?.color ?? '#334155')
+    }
+    for (const part of parts) {
+      const seen = new Set<number>()
+      for (const sid of part.memberIds) {
+        for (const l of linesAt.get(sid) ?? []) {
+          if (seen.has(l.idx)) continue
+          seen.add(l.idx)
+          part.colors.push(l.color)
+        }
+      }
+      part.merged = seen.size >= 2
+    }
+    // まとまりどうしを結ぶ黒線: 駅を結んだ設定(linkedTo)が別のまとまりにまたがる所に、1本ずつ引く。
     // 結んだ相手が今は無い(廃止された)場合は、その先の、今ある駅と結ぶ
     const links: [string, string][] = []
+    const linked = new Set<string>()
     for (const sid of memberIds) {
       let to = byId.get(sid)?.linkedTo
       const seen = new Set([sid])
       while (to && !seen.has(to) && !memberIds.includes(to)) { seen.add(to); to = byId.get(to)?.linkedTo }
-      if (to && !seen.has(to)) links.push([sid, to])
+      if (!to || seen.has(to)) continue
+      const pa = partIdx.get(sid) ?? 0, pb = partIdx.get(to) ?? 0
+      if (pa === pb) continue
+      const pair = pa < pb ? `${pa}-${pb}` : `${pb}-${pa}`
+      if (linked.has(pair)) continue
+      linked.add(pair)
+      // 2つのまとまりの、いちばん近い駅どうしを結ぶ
+      let best: [string, string] = [sid, to], bd = Infinity
+      for (const a of parts[pa].memberIds) {
+        for (const b of parts[pb].memberIds) {
+          const sa = byId.get(a), sb = byId.get(b)
+          if (!sa || !sb) continue
+          const d = Math.hypot(sa.x - sb.x, sa.y - sb.y)
+          if (d < bd) { bd = d; best = [a, b] }
+        }
+      }
+      links.push(best)
     }
     const unit: StationUnit = {
       key, memberIds, colors,
       isTransfer: lineIdx.size >= 2,
       labelStationId: memberIds.includes(key) ? key : memberIds[0],
       memberColors: memberIds.map(sid => linesAt.get(sid)?.[0]?.color ?? '#334155'),
-      look: memberIds.some(sid => byId.get(sid)?.transferLook === 'link') ? 'link' : 'merged',
-      links,
+      parts, links,
+      sig: parts.map(p => `${p.memberIds.join('|')}#${p.colors.join('|')}`).join('/'),
     }
     units.push(unit)
     for (const sid of memberIds) bySid.set(sid, unit)
@@ -131,8 +213,8 @@ export interface TransferShape {
   angle: number      // 長い向きの角度(度)
 }
 
-export function transferShape(unit: StationUnit, stationMap: Map<string, StationLike>, r: number): TransferShape | null {
-  const pts = unit.memberIds.map(id => stationMap.get(id)).filter((s): s is StationLike => !!s)
+export function transferShape(memberIds: string[], stationMap: Map<string, { x: number; y: number }>, r: number): TransferShape | null {
+  const pts = memberIds.map(id => stationMap.get(id)).filter((s): s is { x: number; y: number } => !!s)
   if (pts.length === 0) return null
   if (pts.length === 1) return { cx: pts[0].x, cy: pts[0].y, halfLen: r, halfWid: r, angle: 0 }
   // いちばん離れた2駅を結ぶ向きを長い向きにする
@@ -156,15 +238,19 @@ export function transferShape(unit: StationUnit, stationMap: Map<string, Station
   }
 }
 
-// 原点中心の角丸四角形のパス。上辺の中央から始まり、時計回りに一周する
-export function roundedRectPath(hl: number, hw: number, rad: number): string {
+// 角丸四角形のパス。上辺の中央から始まり、時計回りに一周する
+export function roundedRectPath(s: TransferShape, rad: number): string {
+  const { halfLen: hl, halfWid: hw } = s
   const r = Math.min(rad, hl, hw)
+  const a = s.angle * Math.PI / 180, c = Math.cos(a), sn = Math.sin(a)
+  const P = (x: number, y: number) => `${(s.cx + x * c - y * sn).toFixed(3)} ${(s.cy + x * sn + y * c).toFixed(3)}`
+  const arc = (x: number, y: number) => `A ${r} ${r} 0 0 1 ${P(x, y)}`
   return [
-    `M 0 ${-hw}`,
-    `H ${hl - r}`, `A ${r} ${r} 0 0 1 ${hl} ${-hw + r}`,
-    `V ${hw - r}`, `A ${r} ${r} 0 0 1 ${hl - r} ${hw}`,
-    `H ${-hl + r}`, `A ${r} ${r} 0 0 1 ${-hl} ${hw - r}`,
-    `V ${-hw + r}`, `A ${r} ${r} 0 0 1 ${-hl + r} ${-hw}`,
+    `M ${P(0, -hw)}`,
+    `L ${P(hl - r, -hw)}`, arc(hl, -hw + r),
+    `L ${P(hl, hw - r)}`, arc(hl - r, hw),
+    `L ${P(-hl + r, hw)}`, arc(-hl, hw - r),
+    `L ${P(-hl, -hw + r)}`, arc(-hl + r, -hw),
     'Z',
   ].join(' ')
 }

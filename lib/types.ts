@@ -11,8 +11,12 @@ export interface Station {
   // 同じ駅として扱う駅(linkedTo で結んだ駅)は、ふつう結んだ先の大元の駅の駅名を引き継ぎ、自分の駅名は出さない。
   // true なら、この駅だけの駅名を持ち、路線図にも出す
   ownName?: boolean
-  // 乗換駅の見た目。'link' = 駅ごとの丸を黒く縁取り、結んだ駅どうしを黒い線でつなぐ。
-  // 未指定 = 1つにまとめた印(角丸の四角形)。同じ乗換駅の駅には同じ値を入れる
+  // 乗換駅の中のまとまり(サブグループ)の名前。同じ乗換駅の中で、同じ名前の駅どうしが1つの印にまとまり、
+  // まとまりどうしは黒い線でつながる。まとまりに2路線以上あれば角丸の四角形、1路線だけなら黒縁の丸になる。
+  // 未指定 = 既定のまとまり。ここに持つのは駅ができたときの値で、以降は「駅の変更」(newParts)で変えられる(stationsAt)
+  transferPart?: string
+  // 古い形式の、乗換駅の見た目('link' = 駅ごとの黒縁の丸を黒い線でつなぐ)。
+  // transferPart が無い駅では、その駅だけのまとまりとして読む(lib/stationGroups.ts の partOf)
   transferLook?: 'link'
   // 休止中か。保存はせず、その時点までの「駅の変更」イベントから求める(stationsAt)
   suspended?: boolean
@@ -99,6 +103,9 @@ export interface StationChangeItem {
   newName?: string                 // 指定すると、この日以降は新しい駅名で表示される
   newReading?: string              // newName を指定したときの読み
   newState?: StationStateKind      // 指定すると、この日以降の駅の状態が変わる
+  // 指定すると、この日以降の乗換駅の見た目が変わる: 同じ乗換駅の駅(路線ごとに別) → 乗換駅の中のまとまり(サブグループ)の名前。
+  // 同じ名前の駅どうしが1つの印にまとまる('' = 既定のまとまり。Station.transferPart と同じ意味)
+  newParts?: Record<string, string>
 }
 
 // 路線のイベントと同時に行う、駅の開業・廃止・変更(その路線の、変化する区間の中の駅が対象)。

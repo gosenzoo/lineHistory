@@ -9,14 +9,15 @@ export interface ChangeRow {
   newReading: string
   newState: StationStateKind | ''  // '' = 状態は変えない
   close?: boolean                  // 駅を廃止する(路線のイベントに付ける場合のみ)
+  newParts?: Record<string, string> // 乗換駅のまとまりの変更(駅 → まとまり)。無し = 変えない
 }
 
 export const itemToRow = (it: StationChangeItem): ChangeRow => ({
-  stationId: it.stationId, newName: it.newName ?? '', newReading: it.newReading ?? '', newState: it.newState ?? '',
+  stationId: it.stationId, newName: it.newName ?? '', newReading: it.newReading ?? '', newState: it.newState ?? '', newParts: it.newParts,
 })
 
 // 何も指定していない行か
-export const rowIsEmpty = (r: ChangeRow) => !r.close && !r.newName.trim() && !r.newState
+export const rowIsEmpty = (r: ChangeRow) => !r.close && !r.newName.trim() && !r.newState && !r.newParts
 
 // 駅名・状態の変更として保存する形(何も指定していない行と、廃止の行は含めない)
 export function rowsToItems(rows: ChangeRow[]): StationChangeItem[] {
@@ -25,6 +26,7 @@ export function rowsToItems(rows: ChangeRow[]): StationChangeItem[] {
     newName: r.newName.trim() || undefined,
     newReading: r.newName.trim() ? r.newReading.trim() || undefined : undefined,
     newState: r.newState || undefined,
+    newParts: r.newParts,
   }))
 }
 
@@ -37,12 +39,26 @@ interface Props {
   // 「廃止」を選べる駅か(省略時は選べない)
   allowClose?: (stationId: string) => boolean
   emptyText?: string
+  // その駅が乗換駅なら、同じ乗換駅の駅(路線ごと)と、変更前のまとまり。指定すると、まとまりを変えられる
+  transferOf?: (stationId: string) => { id: string; label: string; part: string }[]
+}
+
+// まとまりの番号(1〜) ⇄ 保存する名前。1 は既定のまとまり
+const partName = (n: number) => (n === 1 ? '' : `g${n}`)
+// 駅ごとのまとまりの名前を、出てきた順の番号にする
+function partNumbers(members: { id: string }[], partOfId: (id: string) => string): number[] {
+  const keys: string[] = []
+  return members.map(m => {
+    const k = partOfId(m.id)
+    if (!keys.includes(k)) keys.push(k)
+    return keys.indexOf(k) + 1
+  })
 }
 
 const inputCls = 'bg-slate-700 text-white text-sm rounded px-2 py-1 border border-slate-600 focus:border-blue-400 outline-none'
 
 // 駅の変更(駅名・状態、路線のイベントでは廃止も)を、複数の駅についてまとめて入力する
-export default function StationChangeRows({ rows, onChange, nameOf, candidates, allowClose, emptyText }: Props) {
+export default function StationChangeRows({ rows, onChange, nameOf, candidates, allowClose, emptyText, transferOf }: Props) {
   const patch = (id: string, p: Partial<ChangeRow>) => onChange(rows.map(r => (r.stationId === id ? { ...r, ...p } : r)))
   const rest = candidates?.filter(c => !rows.some(r => r.stationId === c.id)) ?? []
 
@@ -85,6 +101,38 @@ export default function StationChangeRows({ rows, onChange, nameOf, candidates, 
                   placeholder="読み(任意)" aria-label={`${nameOf(r.stationId)}の新しい読み`} className={`${inputCls} w-24 shrink-0`} />
               </div>
             )}
+            {!r.close && (() => {
+              // 乗換駅のまとまり: 路線ごとに番号を選ぶ。同じ番号の路線が1つの印にまとまる
+              const members = transferOf?.(r.stationId) ?? []
+              if (members.length < 2) return null
+              const before = partNumbers(members, id => members.find(m => m.id === id)?.part ?? '')
+              const nums = r.newParts ? partNumbers(members, id => r.newParts?.[id] ?? members.find(m => m.id === id)?.part ?? '') : before
+              const pick = (i: number, n: number) => {
+                const next = partNumbers(members.map((m, k) => ({ id: String(k === i ? n : nums[k]) })), id => id)
+                const same = next.every((v, k) => v === before[k])
+                patch(r.stationId, { newParts: same ? undefined : Object.fromEntries(members.map((m, k) => [m.id, partName(next[k])])) })
+              }
+              return (
+                <div className="space-y-1">
+                  <p className="text-xs text-slate-400">乗換駅のまとまり{r.newParts ? '(変更あり)' : '(変えない)'}</p>
+                  {members.map((m, i) => (
+                    <div key={m.id} className="flex items-center gap-1">
+                      <span className="text-xs text-slate-300 w-24 truncate">{m.label}</span>
+                      {members.map((_, k) => (
+                        <button key={k} onClick={() => pick(i, k + 1)} aria-pressed={nums[i] === k + 1}
+                          aria-label={`${m.label}をまとまり${k + 1}に入れる`}
+                          className={`text-xs w-7 py-0.5 rounded ${nums[i] === k + 1 ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'}`}>
+                          {k + 1}
+                        </button>
+                      ))}
+                    </div>
+                  ))}
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    同じ番号の路線が1つの印にまとまります(2路線以上 = 四角、1路線だけ = 丸)。番号の違うまとまりは黒線でつながります。
+                  </p>
+                </div>
+              )
+            })()}
           </div>
         )
       })}
