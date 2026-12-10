@@ -3,6 +3,7 @@
 import { forwardRef, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import type { Line } from '@/lib/types'
 import { lineBadge, MAP_FONT } from '@/lib/mapStyle'
+import type { LegendEntry } from '@/lib/legend'
 
 // ── 凡例(左下): 今ある路線の路線記号と路線名 ─────────────────────────────────
 // 再生中は、路線ができる・無くなる・名前が変わるのに合わせて、項目ごとにアニメーションする。
@@ -27,13 +28,7 @@ export function LineBadge({ line, size = 28 }: { line: Pick<Line, 'name' | 'colo
   )
 }
 
-// 凡例の項目1つ。同じ名前・色・記号の線(分かれた区間など)は1つにまとめる
-export interface LegendEntry {
-  sig: string          // 見た目(名前・色・記号)を表す文字列
-  line: Line
-  lineIds: string[]    // この項目にまとめた、今ある線
-  rootIds: string[]    // 同 大元の路線
-}
+export type { LegendEntry } from '@/lib/legend'
 
 // 地図の動きに合わせるための合図
 export type LineCue =
@@ -60,13 +55,14 @@ type Op =
 
 interface Shown { key: string; entry: LegendEntry }
 
+const EMPTY: Shown[] = []
 const MOVE_MS = 350
 const inMs = (name: string) => Math.max(500, 130 * [...name].length)    // 駅名の変更と同じ速さ
 const outMs = (name: string) => Math.max(400, 110 * [...name].length)
 
 const Legend = forwardRef<LegendHandle, Props>(function Legend({ entries, animated, flush, swaps, onBusyChange }, ref) {
-  const [shown, setShown] = useState<Shown[]>([])
-  const shownRef = useRef<Shown[]>([])
+  const [shown, setShown] = useState<Shown[]>(EMPTY)
+  const shownRef = useRef<Shown[]>(EMPTY)
   const targetRef = useRef<LegendEntry[]>([])
   const pendingRef = useRef<Op[]>([])
   const els = useRef<Map<string, HTMLElement>>(new Map())
@@ -142,11 +138,16 @@ const Legend = forwardRef<LegendHandle, Props>(function Legend({ entries, animat
   }
 
   // すべて終わったら、並びを本来の順番にそろえる(名前が変わった項目の位置が変わる場合など)
-  function reorder() {
-    if (pendingRef.current.length > 0) return
+  // early: 変化(項目の増減・名前の変更)がまだ残っていても並べ替える(イベントが凡例の順番を変えるとき。本体のアニメーションと同時に動かす)。
+  // これから無くなる項目はその場に残し、名前が変わる項目は、変わったあとの項目の位置へ動かす
+  function reorder(early = false) {
+    if (!early && pendingRef.current.length > 0) return
     const order = new Map(targetRef.current.map((e, i) => [e.sig, i]))
+    if (early) for (const op of pendingRef.current) if (op.type === 'change' && order.has(op.entry.sig)) order.set(op.fromSig, order.get(op.entry.sig)!)
     const cur = shownRef.current
-    const sorted = cur.filter(s => order.has(s.entry.sig)).sort((a, b) => order.get(a.entry.sig)! - order.get(b.entry.sig)!)
+    const ranked = cur.filter(s => order.has(s.entry.sig)).sort((a, b) => order.get(a.entry.sig)! - order.get(b.entry.sig)!)
+    let n = 0
+    const sorted = early ? cur.map(s => (order.has(s.entry.sig) ? ranked[n++] : s)) : ranked
     if (sorted.length === cur.length && sorted.every((s, i) => s === cur[i])) return
     const g = gen.current
     busyCount.current++
@@ -279,6 +280,9 @@ const Legend = forwardRef<LegendHandle, Props>(function Legend({ entries, animat
     }
     for (const r of removed) ops.push({ type: 'remove', sig: r.sig, lineIds: r.lineIds, gone: new Set() })
     pendingRef.current = ops
+    // 残る項目の順番が変わる(イベントが凡例の順番を決めた): すぐ動かし始める
+    reorder(true)
+    notify()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entriesKey, animated])
 
@@ -289,7 +293,9 @@ const Legend = forwardRef<LegendHandle, Props>(function Legend({ entries, animat
   }, [flush, animated, entriesKey])
 
   // DOM を変えたあと(画面に出る前)に、位置の移動と出現のアニメーションを始める
+  // (表示の入れ替えを頼んだのと同じ描画の中では、まだ DOM が変わっていないので、次の描画まで待つ)
   useLayoutEffect(() => {
+    if (shown !== shownRef.current) return
     for (const f of afterCommit.current.splice(0)) f()
   })
 

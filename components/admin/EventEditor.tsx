@@ -17,6 +17,8 @@ import { sectionOf, loopChoices, isLoop, rotateForWrap } from '@/lib/section'
 import { stationOpenItems, withOpenItems, withChangeItems, eventOpens, eventChanges, eventCloses, isLineEvent } from '@/lib/stationOps'
 import { getMapStyle } from '@/lib/mapStyle'
 import { pruneOrphans, replaceStationOnLine } from '@/lib/cleanup'
+import { legendEntriesAt } from '@/lib/legend'
+import { LineBadge } from '@/components/Legend'
 
 const TYPE_LABELS: Record<RailwayEvent['type'], string> = {
   line_open:       '路線開業',
@@ -140,6 +142,8 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   const stationMoves = Object.keys(moves).length > 0 ? moves : undefined
   // 再生時のカメラ(追跡 / 全体)
   const [camera, setCamera] = useState<CameraMode>(cameraOf(event))
+  // このイベントが終わった時点の凡例の並び順(大元の路線の ID)。未指定 = 前のイベントの順番のまま
+  const [legendOrder, setLegendOrder] = useState<string[] | undefined>(event.legendOrder)
   // このイベントで決める駅名の位置(駅ID → ずらし量)と、右の地図で駅名の位置を編集するモード
   const [labelOffs, setLabelOffs] = useState<Record<string, { dx: number; dy: number }>>(event.labelOffsets ?? {})
   const [labelMode, setLabelMode] = useState(false)
@@ -280,7 +284,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     }
 
     updatedEvent = {
-      ...applyStationParts(updatedEvent), labelOffsets, badgeOffsets, badgeShown, stationMoves,
+      ...applyStationParts(updatedEvent), labelOffsets, badgeOffsets, badgeShown, stationMoves, legendOrder,
       moveSegments: keptMoveSegs.length > 0 ? keptMoveSegs : undefined,
       // 既定(追跡できるイベントは追跡)と同じなら持たない
       camera: canFollow(event) && camera === 'overview' ? 'overview' : undefined,
@@ -344,7 +348,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   const pvStations: Station[] = syncLinkedNames([...data.stations, ...addedStations].map(applyMove))
   // 編集中の内容を反映したイベント・パス設定(地図の表示と保存に使う)
   const pvEvents: RailwayEvent[] = data.events.map(e => (e.id === event.id
-    ? { ...applyStationParts(pvEvent(e)), labelOffsets, badgeOffsets, badgeShown, stationMoves, moveSegments: moveSegs.length > 0 ? moveSegs : undefined }
+    ? { ...applyStationParts(pvEvent(e)), labelOffsets, badgeOffsets, badgeShown, stationMoves, moveSegments: moveSegs.length > 0 ? moveSegs : undefined, legendOrder }
     : e))
   function pvEvent(e: RailwayEvent): RailwayEvent {
     const segments = segs.length > 0 ? segs : undefined
@@ -1206,6 +1210,45 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
           <p className="text-xs text-slate-400">このイベントは全体表示で再生します(一度に切り替わるため、追跡はできません)</p>
         )}
       </div>
+
+      {/* 凡例の順番: このイベントが終わった時点の並び */}
+      {(() => {
+        const entries = legendEntriesAt(pvEvents, afterState.activeLines.map(al => al.line), event.date, event.orderIndex)
+        if (entries.length < 2 && !legendOrder) return null
+        const move = (i: number, d: -1 | 1) => {
+          const next = [...entries]
+          ;[next[i], next[i + d]] = [next[i + d], next[i]]
+          setLegendOrder(next.flatMap(en => en.rootIds))
+        }
+        return (
+          <div>
+            <Label>凡例の順番（このイベントが終わった時点）</Label>
+            <div className="space-y-1">
+              {entries.map((en, i) => (
+                <div key={en.sig} className="flex items-center gap-2 bg-slate-700 rounded px-2 py-1">
+                  <LineBadge line={en.line} size={20} />
+                  <span className="text-sm text-white flex-1 truncate">{en.line.name}</span>
+                  <button onClick={() => move(i, -1)} disabled={i === 0}
+                    className="text-xs text-slate-300 hover:text-white disabled:opacity-30 px-1.5">▲</button>
+                  <button onClick={() => move(i, 1)} disabled={i === entries.length - 1}
+                    className="text-xs text-slate-300 hover:text-white disabled:opacity-30 px-1.5">▼</button>
+                </div>
+              ))}
+            </div>
+            <p className="text-xs text-slate-500 leading-relaxed mt-1">
+              {legendOrder
+                ? 'このイベントで順番を決めています。以降のイベントで決め直すまで、この順番になります。'
+                : '前のイベントの順番のままです(決めていなければ、最初に登場した順)。▲▼で動かすと、このイベントで順番を決めます。'}
+              再生時、順番が変わる項目は、このイベントのアニメーションの開始と同時に動きます。
+              {legendOrder && (
+                <button onClick={() => setLegendOrder(undefined)} className="ml-1 text-slate-300 hover:text-white underline">
+                  このイベントでは決めない
+                </button>
+              )}
+            </p>
+          </div>
+        )
+      })()}
 
       {/* 右の地図で編集するもの: 路線設定 / 形状設定 / 既存編集 */}
       {!labelMode && (

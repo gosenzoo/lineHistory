@@ -7,6 +7,7 @@ import { loadData } from '@/lib/store'
 import { sectionOf } from '@/lib/section'
 import { computeMapState, stationsAt, geometriesAt, hasMoves, linesAt, badgesAt } from '@/lib/engine'
 import { cameraOf } from '@/lib/camera'
+import { legendEntriesAt } from '@/lib/legend'
 import type { RailwayData, RailwayEvent } from '@/lib/types'
 import MapView, { type SectionCloseHint, type StyleChangeHint, type SectionSwapHint } from './MapView'
 import Timeline from './Timeline'
@@ -256,30 +257,9 @@ export default function RailwayApp() {
   // その時点の路線の形・路線タイプ(イベントから求める)
   const geometries = currentStep ? geometriesAt(data, currentStep.date, currentStep.orderIndex, currentStep.movesOnly, noMerge) : data.geometries
 
-  // 凡例: 現在ある路線を、最初に登場した順に並べる
-  const legendEntries: LegendEntry[] = (() => {
-    const firstSeen = new Map<string, number>()
-    const sorted = [...data.events].sort((a, b) => a.date.localeCompare(b.date) || a.orderIndex - b.orderIndex)
-    sorted.forEach((e, i) => {
-      const ids = e.type === 'section_replace' ? e.newLines.map(n => n.lineId)
-        : e.type === 'section_close' ? [e.lineId, e.tailLineId]
-        : e.type === 'line_open' || e.type === 'line_extend' || e.type === 'line_repaint'
-          ? [e.lineId, ...(e.takeovers ?? []).map(t => t.tailLineId)]
-        : [eventLineId(e)]
-      for (const id of ids) if (id && !firstSeen.has(id)) firstSeen.set(id, i)
-    })
-    // 一部廃止で2つに分かれた路線は同じ名前・色・記号なので、凡例では1つにまとめる
-    const out = new Map<string, LegendEntry>()
-    for (const l of mapState.activeLines.map(al => al.line).sort((a, b) => (firstSeen.get(a.id) ?? 0) - (firstSeen.get(b.id) ?? 0))) {
-      const sig = `${l.name}|${l.color}|${l.badge ?? ''}`
-      const e = out.get(sig) ?? { sig, line: l, lineIds: [], rootIds: [] }
-      e.lineIds.push(l.id)
-      const root = l.parentLineId ?? l.id
-      if (!e.rootIds.includes(root)) e.rootIds.push(root)
-      out.set(sig, e)
-    }
-    return [...out.values()]
-  })()
+  // 凡例: 現在ある路線。並び順は、イベントで決めた順番(無ければ、最初に登場した順)
+  const legendEntries: LegendEntry[] = legendEntriesAt(data.events, mapState.activeLines.map(al => al.line),
+    currentStep?.date, currentStep?.orderIndex, currentStep?.movesOnly)
   // 一括の塗り替えで、どの路線の区間がどの路線になるか(凡例で、名前の変更として見せる)
   const rootOfLine = (id: string) => data.lines.find(l => l.id === id)?.parentLineId ?? id
   const legendSwaps = stepEvents.flatMap(e => (e.type === 'line_repaint'
