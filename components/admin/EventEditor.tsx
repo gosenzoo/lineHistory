@@ -831,6 +831,15 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
 
   // 駅を路線から外す。置き換える区間の駅なら、その区間の置き換えもやめる:
   // 区間は元の路線に戻り、区間の途中の駅はこの路線から外れ、残った端の駅はこの路線の新しい線路で結ぶ
+  // 外す駅の乗換駅として、別の路線に同時に開業する駅(このイベントで足したもの)の id
+  const companionsOf = (ids: string[]) =>
+    addedStations.filter(s => !!s.linkedTo && ids.includes(s.linkedTo) && opens.some(o => o.stationId === s.id)).map(s => s.id)
+  function dropCompanions(ids: string[]) {
+    const withIt = companionsOf(ids)
+    if (withIt.length === 0) return
+    setOpens(prev => prev.filter(o => !withIt.includes(o.stationId)))
+    setAddedStations(prev => prev.filter(s => !withIt.includes(s.id)))
+  }
   function removeStation(id: string) {
     const min = event.type === 'line_open' ? 2 : 1
     const tooFew = () => alert(event.type === 'line_open' ? '路線の駅は2つ以上必要です' : '延伸する駅は1つ以上必要です')
@@ -840,6 +849,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
       setSegs(prev => mergeSegments(prev, editLineStationIds, id))
       setStIds(stIds.filter(x => x !== id))
       setAddedStations(prev => prev.filter(s => s.id !== id))
+      dropCompanions([id])
       if (selSt === id) setSelSt(null)
       return
     }
@@ -876,6 +886,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     const tails = gone.flatMap(t => (t.tailLineId ? [{ tail: t.tailLineId, src: t.lineId }] : []))
     setStIds(ids)
     setAddedStations(prev => [...prev.filter(st => st.id !== id), ...clones])
+    dropCompanions(dropped)
     setReplacements(prev => [...prev, ...reps])
     setSegs(prev => prev
       .filter(sg => (sg.lineId ?? ownLine) !== ownLine || (!dropped.includes(sg.fromStationId) && !dropped.includes(sg.toStationId)))
