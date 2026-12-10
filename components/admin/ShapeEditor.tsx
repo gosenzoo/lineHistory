@@ -11,6 +11,7 @@ import { StationDot, StationLabel, LineStroke, TransferMarks } from '@/component
 import BackgroundImages from '@/components/BackgroundImages'
 import { snapPoint, useSnapSetting, SNAP_RANGE_BASE, type SnapResult } from '@/lib/snap'
 import { SnapToggle, SnapGuides } from './SnapOverlay'
+import { NO_SELECT, capturePointer, leftElement } from '@/lib/pointer'
 
 const VB_W = 800
 const VB_H = 550
@@ -149,6 +150,7 @@ export default function ShapeEditor({
     if (!dragMovedRef.current) {
       if (Math.hypot(e.clientX - dragStartRef.current.x, e.clientY - dragStartRef.current.y) < DRAG_START_PX) return
     }
+    if (!dragMovedRef.current) capturePointer(e)   // つかんだ印や地図の外に出ても、ドラッグを続ける
     dragMovedRef.current = true
     let coords = toSVGCoords(e)
     if (snapOn) {
@@ -173,6 +175,7 @@ export default function ShapeEditor({
       const moved = Math.hypot(e.clientX - dragStartRef.current.x, e.clientY - dragStartRef.current.y)
       if (moved < DRAG_START_PX) return
     }
+    if (!dragMovedRef.current) capturePointer(e)   // つかんだ印や地図の外に出ても、ドラッグを続ける
     dragMovedRef.current = true
     let coords = toSVGCoords(e)
     if (snapOn) {
@@ -202,6 +205,7 @@ export default function ShapeEditor({
   }
 
   function handleSVGPointerUp(e: React.PointerEvent) {
+    if (!leftElement(e)) return   // 地図の中にいるのに届いた pointerleave(Apple Pencil がつかんだ印から外れたとき)は無視する
     setGuide(null)
     if (dragStation) {
       dragEndAtRef.current = e.timeStamp
@@ -296,7 +300,7 @@ export default function ShapeEditor({
           style={{
             background: OUTSIDE_BG,
             cursor: dragState || dragStation ? 'grabbing' : 'default',
-            userSelect: 'none',
+            ...NO_SELECT,
             display: 'block',
             touchAction: 'none',
           }}

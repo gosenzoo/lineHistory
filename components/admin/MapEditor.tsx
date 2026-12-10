@@ -10,6 +10,7 @@ import { StationDot, StationLabel, LineStroke, TransferMarks } from '@/component
 import BackgroundImages from '@/components/BackgroundImages'
 import { snapPoint, useSnapSetting, SNAP_RANGE_BASE, type SnapResult } from '@/lib/snap'
 import { SnapToggle, SnapGuides } from './SnapOverlay'
+import { NO_SELECT, capturePointer, leftElement } from '@/lib/pointer'
 
 export interface PendingStation {
   id: string
@@ -164,12 +165,23 @@ export default function MapEditor({
 
   // 乗換駅は路線ごとに別の駅で、同じ位置に重なっている。重なった駅をクリックしたときは、
   // 選択中の路線の駅 → 選べる駅として目立たせている駅 → 選択済みの駅 の順に優先し、どれでもなければ一番上の駅にする
-  function resolveStation(id: string): string {
+  // at: クリックした位置。選択中の路線の駅がその位置に重なっていれば、手前に別の路線の駅(少しずれた位置の乗換駅など)があっても、
+  // 選択中の路線の駅を選ぶ
+  function resolveStation(id: string, at?: { x: number; y: number }): string {
+    const onLine = highlightLineId ? mapState.activeLines.find(al => al.line.id === highlightLineId)?.stationIds : undefined
+    if (at && onLine && !onLine.includes(id)) {
+      const reach = Math.max(12 / panZoom.pxPerUnit, st.transferR, 10 * st.scale)   // 駅の当たり判定と同じ大きさ
+      const near = allDisplayStations
+        .filter(o => onLine.includes(o.id))
+        .map(o => ({ id: o.id, d: Math.hypot(o.x - at.x, o.y - at.y) }))
+        .filter(o => o.d <= reach)
+        .sort((a, b) => a.d - b.d)[0]
+      if (near) return near.id
+    }
     const hit = stationMap.get(id)
     if (!hit) return id
     const stack = allDisplayStations.filter(o => o.x === hit.x && o.y === hit.y).map(o => o.id)   // 地図に出ている駅だけ
     if (stack.length < 2) return id
-    const onLine = highlightLineId ? mapState.activeLines.find(al => al.line.id === highlightLineId)?.stationIds : undefined
     return stack.find(x => onLine?.includes(x))
       ?? stack.find(x => highlightStationIds?.includes(x))
       ?? stack.find(x => selectedIds?.includes(x))
@@ -184,6 +196,7 @@ export default function MapEditor({
     const movable = !!onStationMove && !!movableIds?.includes(id)
     // 区間を選ぶドラッグの起点になる駅(動かせる駅でも、起点になれるなら区間を選ぶ)
     if (onStationDrag && mode !== 'readonly' && !placingAt && (stationDragFrom ? stationDragFrom(top) : !movable)) {
+      e.preventDefault()   // 文字の選択など、ブラウザ標準のドラッグを始めさせない
       linkFromRef.current = { id: top, x: e.clientX, y: e.clientY }
       return
     }
@@ -198,8 +211,11 @@ export default function MapEditor({
     const lf = linkFromRef.current
     if (lf) {
       // 少し動くまではドラッグ扱いにしない(クリックでの選択と区別する)
-      if (!lf.moved && Math.hypot(e.clientX - lf.x, e.clientY - lf.y) < 5) return
-      lf.moved = true
+      if (!lf.moved) {
+        if (Math.hypot(e.clientX - lf.x, e.clientY - lf.y) < 5) return
+        lf.moved = true
+        capturePointer(e)   // 駅や地図の外に出ても、ドラッグを続ける
+      }
       const p = toSVGCoords(e)
       setLinkDrag({ fromId: lf.id, ...p, toId: stationUnder(p, lf.id) })
       return
@@ -209,6 +225,7 @@ export default function MapEditor({
       // 少し動くまではドラッグ扱いにしない(クリックでの選択と区別する)
       if (Math.hypot(e.clientX - dragStartRef.current.x, e.clientY - dragStartRef.current.y) < 5) return
       dragMovedRef.current = true
+      capturePointer(e)
     }
     const p = toSVGCoords(e)
     if (!snapOn) { onStationMove(dragId, p.x, p.y); return }
@@ -227,6 +244,7 @@ export default function MapEditor({
   }
 
   function handleSVGPointerUp(e: React.PointerEvent) {
+    if (!leftElement(e)) return   // 地図の中にいるのに届いた pointerleave(Apple Pencil が駅から外れたとき)は無視する
     setGuide(null)
     const lf = linkFromRef.current
     linkFromRef.current = null
@@ -263,7 +281,7 @@ export default function MapEditor({
     e.stopPropagation()
     if (mode === 'readonly') return
     if (panZoom.wasGesturing() || justDragged(e)) return
-    const id = resolveStation(top)
+    const id = resolveStation(top, toSVGCoords(e))
     // 新駅の配置中に既存の駅をクリック → 置こうとしている駅を、その駅と同じ駅として扱う
     const target = stations.find(st => st.id === id)
     if (placingAt && allowLink && onPlace && target) {
@@ -293,7 +311,7 @@ export default function MapEditor({
           ref={svgRef}
           viewBox={panZoom.viewBox}
           className="w-full h-full"
-          style={{ background: '#0f172a', cursor: mode !== 'readonly' && onPlace ? 'crosshair' : 'default', display: 'block', userSelect: 'none', touchAction: 'none' }}
+          style={{ background: '#0f172a', cursor: mode !== 'readonly' && onPlace ? 'crosshair' : 'default', display: 'block', ...NO_SELECT, touchAction: 'none' }}
           onClick={handleSVGClick}
           onPointerMove={handleSVGPointerMove}
           onPointerUp={handleSVGPointerUp}

@@ -4,6 +4,7 @@ import { useRef, useState } from 'react'
 import type { Station, MapState, LineGeometry, CanvasExpansion, BackgroundImage } from '@/lib/types'
 import { buildLinePoints, lineRuns } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
+import { NO_SELECT, capturePointer, leftElement } from '@/lib/pointer'
 import { getMapStyle } from '@/lib/mapStyle'
 import { stationUnits } from '@/lib/stationGroups'
 import { StationDot, StationLabel, LineStroke, TransferMarks, labelBox, MapLineBadge } from '@/components/StationMarks'
@@ -123,6 +124,7 @@ export default function StationLabelEditor({
       const moved = Math.hypot(e.clientX - dragStartRef.current.x, e.clientY - dragStartRef.current.y)
       if (moved < DRAG_START_PX) return
       dragMovedRef.current = true
+      capturePointer(e)
     }
     const p = toSVGCoords(e)
     // ずらし量は「路線スケール 1 のときの値」で持つ
@@ -135,6 +137,7 @@ export default function StationLabelEditor({
 
   function handlePointerUp(e: React.PointerEvent) {
     if (!drag) return
+    if (!leftElement(e)) return   // 地図の中にいるのに届いた pointerleave(Apple Pencil がつかんだ印から外れたとき)は無視する
     if (dragMovedRef.current) dragEndAtRef.current = e.timeStamp
     setDrag(null)
   }
@@ -148,7 +151,7 @@ export default function StationLabelEditor({
         ref={svgRef}
         viewBox={panZoom.viewBox}
         className="w-full h-full"
-        style={{ background: OUTSIDE_BG, userSelect: 'none', display: 'block', touchAction: 'none' }}
+        style={{ background: OUTSIDE_BG, ...NO_SELECT, display: 'block', touchAction: 'none' }}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}

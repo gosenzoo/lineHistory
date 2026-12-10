@@ -54,6 +54,8 @@ export default function AdminApp() {
   const [saveFailed,    setSaveFailed]    = useState(false)
   // イベント一覧で選択中のイベント(地図に、そのイベントが起こった直後の状態を表示する)
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null)
+  // イベントを選択していないときの地図: latest = 最後のイベントが終わった時点の路線図 / all = 廃止済みも含め、存在したものすべて
+  const [idleView, setIdleView] = useState<'latest' | 'all'>('latest')
   // 同じ日のイベントの並べ替え(ドラッグ中のイベントと、差し込む位置)
   const [dragEventId, setDragEventId] = useState<string | null>(null)
   const [dropAt, setDropAt] = useState<{ id: string; after: boolean } | null>(null)
@@ -747,22 +749,39 @@ export default function AdminApp() {
             />
           )}
 
-          {/* イベントタブ(一覧): 廃止済みも含む全路線(駅名は最新のもの)。
-              イベントを選択中は、そのイベントが起こった直後の路線図 */}
-          {leftTab === 'events' && eventsMode === 'list' && (
-            <MapEditor
-              stations={selectedEvent
-                ? stationsAt(data.stations, data.events, selectedEvent.date, selectedEvent.orderIndex)
-                : stationsAt(data.stations, data.events)}
-              pendingStations={[]}
-              mapState={selectedEvent
-                ? computeMapState(data.stations, data.lines, data.events, selectedEvent.date, selectedEvent.orderIndex)
-                : computeFullMapState(data.lines, data.events, data.stations)}
-              geometries={selectedEvent ? geometriesAt(data, selectedEvent.date, selectedEvent.orderIndex) : geometriesAt(data)}
-              mode="readonly" selectedIds={[]}
-              canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
-            />
-          )}
+          {/* イベントタブ(一覧): イベントを選択中は、そのイベントが起こった直後の路線図。
+              選択していないときは、最後のイベントが終わった時点の路線図か、廃止済みも含む全路線(駅名は最新のもの)を選べる */}
+          {leftTab === 'events' && eventsMode === 'list' && (() => {
+            // 路線図を出す時点のイベント(なければ、存在したものすべて)
+            const at = selectedEvent ?? (idleView === 'latest' ? sortedEvents[sortedEvents.length - 1] : undefined)
+            return (
+              <>
+                <MapEditor
+                  stations={at ? stationsAt(data.stations, data.events, at.date, at.orderIndex) : stationsAt(data.stations, data.events)}
+                  pendingStations={[]}
+                  mapState={at
+                    ? computeMapState(data.stations, data.lines, data.events, at.date, at.orderIndex)
+                    : computeFullMapState(data.lines, data.events, data.stations)}
+                  geometries={at ? geometriesAt(data, at.date, at.orderIndex) : geometriesAt(data)}
+                  mode="readonly" selectedIds={[]}
+                  canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
+                />
+                {!selectedEvent && (
+                  <div role="group" aria-label="イベントを選択していないときの表示"
+                    className="absolute top-2 left-2 flex rounded overflow-hidden border border-slate-600 text-xs shadow">
+                    {([['latest', '最後のイベント終了時', '最後のイベントが終わった時点の路線図を表示します'],
+                       ['all', '存在したものすべて', '廃止された路線・駅も含め、存在したものをすべて表示します']] as const).map(([v, label, title]) => (
+                      <button key={v} type="button" title={title} aria-pressed={idleView === v}
+                        onClick={() => setIdleView(v)}
+                        className={`px-2.5 py-1 ${idleView === v ? 'bg-blue-600 text-white' : 'bg-slate-800/90 text-slate-300 hover:bg-slate-700'}`}>
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )
+          })()}
 
           {/* 路線タブ: 全路線を表示し、選択中の路線を強調する */}
           {leftTab === 'lines' && (
