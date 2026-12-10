@@ -228,12 +228,17 @@ export function transferShape(memberIds: string[], stationMap: Map<string, { x: 
   const dx = b.x - a.x, dy = b.y - a.y
   const len = Math.hypot(dx, dy)
   if (len === 0) return { cx: a.x, cy: a.y, halfLen: r, halfWid: r, angle: 0 }
-  // ほかの駅が線からはみ出すぶん、幅を広げる
-  let off = 0
-  for (const p of pts) off = Math.max(off, Math.abs((p.x - a.x) * dy - (p.y - a.y) * dx) / len)
+  // ほかの駅が線からはみ出すぶん、はみ出した側にだけ幅を広げる(線の左右それぞれのはみ出しを測り、中心をずらす)
+  let lo = 0, hi = 0
+  for (const p of pts) {
+    const o = ((p.x - a.x) * dy - (p.y - a.y) * dx) / len
+    lo = Math.min(lo, o); hi = Math.max(hi, o)
+  }
+  // o が正の側は、線の向き (dx, dy) に対して (dy, -dx) の側
+  const mid = (lo + hi) / 2
   return {
-    cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2,
-    halfLen: len / 2 + r, halfWid: r + off,
+    cx: (a.x + b.x) / 2 + (dy / len) * mid, cy: (a.y + b.y) / 2 - (dx / len) * mid,
+    halfLen: len / 2 + r, halfWid: r + (hi - lo) / 2,
     angle: Math.atan2(dy, dx) * 180 / Math.PI,
   }
 }
