@@ -533,7 +533,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     const gone = opens.find(o => o.stationId === id)
     // この駅の次に入れていた駅は、この駅の直前の駅の次に入れる
     // この駅の乗換駅として同時に開業する駅(このイベントで足したもの)も、一緒に外す
-    const withIt = new Set([id, ...addedStations.filter(s => s.linkedTo === id && opens.some(o => o.stationId === s.id)).map(s => s.id)])
+    const withIt = new Set([id, ...pvStations.filter(s => s.linkedTo === id && opens.some(o => o.stationId === s.id)).map(s => s.id)])
     if (event.type === 'station_open' && opens.every(o => withIt.has(o.stationId))) { alert('開業する駅は1つ以上必要です'); return }
     setOpens(opens.filter(o => !withIt.has(o.stationId))
       .map(o => (gone && o.afterStationId === id ? { ...o, afterStationId: gone.afterStationId } : o)))
@@ -871,7 +871,7 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
   // 区間は元の路線に戻り、区間の途中の駅はこの路線から外れ、残った端の駅はこの路線の新しい線路で結ぶ
   // 外す駅の乗換駅として、別の路線に同時に開業する駅(このイベントで足したもの)の id
   const companionsOf = (ids: string[]) =>
-    addedStations.filter(s => !!s.linkedTo && ids.includes(s.linkedTo) && opens.some(o => o.stationId === s.id)).map(s => s.id)
+    pvStations.filter(s => !!s.linkedTo && ids.includes(s.linkedTo) && opens.some(o => o.stationId === s.id)).map(s => s.id)
   function dropCompanions(ids: string[]) {
     const withIt = companionsOf(ids)
     if (withIt.length === 0) return

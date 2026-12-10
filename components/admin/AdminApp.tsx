@@ -7,6 +7,7 @@ import { loadData, saveData, resetData } from '@/lib/store'
 import { deleteEvent, eventsRemovedWith, setLatestLabelOffset } from '@/lib/cleanup'
 import { computeFullMapState, computeMapState, stationsAt, geometriesAt } from '@/lib/engine'
 import { downloadExport, parseExportFile } from '@/lib/exportData'
+import { cameraOf, canFollow } from '@/lib/camera'
 import { moveEventInDay, eventProblems, newProblems } from '@/lib/eventOrder'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import EventWizard from './EventWizard'
@@ -601,6 +602,25 @@ export default function AdminApp() {
                             {/* 同じ日付・順番のイベントは、再生時に同時に起こる */}
                             {sortedEvents.some(x => x.id !== ev.id && x.date === ev.date && x.orderIndex === ev.orderIndex) && (
                               <span className="text-xs px-1.5 py-0.5 rounded bg-slate-700 text-slate-300" title="同じ印のついた前後のイベントと、同時に起こります">同時</span>
+                            )}
+                            {/* 再生時のカメラ。追跡できるイベントは、クリックで切り替える */}
+                            {canFollow(ev) ? (
+                              <button
+                                onClick={e => {
+                                  e.stopPropagation()
+                                  const camera = cameraOf(ev) === 'overview' ? undefined : 'overview' as const
+                                  handleDataUpdate({ ...data, events: data.events.map(x => (x.id === ev.id ? { ...x, camera } : x)) })
+                                }}
+                                title="再生時のカメラ。クリックで「追跡」と「全体表示」を切り替えます"
+                                className={`ml-auto text-xs px-1.5 py-0.5 rounded border ${cameraOf(ev) === 'overview'
+                                  ? 'border-amber-500/60 text-amber-200 hover:bg-amber-900/40'
+                                  : 'border-slate-600 text-slate-300 hover:bg-slate-700'}`}
+                              >
+                                {cameraOf(ev) === 'overview' ? '全体表示' : '追跡'}
+                              </button>
+                            ) : (
+                              <span className="ml-auto text-xs px-1.5 py-0.5 rounded text-slate-500"
+                                title="このイベントは一度に切り替わるため、全体表示で再生します(追跡はできません)">全体表示</span>
                             )}
                           </div>
                           <p className="text-sm text-slate-300 leading-snug">{ev.label}</p>
