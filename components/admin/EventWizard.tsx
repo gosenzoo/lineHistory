@@ -7,7 +7,7 @@ import { LINE_STYLE_KINDS, LINE_STYLE_LABELS } from '@/lib/types'
 import { computeMapState, stationsAt, geometriesAt, linesAt } from '@/lib/engine'
 import { buildLinePoints, nearestOnLine, locateOnLine } from '@/lib/geometry'
 import { getMapStyle } from '@/lib/mapStyle'
-import MapEditor, { type PendingStation, type MapEditorMode, type SegmentRef } from './MapEditor'
+import MapEditor, { type PendingStation, type MapEditorMode, type SegmentRef, type AlsoPlace } from './MapEditor'
 import StationChangeRows, { type ChangeRow, rowsToItems, rowIsEmpty } from './StationChangeRows'
 import { withOpenItems, withChangeItems } from '@/lib/stationOps'
 import { makeGroupKey, inheritPart, transferMembers } from '@/lib/stationGroups'
@@ -95,6 +95,8 @@ interface WizardState {
 
   soLineId: string                  // 駅開業: 今、駅を置いている路線
   soItems: { stationId: string; lineId: string; suspended?: boolean }[]   // 開業する駅(置いた順。挿入位置は駅の位置から決まる)
+  // 路線開業・延伸: 置いた新駅の乗換駅として、別の路線の線の上に同時に開業する駅(駅と、開業する路線)
+  lineAlso: { stationId: string; lineId: string }[]
 
   clLineId: string
   clAnimDirection: 'start' | 'end'
@@ -164,6 +166,7 @@ function initState(date?: string): WizardState {
     lsStyle: 'suspended',
     soLineId: '',
     soItems: [],
+    lineAlso: [],
     clLineId: '',
     clAnimDirection: 'end',
     clPartial: false,
@@ -337,10 +340,16 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     const loc = locateOnLine(buildLinePoints(ids, stMap, state.geometries.find(g => g.lineId === lineId)), p, scale)
     return { x: loc.x, y: loc.y, afterStationId: ids[loc.after] }
   }
+  // 路線開業・延伸で、別の路線に同時に開業する乗換駅(相手の新駅が、まだ選んだ駅の列にあるものだけ)
+  const lineAlsoItems = w.type === 'line_open' || w.type === 'line_extend'
+    ? w.lineAlso.filter(a => {
+      const to = w.pendingStations.find(st => st.id === a.stationId)?.linkedTo
+      return !!to && w.lineStationIds.includes(to)
+    }) : []
   const soResolved: StationOpenItem[] = (() => {
     const out: StationOpenItem[] = []
-    if (w.type !== 'station_open') return out
-    for (const it of w.soItems) {
+    if (w.type !== 'station_open' && lineAlsoItems.length === 0) return out
+    for (const it of w.type === 'station_open' ? w.soItems : lineAlsoItems) {
       const s = allStations.find(x => x.id === it.stationId)
       const loc = s ? locateOn(stateWith(out), it.lineId, s) : null
       if (loc) out.push({ ...it, afterStationId: loc.afterStationId })
@@ -540,8 +549,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     const hit = w.lineTakeovers.filter(t => t.fromOwn === id || t.toOwn === id || t.interior.includes(id))
     patch({
       ...settleTakeovers(w.lineStationIds.filter(x => x !== id), w.lineTakeovers, hit),
-      // 別の路線の駅を選んで作った駅は、外したら無くす
-      pendingStations: id in w.cloneSrc ? w.pendingStations.filter(st => st.id !== id) : w.pendingStations,
+      // 別の路線の駅を選んで作った駅は、外したら無くす。同時に開業する乗換駅も無くす
+      pendingStations: w.pendingStations.filter(st => !(st.id === id && id in w.cloneSrc) && st.linkedTo !== id),
     })
   }
 
@@ -833,6 +842,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     const ops: StationOp[] = [
       ...rows.filter(r => r.close && opCanClose(r.stationId)).map(r => ({ op: 'close' as const, stationId: r.stationId })),
       ...rowsToItems(rows).map(it => ({ op: 'change' as const, ...it })),
+      // 路線開業・延伸: 別の路線に同時に開業する乗換駅
+      ...(lineAlsoItems.length > 0 ? soResolved.map(o => ({ op: 'open' as const, stationId: o.stationId, afterStationId: o.afterStationId, lineId: o.lineId })) : []),
     ]
     return ops.length > 0 ? ops : undefined
   }
@@ -852,7 +863,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     </Field>
   )
 
-  function handlePlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) {
+  function handlePlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string, also?: AlsoPlace[]) {
     // 駅開業: 選んだ路線の線の上に駅をぴったり乗せる(線の形を変えずに駅を置ける)。挿入位置はその位置から決まる
     if (w.type === 'station_open') {
       const loc = soLocate({ x, y })
@@ -861,14 +872,22 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     }
     // linkTo: 既存の駅と同じ駅として扱う(座標違いの乗換駅)
     const s: PendingStation = { id: genId(), name, x, y, reading, linkedTo: linkTo }
+    // also: 別の路線の線の上に、同時に開業する乗換駅(この駅と同じ駅として扱う。駅名はこの駅と共通)
+    const more = (also ?? []).map(a => ({ lineId: a.lineId, st: { id: genId(), name, x: a.x, y: a.y, reading, linkedTo: s.id } as PendingStation }))
     switch (w.type) {
       case 'line_open':
       case 'line_extend':
         if (w.type === 'line_extend' && !w.lineExistingId) break   // 路線を選ぶまでは置けない
-        setW(prev => ({ ...prev, pendingStations: [...prev.pendingStations, s], lineStationIds: [...prev.lineStationIds, s.id] }))
+        setW(prev => ({
+          ...prev, pendingStations: [...prev.pendingStations, s, ...more.map(m => m.st)], lineStationIds: [...prev.lineStationIds, s.id],
+          lineAlso: [...prev.lineAlso, ...more.map(m => ({ stationId: m.st.id, lineId: m.lineId }))],
+        }))
         break
       case 'station_open':
-        setW(prev => ({ ...prev, pendingStations: [...prev.pendingStations, s], soItems: [...prev.soItems, { stationId: s.id, lineId: prev.soLineId }] }))
+        setW(prev => ({
+          ...prev, pendingStations: [...prev.pendingStations, s, ...more.map(m => m.st)],
+          soItems: [...prev.soItems, { stationId: s.id, lineId: prev.soLineId }, ...more.map(m => ({ stationId: m.st.id, lineId: m.lineId }))],
+        }))
         break
     }
   }
@@ -1401,6 +1420,8 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
           onPlace={map.canPlace ? handlePlace : undefined}
           segmentMode={map.segmentMode}
           allowLink={w.type === 'line_open' || w.type === 'line_extend'}
+          alsoPlace={w.type === 'line_open' || w.type === 'line_extend' || w.type === 'station_open'}
+          placeLineId={w.type === 'station_open' ? w.soLineId || undefined : w.type === 'line_extend' ? w.lineExistingId || undefined : undefined}
           onSegmentClick={handleSegmentClick}
           markPoints={map.markPoints}
           snapPlace={map.snapOntoLine ? p => soLocate(p) ?? p : undefined}
@@ -1615,6 +1636,7 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
                     <li key={it.stationId} className="flex items-center gap-2 bg-slate-700 rounded px-2 py-1">
                       <span className="flex-1 min-w-0 text-white text-sm truncate">
                         {nm(it.stationId)}
+                        {w.pendingStations.some(st => st.id === it.stationId && st.linkedTo) && <span className="text-xs text-purple-300 ml-1">乗換駅</span>}
                         <span className="text-xs text-slate-400 ml-2">
                           {data.lines.find(l => l.id === it.lineId)?.name} ／ {it.afterStationId ? `${nm(it.afterStationId)} の次` : '先頭'}
                         </span>
@@ -1627,8 +1649,9 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
                       </button>
                       <button
                         onClick={() => patch({
-                          soItems: w.soItems.filter(x => x.stationId !== it.stationId),
-                          pendingStations: w.pendingStations.filter(x => x.id !== it.stationId),
+                          // (この駅の乗換駅として同時に開業する駅も、一緒に外す)
+                          soItems: w.soItems.filter(x => x.stationId !== it.stationId && w.pendingStations.find(st => st.id === x.stationId)?.linkedTo !== it.stationId),
+                          pendingStations: w.pendingStations.filter(x => x.id !== it.stationId && x.linkedTo !== it.stationId),
                         })}
                         aria-label={`${nm(it.stationId)}を削除`} className="text-red-400 hover:text-red-300 text-xs px-1">✕</button>
                     </li>

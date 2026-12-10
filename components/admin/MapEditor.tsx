@@ -2,7 +2,7 @@
 
 import { useState, useRef } from 'react'
 import type { Station, MapState, LineGeometry, CanvasExpansion, BackgroundImage } from '@/lib/types'
-import { buildLinePoints, lineRuns, linePath, segmentPoints } from '@/lib/geometry'
+import { buildLinePoints, lineRuns, linePath, segmentPoints, nearestOnLine } from '@/lib/geometry'
 import { usePanZoom } from '@/lib/usePanZoom'
 import { getMapStyle } from '@/lib/mapStyle'
 import { stationUnits } from '@/lib/stationGroups'
@@ -21,6 +21,13 @@ export interface PendingStation {
   transferPart?: string   // 乗換駅の中のまとまり(サブグループ)
   transferLook?: 'link'   // 古い形式の、乗換駅の見た目
   suspended?: boolean
+  x: number
+  y: number
+}
+
+// 同時に開業する乗換駅ひとつ: 置く路線と、その線の上の位置
+export interface AlsoPlace {
+  lineId: string
   x: number
   y: number
 }
@@ -52,7 +59,12 @@ interface Props {
   stationDragFrom?: (id: string) => boolean
   // seg: 路線の途中(区間)をクリックして配置した場合、その区間
   // linkTo: 駅名を入れる代わりに既存の駅をクリックした場合、その駅(同じ駅として扱う)
-  onPlace?: (name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string) => void
+  // also: 駅名の入力中に別の路線の線の上をクリックして指定した、その路線に同時に開業する乗換駅(路線ごとに1つ)
+  onPlace?: (name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string, also?: AlsoPlace[]) => void
+  // 駅名の入力中に、別の路線の線の上をクリックして、その路線にも同時に駅(乗換駅)を開業できるようにする
+  alsoPlace?: boolean
+  // 置く駅が入る路線(区間をクリックして置いた場合は、その区間の路線が優先)。同時に開業する乗換駅は、これ以外の路線に置く
+  placeLineId?: string
   // 新駅の配置中に既存の駅をクリックして「同じ駅」にできるようにする
   allowLink?: boolean
   // クリックできる区間を絞る(省略時はすべての路線の全区間)
@@ -91,6 +103,8 @@ export default function MapEditor({
   stationDragSection,
   stationDragFrom,
   onPlace,
+  alsoPlace = false,
+  placeLineId,
   segmentMode,
   onSegmentClick,
   markPoints,
@@ -109,7 +123,7 @@ export default function MapEditor({
   // 駅・路線の見た目は描画画面と同じ
   const st = getMapStyle(styleScale)
   const svgRef = useRef<SVGSVGElement>(null)
-  const [placingAt, setPlacingAt] = useState<{ x: number; y: number; name: string; reading: string; seg?: SegmentRef } | null>(null)
+  const [placingAt, setPlacingAt] = useState<{ x: number; y: number; name: string; reading: string; seg?: SegmentRef; also?: AlsoPlace[] } | null>(null)
 
   const stationMap = new Map([
     ...stations.map(s => [s.id, s] as const),
@@ -278,6 +292,21 @@ export default function MapEditor({
     else if (segmentMode === 'select') onSegmentClick?.(seg, toSVGCoords(e))
   }
 
+  // 駅名の入力中に、別の路線の線の上をクリック: その路線の線の上に、同時に開業する乗換駅を置く(路線ごとに1つ。置き直せる)
+  const rootOfLine = (lineId: string) => mapState.activeLines.find(al => al.line.id === lineId)?.line.parentLineId ?? lineId
+  const placeRoot = placingAt ? (placingAt.seg?.lineId ?? placeLineId) : undefined
+  const canAlso = (lineId: string) => alsoPlace && !!placingAt && (!placeRoot || rootOfLine(lineId) !== rootOfLine(placeRoot))
+  function handleAlsoClick(e: React.MouseEvent, lineId: string) {
+    e.stopPropagation()
+    if (panZoom.wasGesturing() || justDragged(e)) return
+    const al = mapState.activeLines.find(a => a.line.id === lineId)
+    if (!al || !placingAt) return
+    const pts = buildLinePoints(al.stationIds, stationMap, geometries.find(g => g.lineId === lineId))
+    const at = nearestOnLine(pts, toSVGCoords(e), st.scale)
+    const root = rootOfLine(lineId)
+    setPlacingAt(p => (p ? { ...p, also: [...(p.also ?? []).filter(a => rootOfLine(a.lineId) !== root), { lineId, x: at.x, y: at.y }] } : null))
+  }
+
   function handleStationClick(e: React.MouseEvent, top: string) {
     e.stopPropagation()
     if (mode === 'readonly') return
@@ -286,7 +315,7 @@ export default function MapEditor({
     // 新駅の配置中に既存の駅をクリック → 置こうとしている駅を、その駅と同じ駅として扱う
     const target = stations.find(st => st.id === id)
     if (placingAt && allowLink && onPlace && target) {
-      onPlace(target.name, placingAt.x, placingAt.y, target.reading, placingAt.seg, id)
+      onPlace(target.name, placingAt.x, placingAt.y, target.reading, placingAt.seg, id, placingAt.also)
       setPlacingAt(null)
       return
     }
@@ -295,7 +324,7 @@ export default function MapEditor({
 
   function commitPlace() {
     if (!placingAt || !placingAt.name.trim()) return
-    onPlace?.(placingAt.name.trim(), placingAt.x, placingAt.y, placingAt.reading.trim() || undefined, placingAt.seg)
+    onPlace?.(placingAt.name.trim(), placingAt.x, placingAt.y, placingAt.reading.trim() || undefined, placingAt.seg, undefined, placingAt.also)
     setPlacingAt(null)
   }
 
@@ -350,6 +379,20 @@ export default function MapEditor({
                 />
               )
             })
+          })}
+
+          {/* 駅名の入力中: 別の路線の線の当たり判定(クリックで、その路線に乗換駅を同時に開業) */}
+          {placingAt && alsoPlace && mapState.activeLines.filter(al => canAlso(al.line.id)).map(({ line, stationIds }) => {
+            const geo = geometries.find(g => g.lineId === line.id)
+            return stationIds.slice(0, -1).map((_, i) => (
+              <path key={`also-${line.id}-${i}`}
+                d={linePath(segmentPoints(stationIds, stationMap, geo, i), st.scale)}
+                fill="none" stroke="transparent"
+                strokeWidth={Math.max(18 / panZoom.pxPerUnit, st.lineWidth + 6 * s)}
+                strokeLinecap="round" style={{ cursor: 'copy' }}
+                onClick={e => handleAlsoClick(e, line.id)}
+              />
+            ))
           })}
 
           {/* Selected station path preview (straight lines as placeholder) */}
@@ -449,8 +492,14 @@ export default function MapEditor({
             )
           })()}
 
+          {placingAt && (placingAt.also ?? []).map(a => (
+            <g key={a.lineId} style={{ pointerEvents: 'none' }}>
+              <line x1={placingAt.x} y1={placingAt.y} x2={a.x} y2={a.y} stroke="#F59E0B" strokeWidth={2 * s} strokeDasharray={`${4 * s} ${3 * s}`} />
+              <circle cx={a.x} cy={a.y} r={st.stationR - st.stationStroke / 2} fill="#FDE68A" stroke="#F59E0B" strokeWidth={st.stationStroke} />
+            </g>
+          ))}
           {placingAt && (
-            <circle cx={placingAt.x} cy={placingAt.y} r={st.stationR - st.stationStroke / 2} fill="#FBBF24" stroke="#F59E0B" strokeWidth={st.stationStroke} />
+            <circle cx={placingAt.x} cy={placingAt.y} r={st.stationR - st.stationStroke / 2} fill="#FBBF24" stroke="#F59E0B" strokeWidth={st.stationStroke} style={{ pointerEvents: 'none' }} />
           )}
 
           <SnapGuides guide={guide} scale={s} />
@@ -476,9 +525,17 @@ export default function MapEditor({
 
       {placingAt && (
         <div className="absolute bottom-4 left-1/2 -translate-x-1/2 w-[min(28rem,90%)] flex gap-2 items-center bg-slate-800 rounded-lg px-3 py-2 border border-yellow-500/50 shadow-lg">
-          {allowLink && (
-            <span className="absolute -top-6 left-0 text-xs text-slate-300 bg-slate-800/90 px-2 py-0.5 rounded whitespace-nowrap">
-              他路線の駅をクリックすると、その駅と同じ駅(乗換駅)として扱います
+          {(allowLink || alsoPlace) && (
+            <span className="absolute bottom-full mb-1 left-0 text-xs text-slate-300 bg-slate-800/90 px-2 py-0.5 rounded">
+              {allowLink && '他路線の駅をクリック: その駅と同じ駅(乗換駅)として扱います'}
+              {allowLink && alsoPlace && ' ／ '}
+              {alsoPlace && '他路線の線の上をクリック: その路線にも乗換駅を同時に開業します'}
+              {(placingAt.also?.length ?? 0) > 0 && (
+                <>
+                  <span className="text-amber-300">（同時に開業: {placingAt.also!.map(a => mapState.activeLines.find(al => al.line.id === a.lineId)?.line.name ?? '').join('・')}）</span>
+                  <button type="button" onClick={() => setPlacingAt(p => (p ? { ...p, also: undefined } : null))} className="ml-1 underline text-slate-300 hover:text-white">取り消す</button>
+                </>
+              )}
             </span>
           )}
           <span className="text-yellow-400 text-sm shrink-0">新駅名:</span>

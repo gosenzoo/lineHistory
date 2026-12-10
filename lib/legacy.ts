@@ -154,7 +154,7 @@ function splitSharedStations(data: RailwayData): RailwayData {
     if (e.type === 'line_open' || e.type === 'line_extend') for (const sid of e.stationIds) mark(e.lineId, sid)
     else if (e.type === 'station_open') for (const it of stationOpenItems(e)) mark(it.lineId, it.stationId)
     else if (e.type === 'section_replace') for (const n of e.newLines) for (const sid of n.stationIds) mark(n.lineId, sid)
-    if (isLineEvent(e)) for (const o of e.stationOps ?? []) if (o.op === 'open') mark(e.lineId, o.stationId)
+    if (isLineEvent(e)) for (const o of e.stationOps ?? []) if (o.op === 'open') mark(o.lineId ?? e.lineId, o.stationId)
   }
 
   let events = data.events

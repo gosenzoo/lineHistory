@@ -55,6 +55,7 @@ function ownStationIds(e: RailwayEvent): string[] {
 export function pruneOrphans(input: RailwayData): RailwayData {
   // 無くなった駅に対する「駅の変更」は、先に取り除く
   const stationsInUse = new Set(input.events.flatMap(eventStationIds))
+  const linesInUse = new Set(input.events.flatMap(eventLineIds))
   let changed = false
   const keptEvents = input.events.flatMap((e): RailwayEvent[] => {
     if (e.type === 'station_change') {
@@ -64,10 +65,11 @@ export function pruneOrphans(input: RailwayData): RailwayData {
       changed = true
       return kept.length > 0 ? [withChangeItems(e, kept)] : []
     }
-    // 路線のイベントに付けた、無くなった駅の廃止・変更も取り除く
-    if (isLineEvent(e) && e.stationOps?.some(o => o.op !== 'open' && !stationsInUse.has(o.stationId))) {
+    // 路線のイベントに付けた、無くなった駅の廃止・変更と、無くなった路線への駅の開業も取り除く
+    const gone = (o: StationOp) => (o.op === 'open' ? !!o.lineId && !linesInUse.has(o.lineId) : !stationsInUse.has(o.stationId))
+    if (isLineEvent(e) && e.stationOps?.some(gone)) {
       changed = true
-      const ops = e.stationOps.filter(o => o.op === 'open' || stationsInUse.has(o.stationId))
+      const ops = e.stationOps.filter(o => !gone(o))
       return [{ ...e, stationOps: ops.length > 0 ? ops : undefined }]
     }
     return [e]
@@ -162,10 +164,14 @@ export function replaceStationOnLine(
   }
   // 路線のイベントに付けた駅の操作(その路線の駅)
   const swapOps = (e: RailwayEvent): RailwayEvent => {
-    if (!isLineEvent(e) || e.lineId !== lineId || !e.stationOps) return e
+    if (!isLineEvent(e) || !e.stationOps) return e
+    // (開業は、その駅を開業する路線が対象。ふつうはイベントの路線、指定があれば別の路線)
+    const own = e.lineId === lineId
+    if (!own && !e.stationOps.some(o => o.op === 'open' && o.lineId === lineId)) return e
     const ops: StationOp[] = e.stationOps.map(o => (o.op === 'open'
-      ? { ...o, stationId: swap(o.stationId), afterStationId: o.afterStationId === null ? null : swap(o.afterStationId) }
-      : { ...o, stationId: swap(o.stationId) }))
+      ? ((o.lineId ?? e.lineId) === lineId
+        ? { ...o, stationId: swap(o.stationId), afterStationId: o.afterStationId === null ? null : swap(o.afterStationId) } : o)
+      : own ? { ...o, stationId: swap(o.stationId) } : o))
     return { ...e, stationOps: ops }
   }
   // 区間の置き換え: 元の路線の駅(区間の両端)と、置き換えた側の路線の駅

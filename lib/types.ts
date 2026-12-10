@@ -113,7 +113,8 @@ export interface StationChangeItem {
 // 路線のイベントと同時に行う、駅の開業・廃止・変更(その路線の、変化する区間の中の駅が対象)。
 // 再生時は、線のアニメーションがその駅に届いたときに駅が変化する
 export type StationOp =
-  | { op: 'open'; stationId: string; afterStationId: string | null; suspended?: boolean }   // その路線に駅を開業
+  // その路線に駅を開業。lineId を指定すると、別の路線に開業する(この路線に開業する駅の乗換駅を、相手の路線の線の上に同時に開業する場合)
+  | { op: 'open'; stationId: string; afterStationId: string | null; suspended?: boolean; lineId?: string }
   | { op: 'close'; stationId: string }                                                     // その路線から駅を廃止
   | ({ op: 'change' } & StationChangeItem)                                                 // 駅名・状態の変更
 

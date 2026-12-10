@@ -52,7 +52,7 @@ export function eventOpens(e: RailwayEvent): StationOpenItem[] {
   if (e.type === 'station_open') return stationOpenItems(e)
   if (!isLineEvent(e)) return []
   return opsOf(e).flatMap(o => (o.op === 'open'
-    ? [{ stationId: o.stationId, lineId: e.lineId, afterStationId: o.afterStationId, ...(o.suspended ? { suspended: true } : {}) }]
+    ? [{ stationId: o.stationId, lineId: o.lineId ?? e.lineId, afterStationId: o.afterStationId, ...(o.suspended ? { suspended: true } : {}) }]
     : []))
 }
 

@@ -110,12 +110,18 @@ export function eventProblems(data: Pick<RailwayData, 'stations' | 'lines' | 'ev
     // 路線のイベントと同時に行う駅の操作
     if (isLineEvent(e) && e.stationOps) {
       const after = computeMapState(data.stations, data.lines, data.events, e.date, e.orderIndex)
-      const ids = [...(lineOf(e.lineId) ?? []), ...(after.activeLines.find(l => l.line.id === e.lineId)?.stationIds ?? [])]
-      if (ids.length > 0) {
-        for (const o of e.stationOps) {
-          if (o.op === 'open') { if (o.afterStationId !== null) needOn(ids, o.afterStationId, e.lineId) }
-          else needOn(ids, o.stationId, e.lineId)
+      const idsOf = (lid: string) => [...(lineOf(lid) ?? []), ...(after.activeLines.find(l => l.line.id === lid)?.stationIds ?? [])]
+      const ids = idsOf(e.lineId)
+      for (const o of e.stationOps) {
+        if (o.op === 'open' && o.lineId && o.lineId !== e.lineId) {
+          // 別の路線に同時に開業する駅(乗換駅)
+          const other = needLine(o.lineId)
+          if (other && o.afterStationId !== null) needOn(idsOf(o.lineId), o.afterStationId, o.lineId)
+          continue
         }
+        if (ids.length === 0) continue
+        if (o.op === 'open') { if (o.afterStationId !== null) needOn(ids, o.afterStationId, e.lineId) }
+        else needOn(ids, o.stationId, e.lineId)
       }
     }
   }
