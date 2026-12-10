@@ -213,22 +213,27 @@ export default function RailwayApp() {
   // 今のステップで本体のアニメーションをするイベント(移動だけのステップでは無し)
   const stepEvents = currentStep?.movesOnly ? [] : groupEvents
 
+  // イベントが指す線が、同じ路線の別の線とつながって1本にまとめられ、もう無い場合は、まとめた先の線に読み替える
+  // (エンジンと同じ読み替え。これをしないと、地図がその線を見つけられず、アニメーションなしで切り替わる)
+  const liveLine = (id: string) =>
+    mapState.activeLines.some(al => al.line.id === id) ? id : mapState.lineAlias?.[id] ?? id
+
   // 今のステップで起きる「一部区間の廃止」(消去アニメーションの向きを地図に伝える)
   const sectionCloses: SectionCloseHint[] = stepEvents.flatMap(e =>
-    e.type === 'section_close' ? [{ lineId: e.lineId, tailLineId: e.tailLineId, eraseFrom: e.eraseFrom ?? 'end' }] : [])
+    e.type === 'section_close' ? [{ lineId: liveLine(e.lineId), tailLineId: e.tailLineId, eraseFrom: e.eraseFrom ?? 'end' }] : [])
 
   // 今のステップで起きる「路線タイプの変更」(塗り替えアニメーションの区間を地図に伝える)
   const styleChanges: StyleChangeHint[] = stepEvents.flatMap(e =>
     e.type !== 'line_style_change' ? []
       // 終点側から始める場合は、区間の端を入れ替えて伝える(線は from から to へ塗り替わる)
       : e.animFrom === 'end'
-        ? [{ lineId: e.lineId, fromStationId: e.toStationId, toStationId: e.fromStationId, fromPoint: e.toPoint, toPoint: e.fromPoint }]
-        : [{ lineId: e.lineId, fromStationId: e.fromStationId, toStationId: e.toStationId, fromPoint: e.fromPoint, toPoint: e.toPoint }])
+        ? [{ lineId: liveLine(e.lineId), fromStationId: e.toStationId, toStationId: e.fromStationId, fromPoint: e.toPoint, toPoint: e.fromPoint }]
+        : [{ lineId: liveLine(e.lineId), fromStationId: e.fromStationId, toStationId: e.toStationId, fromPoint: e.fromPoint, toPoint: e.toPoint }])
 
   // 今のステップで起きる「区間の置き換え(塗り替え)」
   const sectionSwaps: SectionSwapHint[] = stepEvents.flatMap(e =>
     e.type === 'line_open' || e.type === 'line_extend' || e.type === 'line_repaint'
-      ? (e.takeovers ?? []).map(t => ({ lineId: t.lineId, tailLineId: t.tailLineId, byLineId: e.lineId, instant: e.type === 'line_repaint' }))
+      ? (e.takeovers ?? []).map(t => ({ lineId: liveLine(t.lineId), tailLineId: t.tailLineId, byLineId: liveLine(e.lineId), instant: e.type === 'line_repaint' }))
       : [])
 
   // 今のステップで起きる「路線名の変更」の対象(その時点にある、その路線の区間すべて)
