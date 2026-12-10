@@ -611,7 +611,15 @@ export function stationsAt(
   const groupOffsets = new Map<string, { dx: number; dy: number }>()
   const moved = new Map<string, { x: number; y: number }>()       // イベントで動かした駅の位置
   for (const e of changes) {
-    for (const [sid, off] of Object.entries(e.labelOffsets ?? {})) { offsets.set(sid, off); if (!own.has(sid)) groupOffsets.set(keyOf(sid), off) }
+    // 移動だけを適用する段階では、このイベントで駅名が変わる駅の駅名の位置は、まだ変えない
+    // (古い駅名は元の位置のまま消し、新しい駅名を新しい位置に出す)
+    const held = isPartial(e, upToDate, upToOrderIndex, movesOnly)
+      ? new Set(eventChanges(e).filter(c => c.newName !== undefined).map(c => nameKey(c.stationId))) : null
+    for (const [sid, off] of Object.entries(e.labelOffsets ?? {})) {
+      if (held?.has(nameKey(sid))) continue
+      offsets.set(sid, off)
+      if (!own.has(sid)) groupOffsets.set(keyOf(sid), off)
+    }
     for (const [sid, p] of Object.entries(e.stationMoves ?? {})) moved.set(sid, p)
     if (isPartial(e, upToDate, upToOrderIndex, movesOnly)) continue
     if (e.type === 'line_open' || e.type === 'line_extend') {

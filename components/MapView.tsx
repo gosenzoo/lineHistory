@@ -9,6 +9,7 @@ import { StationDot, StationLabel, TransferMarks, TransferMark, LayerPath, MapLi
 import { mapBadges, type MapBadge, type BadgeEnd } from '@/lib/badges'
 import { getMapStyle, runLayers, type StrokeLayer } from '@/lib/mapStyle'
 import { stationUnits, makeGroupKey, type StationUnit } from '@/lib/stationGroups'
+import type { LineCue } from './Legend'
 
 // ── animation constants ───────────────────────────────────────────────────────
 
@@ -272,6 +273,7 @@ interface LineAnim {
   startPoint: Pos            // 描画が始まる地点(カメラの移動先)
   runs: Map<number, RunMetric>
   range?: Range              // restyle のみ: 路線タイプが変わる区間(路線パス上の距離)
+  cued?: boolean             // 動き出したことを、凡例に知らせたか
   camPath?: CamPath          // カメラが追う経路(先端の移動経路をなめらかにしたもの)
 }
 
@@ -296,6 +298,9 @@ interface LabelAnim extends StationAnimBase {
   phase: 'out' | 'in'        // out = 古い駅名を消している / in = 新しい駅名を出している
   outMs: number
   inMs: number
+  // 同じイベントで駅名の位置も変わる場合の、新しい位置から見た元の位置へのずれ。
+  // 古い駅名は元の位置のまま消し、新しい駅名を新しい位置に出す
+  oldShift?: { dx: number; dy: number }
 }
 
 // 駅開業(路線の途中に駅ができる)・廃駅: カメラがその駅へ移動し、着いてから駅を出現させる(消す)
@@ -373,6 +378,10 @@ interface Props {
   cameraMode?: CameraMode
   // 速さ・時間などの調整値(省略時は既定値)
   animParams?: AnimParams
+  // 同じイベントの「線や駅の移動」に続く本体のアニメーションか。移動が終わったら、間を置かずに始める
+  continued?: boolean
+  // 凡例を地図の動きに合わせるための合図(路線が現れ始めた・無くなった・色の切り替えが始まった)
+  onLineCue?: (cue: LineCue) => void
 }
 
 // 路線 lineId の区間が、路線 byLineId に置き換わる
@@ -400,7 +409,7 @@ export interface SectionCloseHint {
 
 export default function MapView({
   stations: stationsNow, mapState, geometries: geometriesNow, backgrounds, canvas, styleScale, animated = false, onAnimationsDone, showMinimap = false,
-  sectionCloses, styleChanges, sectionSwaps, lineRenames, badgeOffsets, badgeShown, settle, cameraMode = 'follow', animParams,
+  sectionCloses, styleChanges, sectionSwaps, lineRenames, badgeOffsets, badgeShown, settle, cameraMode = 'follow', animParams, continued, onLineCue,
 }: Props) {
   const st = getMapStyle(styleScale)
   const P = animParams ?? DEFAULT_PARAMS
@@ -442,13 +451,17 @@ export default function MapView({
   const morphRef = useRef<{ started: boolean; createdAt: number; arrivedAt?: number; startTime: number; focus: { x: number; y: number; z: number } } | null>(null)
   // 一括の塗り替えで消えていく元の線(animId → 進み具合)
   // upgrades = この塗り替えで乗換駅になる(印が変わる)駅。元の線が消えるのに合わせて、新しい印を出す
-  const fadeRef = useRef<Map<string, { started: boolean; createdAt: number; arrivedAt?: number; startTime: number; upgrades?: string[] }>>(new Map())
+  const fadeRef = useRef<Map<string, { started: boolean; createdAt: number; arrivedAt?: number; startTime: number; upgrades?: string[]; cued?: boolean }>>(new Map())
   // 全体表示のカメラ: この回に変化するもの全体が収まる位置と拡大率(無ければキャンバス全体)
   const overviewFitRef = useRef<{ x: number; y: number; z: number } | null>(null)
   const cameraModeRef = useRef(cameraMode)
   const rafRef        = useRef<number | null>(null)
   const lastFrameRef  = useRef(0)
   const onDoneRef     = useRef(onAnimationsDone)
+  const onCueRef      = useRef(onLineCue)
+  // 「線や駅の移動」に続く本体のアニメーションを作った時刻(このとき作ったものは、間を置かずに始める)
+  const quickAtRef    = useRef(-Infinity)
+  const closingLinesRef = useRef<ClosingLine[]>([])
 
   const [closingLines, setClosingLines] = useState<ClosingLine[]>([])
   // 路線記号: 出現を待っている(出現中の)記号と、消えていく古い記号
@@ -473,7 +486,7 @@ export default function MapView({
   const camRef         = useRef({ x: 0, y: 0, z: 1 })   // カメラの中心(SVG座標)と拡大率
   const vbRef          = useRef({ vbX: 0, vbY: 0, vbW: 800, vbH: 550 })
 
-  useEffect(() => { onDoneRef.current = onAnimationsDone })
+  useEffect(() => { onDoneRef.current = onAnimationsDone; onCueRef.current = onLineCue })
   useLayoutEffect(() => { cameraModeRef.current = cameraMode })
 
   // 路線記号の出現の進み具合(0 = 見えない → 1 = 出現し終わった)。少し小さい状態から、広がりながら濃くなる
@@ -756,6 +769,9 @@ export default function MapView({
       // カメラが point に着き、一拍置いたら開始する。開始したら true
       const tryStart = (a: { started: boolean; createdAt: number; arrivedAt?: number; startTime: number; nearChecked?: boolean }, point: Pos, z = zoom) => {
         if (overview) { point = fit; z = fit.z }
+        // 同じイベントの「線や駅の移動」に続くアニメーション: カメラが着いて拡大率がそろったら、一拍を置かずに始める
+        // (一拍は移動の前に済んでいる。移動が終わってから本体が始まるまでに、何も動かない時間を作らない)
+        const quick = a.createdAt >= quickAtRef.current && a.createdAt - quickAtRef.current < 300
         const dist = Math.hypot(cam.x - point.x, cam.y - point.y)
         let arrived = dist < 0.04 * (vbW / cam.z) && Math.abs(cam.z - z) < 0.08 * z
         // 追跡: 前のイベントが終わった位置から次の開始地点が近ければ、カメラの移動を省き、今の位置からそのまま追い始める
@@ -764,7 +780,7 @@ export default function MapView({
           if (!overview && dist < CAMERA_NEAR_SKIP * Math.min(vbW, vbH) / cam.z && Math.abs(cam.z - z) < 0.25 * z) arrived = true
         }
         if (a.arrivedAt === undefined && (arrived || now - a.createdAt > P.cameraTravelMaxMs)) a.arrivedAt = now
-        if (a.arrivedAt !== undefined && now - a.arrivedAt >= P.eventStartDelayMs) {
+        if (a.arrivedAt !== undefined && now - a.arrivedAt >= (quick ? 0 : P.eventStartDelayMs)) {
           a.started = true
           a.startTime = now
           return true
@@ -820,6 +836,8 @@ export default function MapView({
 
         const elapsed  = now - anim.startTime
         const leadMs   = anim.phaseAMs + anim.beatMs   // 始点駅の出現 + 一拍
+        // 凡例: 路線のものが地図に現れ始めた
+        if (!anim.cued) { anim.cued = true; if (!ghost) onCueRef.current?.({ kind: 'appear', lineId: anim.lineId }) }
         // 廃止では、最後の駅が消え終わるまで待つ
         const TOTAL_MS = leadMs + anim.durationMs + (anim.kind === 'close' ? P.stationArriveMs : 0)
 
@@ -935,13 +953,21 @@ export default function MapView({
           if (ghost) {
             // remove ghost (消える駅も一緒に描画対象から外れる)
             setClosingLines(prev => prev.filter(cl => cl.animId !== elemId))
+            // 凡例: 線が消え終わった
+            if (anim.kind === 'close') onCueRef.current?.({ kind: 'gone', lineId: anim.lineId })
           } else {
             for (const sid of anim.affectedStationIds) setStationT(sid, 1, undefined)
           }
           for (const sid of anim.upgradeStationIds) setTransferT(sid, 1)
           dropHolds(elemId)
           // この路線がなぞり終えた、元の路線の区間を取り除く
-          if (!ghost) setClosingLines(prev => (prev.some(cl => cl.holdFor === elemId) ? prev.filter(cl => cl.holdFor !== elemId) : prev))
+          if (!ghost) {
+            // 凡例: 元の路線の区間が、すべて上塗りされた
+            for (const id of new Set(closingLinesRef.current.filter(cl => cl.holdFor === elemId).map(cl => cl.lineId))) {
+              onCueRef.current?.({ kind: 'gone', lineId: id })
+            }
+            setClosingLines(prev => (prev.some(cl => cl.holdFor === elemId) ? prev.filter(cl => cl.holdFor !== elemId) : prev))
+          }
           lineAnimRef.current.delete(elemId)
         } else {
           anyActive = true
@@ -988,6 +1014,8 @@ export default function MapView({
           const tOut = clamp((el - SWAP_OUTLINE_MS - FADE_MS) / SWAP_OUTLINE_MS)
           const outline = String(tIn * (1 - tOut))
           swapPhase = t
+          // 凡例: 色の切り替えが始まった
+          if (el >= SWAP_OUTLINE_MS && !lead.cued) { lead.cued = true; onCueRef.current?.({ kind: 'swap' }) }
           const root = cameraGroupRef.current
           for (const [id, fa] of fadeRef.current) {
             fa.started = true
@@ -1056,6 +1084,7 @@ export default function MapView({
           if (p >= 1) {
             la.phase = 'in'
             la.startTime = now
+            if (la.oldShift) setLabelShift(sid, 0, 0)   // 新しい駅名は、新しい位置に出す
             // 新しい駅名に差し替える(差し替え直後は useLayoutEffect で隠す)
             setOldNames(prev => { const next = { ...prev }; delete next[sid]; return next })
           }
@@ -1211,7 +1240,7 @@ export default function MapView({
         for (const sid of anim.affectedStationIds) setStationT(sid, 1, undefined)
         for (const sid of anim.upgradeStationIds) setTransferT(sid, 1)
       }
-      for (const sid of labelAnimRef.current.keys()) setLabelT(sid, 1)
+      for (const sid of labelAnimRef.current.keys()) { setLabelT(sid, 1); setLabelShift(sid, 0, 0) }
       labelAnimRef.current = new Map()
       for (const sid of dotAnimRef.current.keys()) { setStationT(sid, 1, undefined); setTransferT(sid, 1) }
       dotAnimRef.current = new Map()
@@ -1246,6 +1275,7 @@ export default function MapView({
 
     const newStationIds = new Set([...currentStationIds].filter(id => !prevStationIdsRef.current.has(id)))
     const now = performance.now()
+    if (continued) quickAtRef.current = now
 
     // 今回、乗換駅になる(または乗換駅のまとまりに新しい座標が加わる)駅。乗換駅の印を出現アニメーションで描く
     const upgradesOn = (ids: Iterable<string>) =>
@@ -1871,8 +1901,11 @@ export default function MapView({
       const before = prevOffsetsRef.current.get(sid)
       if (!before || (before.dx === cur.dx && before.dy === cur.dy)) continue
       const dx = (before.dx - cur.dx) * st.scale, dy = (before.dy - cur.dy) * st.scale
-      labelMoveRef.current.set(sid, { dx, dy, start: now })
       setLabelShift(sid, dx, dy)   // まず元の位置に見せておく
+      // 同時に駅名が変わる駅: 位置は動かさず、古い駅名を元の位置で消してから、新しい駅名を新しい位置に出す
+      const la = labelAnimRef.current.get(sid)
+      if (la && la.createdAt === now && !la.stateOnly) { la.oldShift = { dx, dy }; continue }
+      labelMoveRef.current.set(sid, { dx, dy, start: now })
     }
 
     remember()
@@ -2008,6 +2041,7 @@ export default function MapView({
   const vbW = 800 + (canvas?.left ?? 0) + (canvas?.right ?? 0)
   const vbH = 550 + (canvas?.top ?? 0) + (canvas?.bottom ?? 0)
   vbRef.current = { vbX, vbY, vbW, vbH }
+  closingLinesRef.current = closingLines
 
   const su = stationUnits(stations, mapState.activeLines)   // 乗換駅のまとまり(座標違いの乗換駅を含む)
   const stationColor = (sid: string) =>

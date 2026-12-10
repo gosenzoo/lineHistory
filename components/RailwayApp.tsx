@@ -1,17 +1,18 @@
 'use client'
 
-import { useState, useCallback, useEffect, useMemo } from 'react'
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import Link from 'next/link'
 import { stations as defaultStations, lines as defaultLines, events as defaultEvents } from '@/lib/data'
 import { loadData } from '@/lib/store'
 import { computeMapState, stationsAt, geometriesAt, hasMoves, linesAt, badgesAt } from '@/lib/engine'
 import { cameraOf } from '@/lib/camera'
-import type { RailwayData, RailwayEvent, Line } from '@/lib/types'
+import type { RailwayData, RailwayEvent } from '@/lib/types'
 import MapView, { type SectionCloseHint, type StyleChangeHint, type SectionSwapHint } from './MapView'
 import Timeline from './Timeline'
 import EventLog from './EventLog'
 import ParamsDialog, { useAnimParams } from './ParamsDialog'
-import { lineBadge, MAP_FONT } from '@/lib/mapStyle'
+import { MAP_FONT } from '@/lib/mapStyle'
+import Legend, { LineBadge, type LegendEntry, type LegendHandle, type LineCue } from './Legend'
 
 // ── Play steps ────────────────────────────────────────────────────────────────
 // 再生は月単位で進む。範囲は、最初のイベントの月 〜 最後のイベントの月。
@@ -80,22 +81,6 @@ function buildPlaySteps(events: RailwayEvent[], months: string[]): PlayStep[] {
 
 // ── 画面に重ねる表示部品 ─────────────────────────────────────────────────────
 
-// 路線記号のバッジ(角丸の四角に路線色)
-function LineBadge({ line, size = 28 }: { line: Line; size?: number }) {
-  const text = lineBadge(line)
-  return (
-    <span
-      className="inline-flex items-center justify-center rounded-md text-white font-bold leading-none shrink-0 shadow-sm"
-      style={{
-        background: line.color, minWidth: size, height: size, padding: `0 ${size * 0.18}px`,
-        fontSize: size * (text.length >= 3 ? 0.46 : 0.62), fontFamily: MAP_FONT,
-      }}
-    >
-      {text}
-    </span>
-  )
-}
-
 // イベントが対象とする路線
 function eventLineId(e: RailwayEvent): string | undefined {
   switch (e.type) {
@@ -124,6 +109,10 @@ export default function RailwayApp() {
   const [showParams, setShowParams] = useState(false)
   // 路線アニメーションが終わったステップ(-1 = まだ)。描画の長さが路線ごとに違うので、完了を待って次へ進む
   const [animDoneStep, setAnimDoneStep] = useState(-1)
+  // 凡例のアニメーションが動いているか(終わるまで、次のステップへ進まない)
+  const [legendBusy, setLegendBusy] = useState(false)
+  const legendRef = useRef<LegendHandle>(null)
+  const handleLineCue = useCallback((c: LineCue) => legendRef.current?.cue(c), [])
 
   useEffect(() => {
     const stored = loadData()
@@ -154,6 +143,7 @@ export default function RailwayApp() {
 
     const step = playSteps[stepIdx]
     if (step.hasLineAnim && animDoneStep !== stepIdx) return   // 描画完了待ち
+    if (legendBusy) return                                     // 凡例のアニメーション待ち
     const delay = step.movesOnly ? 0                                 // 移動が終わったら、すぐ本体のアニメーションへ
       : step.hasLineAnim ? params.pauseAfterAnimMs
       : step.orderIndex === undefined ? params.yearDurationMs / 12   // 月の区切り: 1か月ぶん
@@ -161,7 +151,7 @@ export default function RailwayApp() {
 
     const timer = setTimeout(() => setStepIdx(i => i + 1), delay)
     return () => clearTimeout(timer)
-  }, [isPlaying, stepIdx, playSteps, animDoneStep, params.pauseAfterAnimMs, params.yearDurationMs])
+  }, [isPlaying, stepIdx, playSteps, animDoneStep, legendBusy, params.pauseAfterAnimMs, params.yearDurationMs])
 
   const handleAnimationsDone = useCallback(() => setAnimDoneStep(stepIdx), [stepIdx])
 
@@ -257,7 +247,7 @@ export default function RailwayApp() {
   const geometries = currentStep ? geometriesAt(data, currentStep.date, currentStep.orderIndex, currentStep.movesOnly, noMerge) : data.geometries
 
   // 凡例: 現在ある路線を、最初に登場した順に並べる
-  const legendLines = (() => {
+  const legendEntries: LegendEntry[] = (() => {
     const firstSeen = new Map<string, number>()
     const sorted = [...data.events].sort((a, b) => a.date.localeCompare(b.date) || a.orderIndex - b.orderIndex)
     sorted.forEach((e, i) => {
@@ -269,17 +259,25 @@ export default function RailwayApp() {
       for (const id of ids) if (id && !firstSeen.has(id)) firstSeen.set(id, i)
     })
     // 一部廃止で2つに分かれた路線は同じ名前・色・記号なので、凡例では1つにまとめる
-    const seen = new Set<string>()
-    return mapState.activeLines
-      .map(al => al.line)
-      .sort((a, b) => (firstSeen.get(a.id) ?? 0) - (firstSeen.get(b.id) ?? 0))
-      .filter(l => {
-        const key = `${l.name}|${l.color}|${l.badge ?? ''}`
-        if (seen.has(key)) return false
-        seen.add(key)
-        return true
-      })
+    const out = new Map<string, LegendEntry>()
+    for (const l of mapState.activeLines.map(al => al.line).sort((a, b) => (firstSeen.get(a.id) ?? 0) - (firstSeen.get(b.id) ?? 0))) {
+      const sig = `${l.name}|${l.color}|${l.badge ?? ''}`
+      const e = out.get(sig) ?? { sig, line: l, lineIds: [], rootIds: [] }
+      e.lineIds.push(l.id)
+      const root = l.parentLineId ?? l.id
+      if (!e.rootIds.includes(root)) e.rootIds.push(root)
+      out.set(sig, e)
+    }
+    return [...out.values()]
   })()
+  // 一括の塗り替えで、どの路線の区間がどの路線になるか(凡例で、名前の変更として見せる)
+  const rootOfLine = (id: string) => data.lines.find(l => l.id === id)?.parentLineId ?? id
+  const legendSwaps = stepEvents.flatMap(e => (e.type === 'line_repaint'
+    ? e.takeovers.map(t => ({ from: rootOfLine(t.lineId), to: rootOfLine(e.lineId) })) : []))
+  // 同じイベントの「線や駅の移動」に続く、本体のステップか
+  const prevStep = stepIdx > 0 ? playSteps[stepIdx - 1] : null
+  const continued = isPlaying && !!currentStep && !currentStep.movesOnly && !!prevStep?.movesOnly
+    && prevStep.date === currentStep.date && prevStep.orderIndex === currentStep.orderIndex
 
   if (!currentStep) return null
 
@@ -328,6 +326,8 @@ export default function RailwayApp() {
             badgeShown={badgeShown}
             cameraMode={cameraMode}
             animParams={params}
+            continued={continued}
+            onLineCue={handleLineCue}
           />
 
           {/* タイトルバー(左上): 直近のイベント */}
@@ -350,17 +350,9 @@ export default function RailwayApp() {
             </div>
           )}
 
-          {/* 凡例(左下): 路線記号のバッジ */}
-          {legendLines.length > 0 && (
-            <div className="absolute bottom-3 left-3 max-w-[80%] flex flex-wrap items-center gap-1.5 bg-white/85 backdrop-blur-sm rounded-xl shadow-md px-2.5 py-2 pointer-events-none">
-              {legendLines.map(line => (
-                <span key={line.id} className="inline-flex items-center gap-1.5 pr-1.5">
-                  <LineBadge line={line} size={28} />
-                  <span className="text-slate-800 text-sm font-bold whitespace-nowrap">{line.name}</span>
-                </span>
-              ))}
-            </div>
-          )}
+          {/* 凡例(左下): 路線記号と路線名。再生中は、地図の動きに合わせて項目ごとにアニメーションする */}
+          <Legend ref={legendRef} entries={legendEntries} animated={isPlaying} flush={isPlaying && settled}
+            swaps={legendSwaps} onBusyChange={setLegendBusy} />
         </main>
         <EventLog events={data.events} current={currentEvent} onSelect={handleEventSelect} />
       </div>
