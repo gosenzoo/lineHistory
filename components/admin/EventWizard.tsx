@@ -682,6 +682,14 @@ export default function EventWizard({ data, onSave, onCancel, mapHost }: Props) 
     if (posOfEnd(lo) === -1 || posOfEnd(hi) === -1) return null
     if (posOfEnd(lo) > posOfEnd(hi)) [lo, hi] = [hi, lo]
     if ('stationId' in lo && 'stationId' in hi && lo.stationId === hi.stationId) return null
+    // 同じ駅間の途中の2点: 手前の駅に近いほうを先にする
+    if ('point' in lo && 'point' in hi && posOfEnd(lo) === posOfEnd(hi)) {
+      const first = lo.fromStationId, pl = lo.point, ph = hi.point
+      const o = allStations.find(st => st.id === first)
+      const d = (p: { x: number; y: number }) => (o ? Math.hypot(p.x - o.x, p.y - o.y) : 0)
+      if (d(pl) === d(ph)) return null
+      if (d(pl) > d(ph)) [lo, hi] = [hi, lo]
+    }
     return {
       fromId: 'stationId' in lo ? lo.stationId : lo.fromStationId,
       toId:   'stationId' in hi ? hi.stationId : hi.toStationId,

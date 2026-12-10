@@ -224,11 +224,13 @@ function fold(
           if (k < 0 || k > list.length - 2) return
           const v = tan(k)[side]
           if (!v) return
-          const seg = old.find(s => s.fromStationId === list[k] && s.toStationId === list[k + 1])
+          const seg = getSegs(t.lineId).find(s => s.fromStationId === list[k] && s.toStationId === list[k + 1])
             ?? { fromStationId: list[k], toStationId: list[k + 1], waypoints: [] }
           setSeg(t.lineId, { ...seg, ...(side === 'to' ? { toTangent: v } : { fromTangent: v }) })
         }
         keep(i - 1, 'to'); keep(j, 'from')
+        // 環状線: 残る2本は継ぎ目の駅でつながって1本になる。継ぎ目の向きも控える
+        if (isLoop(list) && i > 0 && j < list.length - 1) { keep(list.length - 2, 'to'); keep(0, 'from') }
         out.push({ as, chain })
       }
       removeSection(t.lineId, list, i, j, t.tailLineId)
@@ -294,7 +296,8 @@ function fold(
               return { ...seg, waypoints: seg?.waypoints ?? [], lineId: undefined, fromStationId: m(a), toStationId: m(q[k + 1]) }
             })
             for (const seg of reversed ? reverseChain(chain) : chain) setSeg(pId, seg)
-            const rs = [...(restyles.get(pId) ?? []), ...(restyles.get(qId) ?? [])]
+            // (1本の線が分かれてできた2本は、同じ指定を持っている。重ねない)
+            const rs = [...new Set([...(restyles.get(pId) ?? []), ...(restyles.get(qId) ?? [])])]
             if (rs.length > 0) restyles.set(pId, rs)
           }
           activeLinesMap.set(pId, joined)
@@ -435,8 +438,29 @@ function fold(
         let j = list.indexOf(event.toStationId)
         if (i === -1 || j === -1 || i === j) break
         if (i > j) [i, j] = [j, i]
+        const wrapClose = !!event.wrap && isLoop(list)
+        // 線の途中の点で路線タイプを分けている路線: 残る側の形が変わると点が線から外れるので、
+        // 廃止区間との境目の向きを控えて、残る側の形を変えない
+        if (withGeo && (restyles.get(event.lineId)?.length ?? 0) > 0) {
+          const old = getSegs(event.lineId)
+          const geo = { lineId: event.lineId, segments: old }
+          const keep = (k: number, side: 'from' | 'to') => {
+            if (k < 0 || k > list.length - 2) return
+            const v = segmentTangents(list, pos, geo, k)[side]
+            if (!v) return
+            const seg = getSegs(event.lineId).find(x => x.fromStationId === list[k] && x.toStationId === list[k + 1])
+              ?? { fromStationId: list[k], toStationId: list[k + 1], waypoints: [] }
+            setSeg(event.lineId, { ...seg, ...(side === 'to' ? { toTangent: v } : { fromTangent: v }) })
+          }
+          if (wrapClose) { keep(i, 'from'); keep(j - 1, 'to') }
+          else {
+            keep(i - 1, 'to'); keep(j, 'from')
+            // 環状線: 残る2本は継ぎ目の駅でつながって1本になる。継ぎ目の向きも控える
+            if (isLoop(list)) { keep(list.length - 2, 'to'); keep(0, 'from') }
+          }
+        }
         // 環状線の、継ぎ目をまたぐ側を廃止: 2駅の間だけが、1本の線として残る
-        if (event.wrap && isLoop(list)) activeLinesMap.set(event.lineId, list.slice(i, j + 1))
+        if (wrapClose) activeLinesMap.set(event.lineId, list.slice(i, j + 1))
         else removeSection(event.lineId, list, i, j, event.tailLineId)
         break
       }
@@ -468,7 +492,9 @@ function fold(
           // (すでに上書きがある路線では、駅から駅への変更も上書きとして重ねて、新しい変更が上に来るようにする)
           if (pa && pb) {
             // 継ぎ目をまたぐ側: 区間の中の駅の位置も控える(あとで線が切れて並びが変わっても、どちら側かが分かるように)
-            const inner = sec.wrap ? sec.stations.slice(1, -1) : []
+            // (端が線の途中の点なら、stations にその端は入っていない。端が駅のときだけ、その駅を除く)
+            const inner = !sec.wrap ? [] : sec.stations.filter(id =>
+              !(id === event.fromStationId && !event.fromPoint) && !(id === event.toStationId && !event.toPoint))
             const pv = inner.length > 0 ? posOf(inner[Math.floor(inner.length / 2)]) : undefined
             restyles.set(event.lineId, [...prevRestyles,
               { a: { x: pa.x, y: pa.y }, b: { x: pb.x, y: pb.y }, style: event.style,

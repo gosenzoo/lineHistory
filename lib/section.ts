@@ -32,7 +32,19 @@ export function sectionOf(ids: string[], s: SectionSpec): Section | null {
   const pa = s.fromPoint ? a + (fwd ? 0.5 : -0.5) : a
   const pb = s.toPoint ? b + (fwd ? -0.5 : 0.5) : b
   const lo = Math.min(pa, pb), hi = Math.max(pa, pb)
-  if (hi - lo < 1e-9) return null
+  // 両端が同じ駅間の途中の点: その駅間の一部だけ(環状線でまたぐ側なら、その一部を除く全部)
+  if (hi - lo < 1e-9) {
+    if (!s.fromPoint || !s.toPoint) return null
+    const k = Math.floor(lo), m = ids.length - 1
+    const run = (x: number, y: number) => { const out: number[] = []; for (let q = x; q <= y; q++) out.push(q); return out }
+    if (!s.wrap || !isLoop(ids)) return { lo, hi, wrap: false, segs: [], touching: [k], stations: [] }
+    return {
+      lo, hi, wrap: true,
+      segs: [...run(k + 1, m - 1), ...run(0, k - 1)],
+      touching: [k, ...run(k + 1, m - 1), ...run(0, k - 1), k],
+      stations: [...run(k + 1, m - 1), ...run(0, k)].map(q => ids[q]),
+    }
+  }
   const n = ids.length - 1   // 駅間の数
   const wrap = !!s.wrap && isLoop(ids)
   const range = (x: number, y: number) => { const out: number[] = []; for (let k = x; k <= y; k++) out.push(k); return out }
