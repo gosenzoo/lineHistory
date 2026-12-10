@@ -65,6 +65,9 @@ interface Props {
   alsoPlace?: boolean
   // 置く駅が入る路線(区間をクリックして置いた場合は、その区間の路線が優先)。同時に開業する乗換駅は、これ以外の路線に置く
   placeLineId?: string
+  // 駅名の入力中でないときに、別の路線の線の上をクリックしたとき(選択中の駅の乗換駅を、その路線に同時に開業する)。
+  // 渡している間だけ、別の路線の線がクリックできる
+  onAlsoPick?: (lineId: string, at: { x: number; y: number }) => void
   // 新駅の配置中に既存の駅をクリックして「同じ駅」にできるようにする
   allowLink?: boolean
   // クリックできる区間を絞る(省略時はすべての路線の全区間)
@@ -105,6 +108,7 @@ export default function MapEditor({
   onPlace,
   alsoPlace = false,
   placeLineId,
+  onAlsoPick,
   segmentMode,
   onSegmentClick,
   markPoints,
@@ -295,14 +299,17 @@ export default function MapEditor({
   // 駅名の入力中に、別の路線の線の上をクリック: その路線の線の上に、同時に開業する乗換駅を置く(路線ごとに1つ。置き直せる)
   const rootOfLine = (lineId: string) => mapState.activeLines.find(al => al.line.id === lineId)?.line.parentLineId ?? lineId
   const placeRoot = placingAt ? (placingAt.seg?.lineId ?? placeLineId) : undefined
-  const canAlso = (lineId: string) => alsoPlace && !!placingAt && (!placeRoot || rootOfLine(lineId) !== rootOfLine(placeRoot))
+  const canAlso = (lineId: string) => (placingAt
+    ? alsoPlace && (!placeRoot || rootOfLine(lineId) !== rootOfLine(placeRoot))
+    : !!onAlsoPick && mode !== 'readonly' && (!placeLineId || rootOfLine(lineId) !== rootOfLine(placeLineId)))
   function handleAlsoClick(e: React.MouseEvent, lineId: string) {
     e.stopPropagation()
     if (panZoom.wasGesturing() || justDragged(e)) return
     const al = mapState.activeLines.find(a => a.line.id === lineId)
-    if (!al || !placingAt) return
+    if (!al) return
     const pts = buildLinePoints(al.stationIds, stationMap, geometries.find(g => g.lineId === lineId))
     const at = nearestOnLine(pts, toSVGCoords(e), st.scale)
+    if (!placingAt) { onAlsoPick?.(lineId, at); return }
     const root = rootOfLine(lineId)
     setPlacingAt(p => (p ? { ...p, also: [...(p.also ?? []).filter(a => rootOfLine(a.lineId) !== root), { lineId, x: at.x, y: at.y }] } : null))
   }
@@ -382,7 +389,7 @@ export default function MapEditor({
           })}
 
           {/* 駅名の入力中: 別の路線の線の当たり判定(クリックで、その路線に乗換駅を同時に開業) */}
-          {placingAt && alsoPlace && mapState.activeLines.filter(al => canAlso(al.line.id)).map(({ line, stationIds }) => {
+          {mapState.activeLines.filter(al => canAlso(al.line.id)).map(({ line, stationIds }) => {
             const geo = geometries.find(g => g.lineId === line.id)
             return stationIds.slice(0, -1).map((_, i) => (
               <path key={`also-${line.id}-${i}`}

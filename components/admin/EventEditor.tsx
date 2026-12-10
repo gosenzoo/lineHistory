@@ -600,6 +600,32 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
     setAddedStations(prev => [...prev, ...made])
     setOpens(prev => [...prev, ...items])
   }
+  // 延伸区間の駅を選んでから、別の路線の線の上をクリック: その路線に、選んだ駅の乗換駅を同時に開業する(路線ごとに1つ。置き直せる)
+  function handleAlsoPick(lineId: string, at: { x: number; y: number }) {
+    const sel = selSt ? nowStations.find(s => s.id === selSt) : undefined
+    if (!sel || !stIds.includes(sel.id)) return
+    const rootOfLine = (lid: string) => allLines.find(l => l.id === lid)?.parentLineId ?? lid
+    const old = opens.filter(o => rootOfLine(o.lineId) === rootOfLine(lineId)
+      && nowStations.find(s => s.id === o.stationId)?.linkedTo === sel.id).map(o => o.stationId)
+    // 乗換駅の駅は、すべて別の路線にする
+    const keyOf = makeGroupKey(pvStations)
+    if (afterState.activeLines.some(al => rootOfLine(al.line.id) === rootOfLine(lineId)
+      && al.stationIds.some(sid => !old.includes(sid) && keyOf(sid) === keyOf(sel.id)))) {
+      alert('この駅は、すでにその路線との乗換駅です')
+      return
+    }
+    if (old.length > 0) {
+      // すでに置いてある: その駅を、クリックした位置へ置き直す
+      const loc = locateOpen(lineId, at)
+      if (!loc) return
+      const was = opens.find(o => o.stationId === old[0])
+      const after = loc.afterStationId === old[0] ? was?.afterStationId ?? null : loc.afterStationId
+      setOpens(prev => prev.map(o => (o.stationId === old[0] ? { ...o, afterStationId: after } : o)))
+      patchStation(old[0], { x: Math.round(loc.x * 100) / 100, y: Math.round(loc.y * 100) / 100 })
+      return
+    }
+    addAlso(sel.id, sel.name, sel.reading, [{ lineId, ...at }])
+  }
   function handlePlace(name: string, x: number, y: number, reading?: string, seg?: SegmentRef, linkTo?: string, also?: AlsoPlace[]) {
     const onLine = !!seg && seg.lineId === editLineId
     if (onLine) {
@@ -1012,11 +1038,14 @@ export default function EventEditor({ event, data, onSave, onCancel, mapHost, de
             stationDragFrom={canTakeFrom}
             onPlace={handlePlace}
             alsoPlace placeLineId={editLineId}
+            onAlsoPick={selSt && stIds.includes(selSt) && !linkingId ? handleAlsoPick : undefined}
             segmentMode="place"
             segmentFilter={seg => seg.lineId === editLineId && (stIds.includes(seg.fromStationId) || stIds.includes(seg.toStationId))}
             allowLink
             hint={linkingId
               ? '同じ駅として扱う相手の駅をクリックしてください'
+              : selSt && stIds.includes(selSt)
+              ? '別の路線の線の上をクリック: 選んだ駅の乗換駅を、その路線に同時に開業 ／ 路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加'
               : '路線上をクリック: 途中に駅を追加 ／ それ以外をクリック: 終点の先に駅を追加 ／ 別の路線が通る駅から、その路線の駅へドラッグ: その間をなぞって塗り替え(駅の移動は「形状設定」)'}
             canvas={data.canvas} styleScale={data.styleScale} backgrounds={data.backgrounds}
           />
