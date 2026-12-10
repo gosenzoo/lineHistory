@@ -691,9 +691,11 @@ export default function MapView({
       // 路線タイプの変更: 区間 [a, b] を a から b へ塗り替える
       const [a, b] = anim.range
       const tip = a + (b - a) * progress
+      // まだ塗り替えていない範囲(先端〜終点)。線の向きと逆に進む場合(a > b)は、先端のほうが後ろにある
+      const lo = Math.min(tip, b), hi = Math.max(tip, b)
       return anim.kind === 'restyleOld'
-        ? { visible: [[tip, b]], tip }
-        : { visible: [[0, tip], [b, total]], tip }
+        ? { visible: [[lo, hi]], tip }
+        : { visible: [[0, lo], [hi, total]], tip }
     }
     if (anim.kind === 'close') {
       const drawn = total * (1 - progress)
